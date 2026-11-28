@@ -38,15 +38,19 @@ async function load() {
   $('text').textContent =
     `This removes the ${drive.name} folder from this computer. Nothing is deleted from ${drive.service}. ` +
     'You can connect it again later.';
+  if (drive.attention) {
+    // Its folder is gone from the cloud: what is here may be the only copy.
+    $('text').textContent += ' Files you downloaded are kept in a "Recovered" folder on this computer.';
+  }
   // Shown in the details note, where rclone terms are allowed (PLAN.md §6.4).
-  $('details').textContent = `Details: rclone remote "${drive.remote}" (${drive.type}) stays in your rclone configuration.`; /* rclone-terms */
+  $('details').textContent = `Details: rclone remote "${drive.remote}" (${drive.type}), path ${drive.location}, stays in your rclone configuration.`; /* rclone-terms */
 }
 async function disconnect(recover) {
   show('error', false);
   try {
     const r = await rpc('drive.remove', { drive_id: id, recover });
     $('text').textContent = r.recovered
-      ? `${drive.name} is disconnected. Files with unsaved changes are in ${r.recovered}.`
+      ? `${drive.name} is disconnected. Files that were only on this computer are in ${r.recovered}.`
       : `${drive.name} is disconnected.`;
     for (const b of ['go', 'recover']) show(b, false);
     show('pending', false);

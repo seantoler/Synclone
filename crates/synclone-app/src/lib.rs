@@ -20,6 +20,10 @@ pub const UI_METHODS: &[&str] = &[
     "drive.service_options",
     "drive.suggest_name",
     "drive.cancel_signin",
+    "drive.accounts",
+    "drive.folders",
+    "drive.check_folder",
+    "drive.connect",
     "drive.remove",
     "drive.pause",
     "drive.resume",
@@ -67,10 +71,25 @@ impl Client {
         self.call(method, params).await
     }
 
-    /// Add a cloud drive. `on_browser` gets the sign-in page to open for
-    /// services that sign in in the browser.
+    /// Add a cloud drive in one step (sign in, then connect). `on_browser`
+    /// gets the sign-in page to open for services that sign in in the browser.
     pub async fn add_drive(&self, params: Value, on_browser: &mut (dyn FnMut(String) + Send)) -> Result<Value> {
-        synclone_daemon::rpc::call(&self.socket, "drive.add", params, &mut |ev| {
+        self.with_browser("drive.add", params, on_browser).await
+    }
+
+    /// Sign in only (the wizard): returns `{"remote": ...}`; the window then
+    /// connects the whole cloud or one folder with `drive.connect` (D-034).
+    pub async fn sign_in(&self, params: Value, on_browser: &mut (dyn FnMut(String) + Send)) -> Result<Value> {
+        self.with_browser("drive.sign_in", params, on_browser).await
+    }
+
+    async fn with_browser(
+        &self,
+        method: &str,
+        params: Value,
+        on_browser: &mut (dyn FnMut(String) + Send),
+    ) -> Result<Value> {
+        synclone_daemon::rpc::call(&self.socket, method, params, &mut |ev| {
             if let Some(url) = ev.get("open_browser").and_then(Value::as_str) {
                 on_browser(url.to_string());
             }

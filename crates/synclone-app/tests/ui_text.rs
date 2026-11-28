@@ -164,7 +164,15 @@ fn bundle_name_matches_app_name() {
 /// window the tray opens exists.
 #[test]
 fn every_window_page_exists() {
-    for page in ["wizard", "trash", "conflicts", "activity", "settings", "disconnect"] {
+    for page in [
+        "wizard",
+        "trash",
+        "conflicts",
+        "activity",
+        "settings",
+        "disconnect",
+        "drive",
+    ] {
         let src = std::fs::read_to_string(ui_dir().join(format!("{page}.html"))).unwrap();
         assert!(src.contains("common.js") && src.contains("style.css"), "{page}");
     }

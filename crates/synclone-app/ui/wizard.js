@@ -1,11 +1,14 @@
-// "Add cloud storage" (PLAN.md §6.2): pick, sign in, name, done.
+// "Add cloud storage" (PLAN.md §6.2): pick, sign in (or use an account
+// already signed in), the whole cloud or one folder (D-034), name, done.
 const FEATURED = ['drive', 'onedrive', 'drime'];
 let service = null; // what drive.service_options returned
-let created = null; // the drive once added
+let account = null; // the signed-in account the drive will use
+let chosen = null; // what drive.check_folder returned
+let created = null; // the drive once connected
 let signinUrl = null;
 
 function step(name) {
-  for (const s of ['pick', 'other', 'signin', 'name', 'done']) show(`step-${s}`, s === name);
+  for (const s of ['pick', 'other', 'signin', 'what', 'name', 'done']) show(`step-${s}`, s === name);
 }
 
 function fail(id, e) {
@@ -76,6 +79,7 @@ async function choose(type) {
     alert(errorText(e));
     return;
   }
+  account = null;
   $('signin-title').textContent = `Sign in to ${service.name}`;
   $('signin-lead').textContent = service.description || '';
   show('browser-box', service.auth === 'browser');
@@ -91,7 +95,33 @@ async function choose(type) {
   $('form-box').replaceChildren(...main.map(field));
   $('advanced').replaceChildren(...adv.map(field));
   show('advanced-box', adv.length > 0);
+  await loadAccounts(type);
   step('signin');
+}
+
+// Accounts already signed in for this service: a second folder needs no new sign-in.
+async function loadAccounts(type) {
+  let list = [];
+  try {
+    list = await rpc('drive.accounts', { type });
+  } catch (e) {
+    list = [];
+  }
+  const describe = (a) =>
+    a.drives.length
+      ? `The account used by ${a.drives.map((n) => `“${n}”`).join(', ')}`
+      : `The ${service.name} account you signed in to earlier`;
+  $('accounts').replaceChildren(
+    ...list.map((a) =>
+      el('button', { 'data-account': a.remote, onclick: () => useAccount(a.remote) }, describe(a), el('small', { text: 'No need to sign in again' }))
+    )
+  );
+  show('accounts-box', list.length > 0);
+}
+
+function useAccount(a) {
+  account = a;
+  startWhat();
 }
 
 function collect() {
@@ -122,11 +152,8 @@ async function connect() {
     show('signin-cancel', true);
   }
   try {
-    const name = (await rpc('drive.suggest_name', { type: service.type })).name;
-    created = await invoke('add_drive', { params: { type: service.type, name, params } });
-    $('name').value = created.name;
-    step('name');
-    $('name').focus();
+    account = (await invoke('sign_in', { params: { type: service.type, params } })).remote;
+    startWhat();
   } catch (e) {
     fail('signin-error', e);
   } finally {
@@ -136,21 +163,87 @@ async function connect() {
   }
 }
 
+// ---- The whole cloud, or just one folder of it.
+
+function startWhat() {
+  $('what-whole').checked = true;
+  show('folder-box', false);
+  show('what-error', false);
+  $('folder-path').value = '';
+  step('what');
+}
+
+function oneFolder() {
+  return $('what-folder').checked;
+}
+
+function joinPath(a, b) {
+  return a ? `${a}/${b}` : b;
+}
+
+async function browse(path) {
+  show('what-error', false);
+  $('folder-path').value = path;
+  const parts = path ? path.split('/') : [];
+  const crumbs = [el('a', { 'data-path': '', onclick: () => browse('') }, service.name)];
+  parts.forEach((p, i) => {
+    const to = parts.slice(0, i + 1).join('/');
+    crumbs.push(' / ', el('a', { 'data-path': to, onclick: () => browse(to) }, p));
+  });
+  $('crumbs').replaceChildren(...crumbs);
+  $('folders').replaceChildren(el('div', { class: 'empty', text: 'Loading…' }));
+  let r;
+  try {
+    r = await rpc('drive.folders', { remote: account, path });
+  } catch (e) {
+    $('folders').replaceChildren(el('div', { class: 'error', text: errorText(e) }));
+    return;
+  }
+  if ($('folder-path').value !== path) return; // the user moved on meanwhile
+  $('folders').replaceChildren(
+    ...(r.folders.length
+      ? r.folders.map((f) => el('button', { 'data-folder': f, onclick: () => browse(joinPath(path, f)) }, f))
+      : [el('div', { class: 'empty', text: path ? 'No folders inside this one.' : 'No folders yet.' })])
+  );
+}
+
+async function whatNext() {
+  show('what-error', false);
+  const root = oneFolder() ? $('folder-path').value.trim().replace(/^[\\/]+|[\\/]+$/g, '') : '';
+  if (oneFolder() && !root) {
+    fail('what-error', 'Open the folder to connect, or type its path.');
+    return;
+  }
+  $('what-next').disabled = true;
+  try {
+    chosen = await rpc('drive.check_folder', { remote: account, root_path: root });
+  } catch (e) {
+    fail('what-error', e);
+    return;
+  } finally {
+    $('what-next').disabled = false;
+  }
+  $('name').value = chosen.suggested_name;
+  show('name-error', false);
+  step('name');
+  $('name').focus();
+}
+
 async function finish() {
   show('name-error', false);
-  const name = $('name').value.trim();
+  const name = $('name').value.trim() || chosen.suggested_name;
+  $('finish').disabled = true;
   try {
-    if (name && name !== created.name) {
-      created.name = (await rpc('drive.rename', { drive_id: created.id, new_name: name })).name;
-    }
-    const drives = await rpc('drive.list');
-    const d = drives.find((x) => x.id === created.id);
-    created.folder = d ? d.folder : created.folder;
+    created = await rpc('drive.connect', { remote: account, root_path: chosen.root_path, name });
   } catch (e) {
     fail('name-error', e);
     return;
+  } finally {
+    $('finish').disabled = false;
   }
-  $('done-text').textContent = `${created.name} is connected. Its folder is ready.`;
+  $('done-text').textContent = chosen.root_path
+    ? `${created.name} is connected. It shows the folder “${chosen.root_path}” of ${service.name}.`
+    : `${created.name} is connected. Its folder is ready.`;
   step('done');
   invoke('open_path', { path: created.folder }).catch(() => {});
 }
@@ -172,6 +265,12 @@ $('connect').onclick = connect;
 $('signin-cancel').onclick = () => rpc('drive.cancel_signin').catch(() => {});
 $('signin-again').onclick = () => signinUrl && invoke('open_url', { url: signinUrl });
 $('token-help').onclick = () => invoke('open_url', { url: service.token_help_url });
+$('what-whole').onchange = () => show('folder-box', false);
+$('what-folder').onchange = () => {
+  show('folder-box', true);
+  browse($('folder-path').value.trim());
+};
+$('what-next').onclick = whatNext;
 $('finish').onclick = finish;
 $('name').onkeydown = (e) => {
   // Returning false from a handler would cancel every other keystroke.
@@ -181,6 +280,8 @@ $('done-folder').onclick = () => invoke('open_path', { path: created.folder });
 $('done-close').onclick = () => invoke('close_self');
 $('add-another').onclick = () => {
   created = null;
+  account = null;
+  chosen = null;
   step('pick');
 };
 step('pick');

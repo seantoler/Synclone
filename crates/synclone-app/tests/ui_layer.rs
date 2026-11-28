@@ -238,3 +238,92 @@ async fn the_app_starts_its_service_and_quit_stops_it() {
     })
     .await;
 }
+
+/// The wizard's "Just one folder" flow (D-034), call for call: sign in,
+/// browse the cloud's folders, check the choice, connect it; then a second
+/// folder with the same account, no new sign-in; overlaps refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wizard_connects_one_folder_and_reuses_the_account() {
+    let d = daemon().await;
+    let c = &d.client;
+    for (p, data) in [
+        ("Work/Projects/inside.txt", "in"),
+        ("Work/Other/o.txt", "o"),
+        ("Work/secret.txt", "s"),
+    ] {
+        let f = d.cloud().join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, data).unwrap();
+    }
+    let params = json!({"type": "alias", "params": {"remote": d.cloud().display().to_string()}});
+    let account = c.sign_in(params, &mut |_| {}).await.unwrap()["remote"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(c
+        .ui_call("drive.list", json!({}))
+        .await
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let top = c
+        .ui_call("drive.folders", json!({"remote": account, "path": ""}))
+        .await
+        .unwrap();
+    assert_eq!(top["folders"], json!(["Work"]));
+    let work = c
+        .ui_call("drive.folders", json!({"remote": account, "path": "Work"}))
+        .await
+        .unwrap();
+    assert_eq!(work["folders"], json!(["Other", "Projects"]));
+    let chosen = c
+        .ui_call(
+            "drive.check_folder",
+            json!({"remote": account, "root_path": "Work/Projects"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chosen["suggested_name"], "Projects");
+    let added = c
+        .ui_call(
+            "drive.connect",
+            json!({"remote": account, "root_path": "Work/Projects", "name": "Projects"}),
+        )
+        .await
+        .unwrap();
+    let folder = std::path::PathBuf::from(added["folder"].as_str().unwrap());
+    c.ui_call("sync", json!({})).await.unwrap();
+    assert!(folder
+        .join(format!("inside.txt{}", synclone_provider_stub_ext()))
+        .exists());
+    assert!(!folder
+        .join(format!("secret.txt{}", synclone_provider_stub_ext()))
+        .exists());
+
+    // Same account again: listed, and a second folder needs no sign-in.
+    let accounts = c.ui_call("drive.accounts", json!({"type": "alias"})).await.unwrap();
+    assert_eq!(accounts, json!([{"remote": account, "drives": ["Projects"]}]));
+    let err = c
+        .ui_call("drive.check_folder", json!({"remote": account, "root_path": "Work"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already syncs"), "{err}");
+    c.ui_call(
+        "drive.connect",
+        json!({"remote": account, "root_path": "Work/Other", "name": "Other"}),
+    )
+    .await
+    .unwrap();
+    let drives = c.ui_call("drive.list", json!({})).await.unwrap();
+    let folders: Vec<_> = drives
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["cloud_folder"].clone())
+        .collect();
+    assert_eq!(folders, vec![json!("Work/Projects"), json!("Work/Other")]);
+    let conf = std::fs::read_to_string(d.tmp.path().join("rclone.conf")).unwrap();
+    assert_eq!(conf.matches("type = alias").count(), 1, "{conf}");
+}

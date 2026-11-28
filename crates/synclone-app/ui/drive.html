@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cloud drive</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1 id="title">Cloud drive</h1>
+  <p id="what" class="lead"></p>
+  <div id="attention" class="confirm hidden">
+    <h2>Attention needed</h2>
+    <p id="attention-text"></p>
+  </div>
+  <label>On this computer</label>
+  <div id="folder" class="muted"></div>
+  <label>State</label>
+  <div id="state" class="muted"></div>
+  <div id="error" class="error hidden"></div>
+  <div class="actions">
+    <button id="close" class="left">Close</button>
+    <button id="open">Open folder</button>
+    <button id="disconnect">Disconnect…</button>
+  </div>
+  <div class="note rclone-terms" id="details"></div>
+</main>
+<script src="common.js"></script>
+<script>
+const id = Number(query('id'));
+let drive = null;
+async function load() {
+  const drives = await rpc('drive.list');
+  drive = drives.find((d) => d.id === id);
+  if (!drive) {
+    $('what').textContent = 'This cloud drive is not connected.';
+    for (const b of ['open', 'disconnect']) $(b).disabled = true;
+    return;
+  }
+  $('title').textContent = drive.name;
+  $('what').textContent = drive.cloud_folder
+    ? `${drive.service}: only the folder “${drive.cloud_folder}”. Nothing outside it is synced.`
+    : `${drive.service}: the whole cloud.`;
+  show('attention', !!drive.attention);
+  $('attention-text').textContent = drive.attention || '';
+  $('folder').textContent = drive.folder;
+  $('state').textContent =
+    drive.state !== 'connected' ? 'Disconnected' : drive.attention ? 'Not syncing (attention needed)' : drive.paused ? 'Paused' : 'Syncing';
+  $('details').textContent = `Details: rclone remote "${drive.remote}" (${drive.type}), path ${drive.location}`; /* rclone-terms */
+}
+$('close').onclick = () => invoke('close_self');
+$('open').onclick = () => drive && invoke('open_path', { path: drive.folder });
+$('disconnect').onclick = () => { location.href = `disconnect.html?id=${id}`; };
+load().catch((e) => { $('error').textContent = errorText(e); show('error', true); });
+setInterval(() => load().catch(() => {}), 5000);
+</script>
+</body>
+</html>
