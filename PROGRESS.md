@@ -1,8 +1,15 @@
 # Progress
 
-_Last updated: 2026-11-28 (Windows 11 PC session, branch `phase-4-windows`, pull request open, CI green on all three OSes)._
+_Last updated: 2026-11-28 (Windows 11 PC session, branch `one-folder-drives`)._
 
-## Current phase: 6 (macOS), not started. Phases 4 and 5 are done locally, with human follow-ups pending
+## Current work: a Windows alpha pre-release before Phase 6
+
+The owner decided on 28 Nov (GitHub issue #5 asked for an installer) to ship an early Windows pre-release before the interface redesign and before Phase 6 (macOS). Two tasks, each on its own branch and pull request:
+
+1. "One folder only" in the Add cloud storage wizard (D-034). Done on `one-folder-drives`, below.
+2. The Windows installer and release workflow (the Windows half of Phase 7). Next.
+
+Phases 4 and 5 are done locally, with human follow-ups pending.
 
 Phases 0–3 were completed in the cloud (Linux + CI). Phases 4 and 5 were built and tested on the Windows 11 PC; all their automated exit criteria pass in a recorded local run (below). CI is green on the pull request, including layer 3 on `windows-latest`. Still open: the live sign-in checklist with real accounts (HUMAN_TODO item 3).
 
@@ -68,9 +75,18 @@ The Windows kill-and-restart test was also checked the other way round: with the
 - [x] Layer 3 tests remove their own Recycle Bin entries; the leftovers of earlier runs were swept (40 entries, all from `target\tmp`; the owner's 4 untouched).
 - UI unchanged on purpose: the owner is designing the tray menu and windows.
 
+### One folder of a cloud (D-034) ✅ (local run)
+- [x] Wizard step after sign-in: "The whole cloud" (default) or "Just one folder", with a folder browser (any depth) and a typed path. The folder becomes the drive's root; the default name is the folder's name, deduplicated.
+- [x] Every rclone call for a drive passes `scope::check` (`engine::cloud::Cloud`); test `a_folder_drive_never_addresses_anything_outside_its_folder` logs every path the mock is asked about across index, download, upload, edit, rename, cloud change, pin, free and trash empty, and finds none outside the folder. `the_guard_refuses_paths_outside_the_folder_before_rclone_sees_them`.
+- [x] One account, several folders, one sign-in (wizard "The account used by …", `synclonectl drive connect remote:Folder`). Overlapping folders are refused, also through aliases and local paths. Import skips overlapping remotes and the live-test aliases.
+- [x] Folder renamed or deleted in the cloud: "Attention needed", drive on hold, nothing local removed, resumes when the folder is back. Disconnecting a held drive keeps downloaded files in Recovered.
+- [x] `synclonectl drive add <type> --folder P`, `drive connect remote:P`, `drive folders remote:P`.
+- [x] Tests: `scope` unit tests, schema 1→2 migration, 9 engine tests (`folder_drives.rs`), real rclone + local backend through the CLI (`one_folder_of_a_cloud_against_the_local_backend`), UI layer (`wizard_connects_one_folder_and_reuses_the_account`), WebDriver (picker two levels down, same account, overlap refused, typed path). Screens use the existing look; the tray gains "(attention needed)" and a Details… item.
+
 ## Next
-1. Human: review and merge the pull request (after that the nightly random-seed property test starts running, D-028); run the live sign-ins (HUMAN_TODO 3).
-2. Phase 6 on the MacBook: spikes (App Group socket from a sandboxed extension; `.appex` in the Tauri bundle), then the File Provider shim. The tray app's code is cross-platform Tauri already. The daemon picks the stub provider on macOS until the native one exists (`SYNCLONE_PROVIDER`).
+1. Task 2: Windows installer, release workflow and README (Phase 7, Windows half).
+2. Human: run the live sign-ins (HUMAN_TODO 3).
+3. Phase 6 on the MacBook (not before the owner says so): spikes (App Group socket from a sandboxed extension; `.appex` in the Tauri bundle), then the File Provider shim. The tray app's code is cross-platform Tauri already. The daemon picks the stub provider on macOS until the native one exists (`SYNCLONE_PROVIDER`).
 
 ## Known gaps / failures
 - CI on the PR found two more property-test cases (fresh random seeds each run). The Windows one was a test-model bug: a poll between a placeholder rename and an overwrite of the new name made the model forget what the placeholder stood for. The macOS one was an engine bug. When a pending local move was dropped because the cloud renamed the same file (rule 11), and the local file could not follow, nothing queued it, so it never uploaded. `relocate_local` now queues what it leaves behind. Both cases are now in `REGRESSIONS`. Pull requests run fixed seeds; random seeds run nightly and file an issue (D-028).

@@ -244,3 +244,38 @@ The CLI test then found a race that this made more likely. A user who deleted th
 ## D-033 Test runs leave the Recycle Bin as they found it
 
 Layer 3 tests delete into the real Recycle Bin, as users do, and earlier runs left their entries there (40 on this PC). Each test now removes, at teardown, the bin entries whose original path is inside its own `target\tmp\w<pid>-<n>` folder. The first test of a run also removes entries left by earlier runs whose test folder belonged to a process that has ended. A process ID that has been reused counts as ended when that process started after the entry was deleted. Entries from anywhere else are never matched.
+
+## D-034 One folder of a cloud: a stored root path per drive, a guard on every call, no overlaps
+
+A drive can show a whole cloud or one folder of it, at any depth (`remote:Folder/Subfolder` in rclone's terms). The folder is stored in the drive's own row (`drives.root_path`, already in the schema since D-011). Every rclone call for a drive goes through `engine::cloud::Cloud`. It takes paths inside the drive and builds `remote:` + `root_path/<path>`. Then `scope::check` refuses anything that is not the folder or below it, before rclone sees it. The Windows provider's streaming read does the same check. Paths inside a drive (`RelPath`) cannot contain `..` in the first place, so the guard is a second barrier, against a damaged DB row for example. A test runs every kind of operation on a folder drive and asserts that no call named a path outside the folder (`folder_drives.rs`, using new path logging in `MockRclone::addressed`). A second test does the same against real rclone and the local backend through `synclonectl` (`one_folder_of_a_cloud_against_the_local_backend`).
+
+Why not an alias remote per folder, as the live tests use (D-029)? An alias would put the same barrier inside rclone, but it has costs:
+
+- It adds a remote to the user's rclone config for every folder, and those remotes would then be imported as drives of their own.
+- It opens the sub-path as an fs root, which D-006 avoids for some WebDAV servers.
+- It hides the account behind a new name, so reusing a sign-in, signing out and checking for overlaps would all have to look through aliases.
+
+A root path keeps one remote per account, and one sign-in can serve any number of folders. The engine already threaded `root_path` through every call. The live tests keep their aliases, because there the barrier must hold even if Synclone's own code is wrong. Aliases the user made themselves still work, and the overlap check looks through them.
+
+Details:
+
+- **Schema 2:** `drives.remote_name` is no longer `UNIQUE`, so one remote can back several drives. A new column, `attention`, holds why a drive needs the user. SQLite cannot drop a constraint, so migration 2 rebuilds the table with foreign keys off (otherwise `DROP TABLE` would cascade into items, trash and ops), then runs `foreign_key_check`. Tested from a schema-1 database.
+- **Sign-in is separate from connecting.** The wizard signs in first (`drive.sign_in` makes the remote only). Then it asks "The whole cloud" (the default) or "Just one folder", then the name, then connects (`drive.connect` with `root_path`). The folder picker lists folders only (`drive.folders`) and also takes a typed path. A remote made by the wizard is kept out of import (`hidden_remotes`), so closing the wizard after signing in never connects a whole cloud by surprise. Signed-in accounts of the chosen service are offered at the sign-in step ("The account used by …"), so a second folder needs no new sign-in. From the CLI, `synclonectl drive add <type> --folder P` and `drive connect remote:P` (or `--folder P`) do the same, and `drive folders remote:P` lists folders.
+- **Default name:** the folder's own name (`Work/Projects` gives "Projects"), made unique as before ("Projects 2").
+- **Overlaps are blocked.** Two connected drives may never show the same files: not the same folder, not one folder inside the other, and not a whole cloud plus any folder of it.
+  - Letter case is ignored, since OneDrive is case-insensitive.
+  - The check looks through aliases and other wrappers (`underlying`): `al:` = `gdrive:Work` overlaps `gdrive:Work/Projects`. Local folders behind aliases are compared as paths, so `C:\x` and `C:\x\y` overlap.
+  - A wrapper that changes names (crypt) is taken to cover its whole target folder, which can only make the check stricter. Union and combine are not looked through.
+  - The message names the other drive and says what to do. Import skips a remote that overlaps an existing drive and logs why. Reconnecting a disconnected drive checks again.
+
+  Blocking was chosen over "the inner drive wins", because two drives on the same file would each upload, download and trash it on their own. That is a sure way to create conflicts or lose a delete.
+- **The live-test aliases are never imported** (any alias into a `_synclone-test` folder), unless `SYNCLONE_ONLY_REMOTES` names them, which is how `scripts/trial.ps1` uses them.
+- **Folder renamed, moved or deleted in the cloud:** the drive is held.
+  - Detection: every full poll first stats the folder. So does `stat_remote`, before anything reads "not there" as a delete (rule 6 would turn that into removing the local copy), and so does `apply_missing`.
+  - When the folder is gone, `attention` gets a plain explanation. While it is set, no ops run, hot folders are skipped, and nothing local is touched.
+  - The tray says "Attention needed" and "<name> (attention needed)". The new Details… window (drive submenu) shows the explanation.
+  - When the folder is back under the same name, the next poll clears the hold and syncing resumes.
+  - A rename cannot be followed: rclone has no change feed (D-031), and a folder ID is not stable across services. So the explanation says to disconnect and add the folder again.
+  - Disconnecting a held drive first copies every downloaded file to the Recovered folder, not just unsynced edits, because the cloud copy may be gone.
+- **Signing out** of an account that other drives also use is refused, since it would break them.
+- **Vocabulary:** the wizard says "cloud" and "folder". `remote:Folder/Subfolder` appears only in the "What does this do?" note, the Details window's note, the disconnect details, logs and the CLI (`tests/ui_text.rs` passes).
