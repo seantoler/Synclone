@@ -568,3 +568,126 @@ fn is_our_rclone(pid: u32, e: &Env) -> bool {
         .map(|c| c.contains(&e.path("rclone.conf").display().to_string()))
         .unwrap_or(false)
 }
+
+/// Every file under `dir` that is not inside `except` (relative, `/`), with
+/// its content: what a folder drive must never change (D-034).
+fn outside(dir: &Path, except: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/");
+            if p.is_dir() {
+                stack.push(p);
+            } else if !(rel == except || rel.starts_with(&format!("{except}/"))) {
+                out.insert(rel, std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn one_folder_of_a_cloud_against_the_local_backend() {
+    let mut e = Env::new();
+    let d = e.data();
+    write(&d.join("top.txt"), b"top");
+    write(&d.join("Work/secret.txt"), b"secret");
+    write(&d.join("Work/Projects/a.txt"), b"a");
+    write(&d.join("Work/Projects/sub/deep/b.txt"), b"b");
+    write(&d.join("Work/Projects2/lookalike.txt"), b"z");
+    write(&d.join("Work/Other/o.txt"), b"o");
+    write(&d.join("Workshop/w.txt"), b"w");
+    let before = outside(&d, "Work/Projects");
+    e.start();
+
+    // Sign in and connect one folder, two levels down.
+    let remote = format!("remote={}", d.display());
+    let v = e.ctl(&["drive", "add", "alias", "--param", &remote, "--folder", "Work/Projects"]);
+    assert_eq!(v["name"], "Projects", "the default name is the folder's");
+    assert_eq!(v["location"], "alias:Work/Projects");
+    // The same sign-in, another folder, in the rclone form.
+    let v = e.ctl(&["drive", "connect", "alias:Work/Other"]);
+    assert_eq!(v["name"], "Other");
+    let conf = std::fs::read_to_string(e.path("rclone.conf")).unwrap();
+    assert_eq!(conf.matches("type = alias").count(), 1, "one sign-in: {conf}");
+    // Overlapping folders are refused with a plain reason.
+    let err = e
+        .try_ctl(&["drive", "connect", "alias", "--folder", "Work"])
+        .unwrap_err();
+    assert!(err.contains("already syncs the folder"), "{err}");
+    let err = e.try_ctl(&["drive", "connect", "alias:Work/Projects/sub"]).unwrap_err();
+    assert!(err.contains("this folder is inside that one"), "{err}");
+    let err = e.try_ctl(&["drive", "connect", "alias:Nope"]).unwrap_err();
+    assert!(err.contains("There is no folder"), "{err}");
+    let f = e.ctl(&["drive", "folders", "alias:Work"]);
+    assert_eq!(f["folders"], serde_json::json!(["Other", "Projects", "Projects2"]));
+
+    // The folder is the drive's root: nothing above it shows up.
+    e.ctl(&["sync"]);
+    let local = e.root().join("Projects");
+    assert!(local.join("a.txt.sclstub").exists(), "{:?}", list_dir(&local));
+    let top: Vec<String> = std::fs::read_dir(&local)
+        .unwrap()
+        .map(|x| x.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        !top.iter().any(|n| n.contains("secret") || n.contains("top")),
+        "{top:?}"
+    );
+    assert_eq!(names(&e.ctl(&["ls", "Projects/sub/deep"])), vec!["b.txt"]);
+    e.ctl(&["open", "Projects/sub/deep/b.txt"]);
+    assert_eq!(std::fs::read(local.join("sub/deep/b.txt")).unwrap(), b"b");
+
+    // Uploads land inside the folder; deletes leave via the trash, inside it.
+    write(&local.join("new/n.txt"), b"new");
+    e.wait_for("upload into the folder", || d.join("Work/Projects/new/n.txt").exists());
+    std::fs::remove_file(local.join("a.txt.sclstub")).unwrap();
+    e.wait_for("trash entry", || {
+        e.ctl(&["trash", "list"]).as_array().map(|a| a.len()) == Some(1)
+    });
+    e.ctl(&["trash", "empty", "--yes"]);
+    assert!(!d.join("Work/Projects/a.txt").exists());
+    assert_eq!(
+        outside(&d, "Work/Projects"),
+        before,
+        "nothing outside the folder changed"
+    );
+
+    // The folder is renamed in the cloud: attention needed, nothing local removed.
+    std::fs::rename(d.join("Work/Projects"), d.join("Work/Renamed")).unwrap();
+    e.ctl(&["sync"]);
+    let list = e.ctl(&["drive", "list"]);
+    let p = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "Projects")
+        .unwrap();
+    let why = p["attention"].as_str().expect("attention");
+    assert!(why.contains("can no longer be found"), "{why}");
+    assert_eq!(e.ctl(&["status"])["state"], "Attention needed");
+    assert_eq!(std::fs::read(local.join("sub/deep/b.txt")).unwrap(), b"b");
+    assert_eq!(std::fs::read(local.join("new/n.txt")).unwrap(), b"new");
+    write(&local.join("while-gone.txt"), b"later");
+    e.ctl(&["sync"]);
+    assert!(!d.join("Work/Projects").exists(), "not recreated while on hold");
+    assert!(!d.join("Work/Renamed/while-gone.txt").exists());
+
+    // Renamed back: syncing resumes by itself and the waiting file uploads.
+    std::fs::rename(d.join("Work/Renamed"), d.join("Work/Projects")).unwrap();
+    e.ctl(&["sync"]);
+    let list = e.ctl(&["drive", "list"]);
+    let p = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "Projects")
+        .unwrap();
+    assert!(p["attention"].is_null(), "{p}");
+    e.wait_for("upload after the folder came back", || {
+        d.join("Work/Projects/while-gone.txt").exists()
+    });
+    assert_eq!(outside(&d, "Work/Projects"), before);
+}

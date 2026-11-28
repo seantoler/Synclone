@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use synclone_core::db::Db;
+use synclone_core::engine::drives::service_name;
 use synclone_core::provider::Provider;
 use synclone_core::*;
 use synclone_provider_stub::StubProvider;
@@ -452,6 +453,16 @@ impl Daemon {
         self.engine.provider.content_path(d, &RelPath::root())
     }
 
+    fn drive_json(&self, d: &Drive) -> Value {
+        json!({
+            "id": d.id,
+            "name": d.display_name,
+            "folder": self.folder(d),
+            "cloud_folder": d.root_path,
+            "location": d.location(),
+        })
+    }
+
     fn drive_arg(&self, p: &Value) -> Result<Drive> {
         if let Some(id) = p.get("drive_id").and_then(Value::as_i64) {
             return self.engine.drive(id);
@@ -482,7 +493,11 @@ impl Daemon {
                     unsyncable += e.db.unsyncable_items(d.id)?.len();
                 }
                 let all_paused = !drives.is_empty() && drives.iter().all(|d| d.paused);
-                let state = if failed > 0 || conflicts > 0 || unsyncable > 0 {
+                let held = drives
+                    .iter()
+                    .filter(|d| d.state == DriveState::Connected && d.attention.is_some())
+                    .count();
+                let state = if failed > 0 || conflicts > 0 || unsyncable > 0 || held > 0 {
                     "Attention needed"
                 } else if all_paused {
                     "Paused"
@@ -501,6 +516,7 @@ impl Daemon {
                     "trash": e.trash_summary()?,
                     "conflicts": conflicts,
                     "unsyncable": unsyncable,
+                    "drives_needing_attention": held,
                     "rclone": format!("{:?}", self.rclone.state()),
                     "sync_root": self.config.sync_root,
                 })
@@ -518,6 +534,10 @@ impl Daemon {
                         "paused": d.paused,
                         "imported": d.imported,
                         "folder": self.folder(&d),
+                        // The folder of the cloud it shows ("" = all of it).
+                        "cloud_folder": d.root_path,
+                        "location": d.location(),
+                        "attention": d.attention,
                     }));
                 }
                 Value::Array(out)
@@ -534,12 +554,13 @@ impl Daemon {
                         .collect(),
                 )
             }
-            "drive.add" => {
+            "drive.add" | "drive.sign_in" => {
                 let kind = p
                     .get("type")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("which kind of cloud storage?"))?;
                 let name = p.get("name").and_then(Value::as_str);
+                let root = p.get("root_path").and_then(Value::as_str).unwrap_or("");
                 let params: Map<String, Value> =
                     p.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
                 let mut unanswered = Vec::new();
@@ -553,9 +574,19 @@ impl Daemon {
                         let _ = ev.send(json!({"open_browser": url}));
                     }
                 };
-                let r = e.add_drive(kind, name, params, &mut ask, &mut on_event).await;
+                // `drive.sign_in`: the wizard signs in first and picks the
+                // whole cloud or one folder afterwards (D-034).
+                let r = if method == "drive.sign_in" {
+                    e.sign_in(kind, service_name(kind), params, &mut ask, &mut on_event)
+                        .await
+                        .map(|remote| json!({"remote": remote}))
+                } else {
+                    e.add_drive(kind, name, params, root, &mut ask, &mut on_event)
+                        .await
+                        .map(|d| self.drive_json(&d))
+                };
                 match r {
-                    Ok(d) => json!({"id": d.id, "name": d.display_name, "folder": self.folder(&d)}),
+                    Ok(v) => v,
                     Err(err) if !unanswered.is_empty() => {
                         bail!(
                             "{err:#}. Provide these settings with --param name=value: {}",
@@ -566,12 +597,40 @@ impl Daemon {
                 }
             }
             "drive.connect" => {
+                let spec = p
+                    .get("remote")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("which remote?"))?;
+                // `remote`, or the rclone form `remote:Folder/Subfolder`.
+                let (remote, mut root) = synclone_core::scope::parse_location(spec)?;
+                if let Some(r) = p.get("root_path").and_then(Value::as_str) {
+                    root = synclone_core::scope::normalize_root(r)?;
+                }
+                let d = e
+                    .connect_folder(&remote, &root, p.get("name").and_then(Value::as_str))
+                    .await?;
+                self.drive_json(&d)
+            }
+            "drive.accounts" => {
+                let kind = p.get("type").and_then(Value::as_str).unwrap_or("");
+                serde_json::to_value(e.accounts(kind).await?)?
+            }
+            "drive.folders" => {
                 let remote = p
                     .get("remote")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("which remote?"))?;
-                let d = e.connect_remote(remote, p.get("name").and_then(Value::as_str)).await?;
-                json!({"id": d.id, "name": d.display_name, "folder": self.folder(&d)})
+                let path = p.get("path").and_then(Value::as_str).unwrap_or("");
+                let path = synclone_core::scope::normalize_root(path)?;
+                json!({"path": path, "folders": e.list_folders(remote, &path).await?})
+            }
+            "drive.check_folder" => {
+                let remote = p
+                    .get("remote")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("which remote?"))?;
+                let root = p.get("root_path").and_then(Value::as_str).unwrap_or("");
+                serde_json::to_value(e.check_folder(remote, root).await?)?
             }
             "drive.import" => {
                 let added = e.import_remotes().await?;
