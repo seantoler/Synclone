@@ -48,11 +48,23 @@ impl Engine {
             hash_types: d.hash_type.iter().cloned().collect(),
             ..Default::default()
         };
-        Ok(self
-            .api
-            .stat(&d.fs(), &d.remote_path(p), &opts)
+        let found = self
+            .cloud(d)
+            .stat(p, &opts)
             .await?
-            .map(|e| remote_meta(&e, d.hash_type.as_deref())))
+            .map(|e| remote_meta(&e, d.hash_type.as_deref()));
+        // Nothing there, on a drive showing one folder: make sure the folder
+        // itself still exists before anything reads this as a delete (rule
+        // 6 would remove the local copy) or uploads into a folder the user
+        // removed (D-034).
+        if found.is_none() && d.is_folder_drive() && !self.check_root(d.id).await? {
+            anyhow::bail!(
+                "the folder {} of {} is gone from the cloud; the drive is on hold",
+                d.root_path,
+                d.display_name
+            );
+        }
+        Ok(found)
     }
 
     pub(crate) fn pinned(&self, d: DriveId, p: &RelPath) -> Result<bool> {
@@ -627,7 +639,7 @@ impl Engine {
         match (item, local, remote) {
             (None, LocalStatus::Dir, None) => {
                 // New local folder.
-                self.api.mkdir(&d.fs(), &d.remote_path(p)).await?;
+                self.cloud(d).mkdir(p).await?;
                 let r = self.stat_remote(d, p).await?.unwrap_or(RemoteMeta {
                     is_dir: true,
                     size: 0,
@@ -699,7 +711,7 @@ impl Engine {
                     // Children still being handled; look again shortly.
                     return Ok(self.defer("children pending"));
                 }
-                self.api.mkdir(&d.fs(), &d.remote_path(p)).await?;
+                self.cloud(d).mkdir(p).await?;
                 let r = self.stat_remote(d, p).await?;
                 let mut it = it;
                 it.remote = r.clone();
@@ -829,8 +841,8 @@ impl Engine {
         }
         let path = self.provider.content_path(d, p);
         let (dir, name) = split_local(&path)?;
-        self.api
-            .copyfile(&dir, &name, &d.fs(), &d.remote_path(p))
+        self.cloud(d)
+            .upload(&dir, &name, p)
             .await
             .with_context(|| format!("uploading {p}"))?;
         let r = self
@@ -883,13 +895,8 @@ impl Engine {
         let (stage_dir, stage_name) = self.stage_path(d)?;
         let staged = stage_dir.join(&stage_name);
         let result = async {
-            self.api
-                .copyfile(
-                    &d.fs(),
-                    &d.remote_path(p),
-                    &stage_dir.display().to_string(),
-                    &stage_name,
-                )
+            self.cloud(d)
+                .download(p, &stage_dir.display().to_string(), &stage_name)
                 .await
                 .with_context(|| format!("downloading {p}"))?;
             let meta = std::fs::metadata(&staged).with_context(|| format!("downloaded {p} is missing"))?;
@@ -1194,12 +1201,10 @@ impl Engine {
             return self.reconcile(d, to, Want::Sync).await;
         }
         if it.is_dir {
-            self.api
-                .movedir(&d.fs(), &d.remote_path(from), &d.remote_path(to))
-                .await?;
+            self.cloud(d).movedir(from, to).await?;
         } else {
-            self.api
-                .movefile(&d.fs(), &d.remote_path(from), &d.fs(), &d.remote_path(to))
+            self.cloud(d)
+                .movefile(from, to)
                 .await
                 .with_context(|| format!("renaming {from} to {to}"))?;
         }

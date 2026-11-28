@@ -152,7 +152,7 @@ impl Engine {
     pub async fn poll_hot(&self, drive_id: DriveId) -> Result<HotReport> {
         let mut report = HotReport::default();
         let d = self.drive(drive_id)?;
-        if d.state != DriveState::Connected || d.paused {
+        if d.state != DriveState::Connected || d.paused || d.attention.is_some() {
             return Ok(report);
         }
         let backend = self.base_backend(&d).await;

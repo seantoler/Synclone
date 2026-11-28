@@ -10,6 +10,7 @@ use synclone_rclone::config_flow::{self, Answer, FlowEvent, FlowSettings};
 use synclone_rclone::ConfigQuestion;
 
 use super::Engine;
+use crate::scope;
 use crate::types::*;
 
 /// Friendly names for the backends people are most likely to connect.
@@ -32,6 +33,38 @@ pub fn service_name(kind: &str) -> &str {
 
 /// How long a missing drive folder must stay missing to count as removed.
 pub const ROOT_CHECK_DELAY_MS: i64 = 2_000;
+
+/// rclone types that show another remote (or a folder of it) under a new
+/// name. The overlap check looks through them to the storage underneath.
+const WRAPPERS: &[&str] = &["alias", "crypt", "chunker", "compress", "hasher"];
+
+/// Where a folder of a remote really is, underneath any wrappers: a remote
+/// that stores data itself (`gdrive:`), or a local folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Underlying {
+    pub storage: String,
+    pub path: String,
+}
+
+/// A signed-in account the wizard can use again (D-034).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Account {
+    /// rclone remote name.
+    pub remote: String,
+    /// Names of the drives that already use it.
+    pub drives: Vec<String>,
+}
+
+/// What the wizard learns about a folder before connecting it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FolderCheck {
+    /// Normalised folder path ("" for the whole cloud).
+    pub root_path: String,
+    /// rclone form, `remote:Folder/Subfolder`.
+    pub location: String,
+    /// Default drive name: the folder's name (or the service's), made unique.
+    pub suggested_name: String,
+}
 
 /// What a disconnect would leave behind.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -114,7 +147,7 @@ impl Engine {
 
     /// Ask the remote what it can do and store the comparison rules.
     pub async fn probe_drive(&self, drive: &mut Drive) -> Result<()> {
-        let info = self.api.fsinfo(&drive.fs()).await?;
+        let info = self.cloud(drive).fsinfo().await?;
         drive.hash_type = info.preferred_hash();
         drive.keeps_mod_times = info.keeps_mod_times();
         drive.time_tolerance_ns = info.time_tolerance_ns();
@@ -146,6 +179,7 @@ impl Engine {
             time_tolerance_ns: 1_000_000_000,
             keeps_mod_times: true,
             poll_interval_secs: self.settings.default_poll_secs,
+            attention: None,
         }
     }
 
@@ -193,6 +227,30 @@ impl Engine {
             }
             let cfg = self.api.config_get(&r).await.unwrap_or_default();
             let kind = cfg.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+            // The live-test aliases (PLAN.md §7 layer 4) are test fixtures:
+            // only a trial that names them in SYNCLONE_ONLY_REMOTES gets them.
+            let named = self.settings.only_remotes.as_ref().is_some_and(|o| o.contains(&r));
+            if !named && is_test_alias(&cfg) {
+                continue;
+            }
+            // Never two drives on the same files (D-034).
+            if let Some(other) = self.overlapping_drive(&r, "", None).await? {
+                tracing::info!(
+                    "not importing {r}: its files are already synced by {}",
+                    other.display_name
+                );
+                self.db.log_activity(
+                    None,
+                    None,
+                    "drive",
+                    &format!(
+                        "Did not add \u{201c}{r}\u{201d}: its files are already synced by \u{201c}{}\u{201d}",
+                        other.display_name
+                    ),
+                    false,
+                );
+                continue;
+            }
             let display = self.unique_display_name(&r)?;
             let d = self.new_drive(&r, &kind, display, true);
             added.push(self.insert_and_register(d).await?);
@@ -200,18 +258,54 @@ impl Engine {
         Ok(added)
     }
 
-    /// The "Add cloud storage" flow: create the rclone remote (browser
-    /// sign-in, token or form) and connect it as a drive.
+    /// The "Add cloud storage" flow in one step: sign in, then connect the
+    /// whole cloud (`root_path` "") or one folder of it.
     pub async fn add_drive(
         &self,
         kind: &str,
         display_name: Option<&str>,
         parameters: Map<String, Value>,
+        root_path: &str,
         ask: &mut (dyn FnMut(&ConfigQuestion) -> Answer + Send),
         events: &mut (dyn FnMut(FlowEvent) + Send),
     ) -> Result<Drive> {
-        let display = self.unique_display_name(display_name.unwrap_or(service_name(kind)))?;
-        let remote = self.unique_remote_name(&display).await?;
+        let root = scope::normalize_root(root_path)?;
+        if let Some(n) = display_name {
+            // Refuse a clashing name before anyone signs in.
+            self.unique_display_name(n)?;
+        }
+        let remote = self
+            .sign_in(
+                kind,
+                display_name.unwrap_or(service_name(kind)),
+                parameters,
+                ask,
+                events,
+            )
+            .await?;
+        let display = display_name
+            .map(str::to_string)
+            .or_else(|| scope::folder_name(&root))
+            .unwrap_or_else(|| service_name(kind).to_string());
+        self.connect_folder(&remote, &root, Some(&display))
+            .await
+            .with_context(|| format!("signed in to {} (saved as {remote})", service_name(kind)))
+    }
+
+    /// Sign in to a service: create its rclone remote (browser sign-in,
+    /// token or form) without connecting a drive yet. Returns the remote's
+    /// name, made from `name_hint`. The remote is not imported as a
+    /// whole-cloud drive by itself: the wizard connects it, whole or one
+    /// folder (D-034).
+    pub async fn sign_in(
+        &self,
+        kind: &str,
+        name_hint: &str,
+        parameters: Map<String, Value>,
+        ask: &mut (dyn FnMut(&ConfigQuestion) -> Answer + Send),
+        events: &mut (dyn FnMut(FlowEvent) + Send),
+    ) -> Result<String> {
+        let remote = self.unique_remote_name(name_hint).await?;
         let mut parameters = parameters;
         let client = self.settings.google_client.as_ref();
         crate::oauth::apply_google_client(kind, &mut parameters, client);
@@ -227,15 +321,45 @@ impl Engine {
         .await
         .map_err(|e| anyhow::anyhow!("{}", crate::oauth::redact(&e.to_string(), client)))
         .with_context(|| format!("could not set up {}", service_name(kind)))?;
-        let d = self.new_drive(&remote, kind, display, false);
-        self.insert_and_register(d).await
+        self.keep_from_import(&remote)?;
+        Ok(remote)
     }
 
-    /// Connect an existing remote by name (CLI / tests).
+    fn keep_from_import(&self, remote: &str) -> Result<()> {
+        let mut hidden: Vec<String> = self
+            .db
+            .setting("hidden_remotes")?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if !hidden.iter().any(|h| h == remote) {
+            hidden.push(remote.to_string());
+            self.db
+                .set_setting("hidden_remotes", &serde_json::to_string(&hidden)?)?;
+        }
+        Ok(())
+    }
+
+    /// Connect an existing remote, whole (CLI / tests).
     pub async fn connect_remote(&self, remote: &str, display_name: Option<&str>) -> Result<Drive> {
-        if let Some(mut d) = self.db.drive_by_remote(remote)? {
+        self.connect_folder(remote, "", display_name).await
+    }
+
+    /// Connect a remote, whole (`root` "") or one folder of it, as a drive.
+    /// The same remote can back several drives, one per folder, as long as
+    /// no two of them overlap (D-034). Connecting the same folder again
+    /// reconnects its drive.
+    pub async fn connect_folder(&self, remote: &str, root: &str, display_name: Option<&str>) -> Result<Drive> {
+        let root = scope::normalize_root(root)?;
+        if let Some(mut d) = self.db.drive_by_location(remote, &root)? {
             if d.state == DriveState::Disconnected {
+                if let Some(other) = self.overlapping_drive(remote, &root, Some(d.id)).await? {
+                    bail!("{}", overlap_message(&other, &root));
+                }
+                if d.is_folder_drive() && !self.root_present(&d).await? {
+                    bail!("There is no folder \u{201c}{root}\u{201d} in this cloud any more.");
+                }
                 d.state = DriveState::Connected;
+                d.attention = None;
                 self.db.update_drive(&d)?;
                 self.db.ensure_root(d.id)?;
                 self.provider.register_drive(&d)?;
@@ -245,11 +369,205 @@ impl Engine {
         if !self.api.list_remotes().await?.iter().any(|r| r == remote) {
             bail!("rclone has no remote named \"{remote}\"");
         }
+        let check = self.check_folder(remote, &root).await?;
         let cfg = self.api.config_get(remote).await.unwrap_or_default();
         let kind = cfg.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-        let display = self.unique_display_name(display_name.unwrap_or(remote))?;
-        let d = self.new_drive(remote, &kind, display, false);
-        self.insert_and_register(d).await
+        let display = match display_name {
+            Some(n) => self.unique_display_name(n)?,
+            None if root.is_empty() => self.unique_display_name(remote)?,
+            None => check.suggested_name,
+        };
+        let mut d = self.new_drive(remote, &kind, display, false);
+        d.root_path = root;
+        let d = self.insert_and_register(d).await?;
+        if d.is_folder_drive() {
+            tracing::info!("{} shows {}", d.display_name, d.location());
+        }
+        Ok(d)
+    }
+
+    /// Before connecting `root` of `remote`: it must be a folder there, and
+    /// no connected drive may already sync it, part of it, or a folder
+    /// around it. Returns the default name for the drive.
+    pub async fn check_folder(&self, remote: &str, root: &str) -> Result<FolderCheck> {
+        let root = scope::normalize_root(root)?;
+        if let Some(other) = self.overlapping_drive(remote, &root, None).await? {
+            bail!("{}", overlap_message(&other, &root));
+        }
+        if !root.is_empty() {
+            match self.api.stat(&format!("{remote}:"), &root, &Default::default()).await {
+                Ok(Some(e)) if e.is_dir => {}
+                Ok(Some(_)) => bail!("\u{201c}{root}\u{201d} is a file, not a folder."),
+                Ok(None) => bail!("There is no folder \u{201c}{root}\u{201d} in this cloud."),
+                Err(e) if e.is_not_found() => bail!("There is no folder \u{201c}{root}\u{201d} in this cloud."),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let kind = self
+            .api
+            .config_get(remote)
+            .await
+            .ok()
+            .and_then(|c| c.get("type").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+        let base = scope::folder_name(&root).unwrap_or_else(|| service_name(&kind).to_string());
+        Ok(FolderCheck {
+            location: scope::location(remote, &root),
+            suggested_name: self.unique_display_name(&base)?,
+            root_path: root,
+        })
+    }
+
+    /// Subfolders of `path` in `remote`, for the wizard's folder picker.
+    /// This reads names only, before any drive exists for them.
+    pub async fn list_folders(&self, remote: &str, path: &str) -> Result<Vec<String>> {
+        let path = scope::normalize_root(path)?;
+        let opts = synclone_rclone::ListOpts {
+            dirs_only: true,
+            no_mod_time: true,
+            ..Default::default()
+        };
+        let entries = match self.api.list(&format!("{remote}:"), &path, &opts).await {
+            Ok(e) => e,
+            Err(e) if e.is_not_found() => bail!("There is no folder \u{201c}{path}\u{201d} in this cloud."),
+            Err(e) => return Err(e.into()),
+        };
+        let mut names: Vec<String> = entries.into_iter().filter(|e| e.is_dir).map(|e| e.name).collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        Ok(names)
+    }
+
+    /// Accounts already signed in for a service (rclone remotes of that
+    /// type), so a second folder needs no new sign-in.
+    pub async fn accounts(&self, kind: &str) -> Result<Vec<Account>> {
+        let mut out = Vec::new();
+        for r in self.api.list_remotes().await? {
+            let cfg = self.api.config_get(&r).await.unwrap_or_default();
+            if cfg.get("type").and_then(Value::as_str) != Some(kind) || is_test_alias(&cfg) {
+                continue;
+            }
+            let drives = self
+                .db
+                .drives_on_remote(&r)?
+                .into_iter()
+                .map(|d| d.display_name)
+                .collect();
+            out.push(Account { remote: r, drives });
+        }
+        Ok(out)
+    }
+
+    /// Where a folder of a remote really is, looking through aliases and
+    /// other wrappers. A wrapper that changes names (crypt) is taken to
+    /// cover the whole folder it wraps, which can only make the overlap
+    /// check stricter.
+    pub async fn underlying(&self, remote: &str, root: &str) -> Underlying {
+        let mut name = remote.to_string();
+        let mut path = root.trim_matches('/').to_string();
+        for _ in 0..8 {
+            let Ok(cfg) = self.api.config_get(&name).await else {
+                break;
+            };
+            let kind = cfg.get("type").and_then(Value::as_str).unwrap_or("");
+            if !WRAPPERS.contains(&kind) {
+                break;
+            }
+            let target = cfg.get("remote").and_then(Value::as_str).unwrap_or("");
+            let (fs, tpath) = synclone_rclone::split_remote(target);
+            if kind != "alias" {
+                path.clear();
+            }
+            path = synclone_rclone::join_remote(&tpath, &path);
+            if !fs.ends_with(':') {
+                // A local folder (`C:\...`, `/...`). All local folders are one
+                // storage, so that `C:\x` and `C:\x\y` are seen to overlap.
+                let local = fs.replace('\\', "/").to_lowercase();
+                return Underlying {
+                    storage: "local:".into(),
+                    path: synclone_rclone::join_remote(&local, &path.to_lowercase()),
+                };
+            }
+            name = fs.trim_end_matches(':').to_string();
+        }
+        Underlying {
+            storage: format!("{name}:"),
+            path,
+        }
+    }
+
+    /// A connected drive (other than `except`) that already syncs `root`
+    /// of `remote`, part of it, or a folder around it.
+    pub async fn overlapping_drive(&self, remote: &str, root: &str, except: Option<DriveId>) -> Result<Option<Drive>> {
+        let mine = self.underlying(remote, root).await;
+        for d in self.db.drives()? {
+            if Some(d.id) == except || d.state != DriveState::Connected {
+                continue;
+            }
+            let same_remote = d.remote_name == remote && scope::paths_overlap(&d.root_path, root);
+            let theirs = self.underlying(&d.remote_name, &d.root_path).await;
+            if same_remote || (theirs.storage == mine.storage && scope::paths_overlap(&theirs.path, &mine.path)) {
+                return Ok(Some(d));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a folder drive's folder is still in the cloud (always true
+    /// for a whole-cloud drive). A listing error other than "not found"
+    /// is passed on: an outage is not a deleted folder.
+    pub async fn root_present(&self, d: &Drive) -> Result<bool> {
+        if !d.is_folder_drive() {
+            return Ok(true);
+        }
+        match self.cloud(d).stat(&RelPath::root(), &Default::default()).await {
+            Ok(Some(e)) => Ok(e.is_dir),
+            Ok(None) => Ok(false),
+            Err(e) if e.is_not_found() => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Check a folder drive's folder and hold or release the drive: while
+    /// the folder is gone, nothing on the drive syncs and nothing local is
+    /// removed (D-034). Returns whether the folder is there.
+    pub async fn check_root(&self, id: DriveId) -> Result<bool> {
+        let d = self.drive(id)?;
+        let present = self.root_present(&d).await?;
+        if !present && d.attention.is_none() {
+            let why = format!(
+                "The folder \u{201c}{}\u{201d} can no longer be found in the cloud. It may have been renamed, moved or deleted there. \
+                 Synclone has stopped syncing \u{201c}{}\u{201d} and has not changed or removed anything on this computer. \
+                 If the folder comes back under the same name, syncing starts again by itself. \
+                 If you renamed or moved it, disconnect \u{201c}{}\u{201d} and add the folder again; \
+                 files you downloaded are kept in a Recovered folder when you disconnect.",
+                d.root_path,
+                d.display_name,
+                d.display_name
+            );
+            self.db.set_attention(id, Some(&why))?;
+            tracing::warn!("{}: {} is gone; holding the drive", d.display_name, d.location());
+            self.db.log_activity(
+                Some(id),
+                None,
+                "drive",
+                &format!(
+                    "{}: the folder \u{201c}{}\u{201d} is gone from the cloud; syncing stopped",
+                    d.display_name, d.root_path
+                ),
+                true,
+            );
+        } else if present && d.attention.is_some() {
+            self.db.set_attention(id, None)?;
+            tracing::info!("{}: {} is back; syncing again", d.display_name, d.location());
+            self.db.log_activity(
+                Some(id),
+                None,
+                "drive",
+                &format!("{}: the folder is back; syncing again", d.display_name),
+                false,
+            );
+        }
+        Ok(present)
     }
 
     /// Local work that would be lost by disconnecting now.
@@ -285,7 +603,22 @@ impl Engine {
     /// first copied to the Recovered folder.
     pub async fn disconnect(&self, id: DriveId, recover: bool) -> Result<Option<PathBuf>> {
         let mut d = self.drive(id)?;
-        let pending = self.pending_work(id)?;
+        let mut pending = self.pending_work(id)?;
+        let mut recover = recover;
+        if d.attention.is_some() {
+            // The drive's folder is gone from the cloud: what is on this
+            // computer may be the only copy. Keep every downloaded file.
+            for it in self.db.subtree(id, &RelPath::root())? {
+                if !it.is_dir
+                    && it.local_state == LocalState::Downloaded
+                    && matches!(self.provider.local_status(&d, &it.path), Ok(LocalStatus::File(_)))
+                    && !pending.unsynced.contains(&it.path)
+                {
+                    pending.unsynced.push(it.path);
+                }
+            }
+            recover = true;
+        }
         let mut recovered = None;
         if !pending.unsynced.is_empty() {
             if !recover {
@@ -376,6 +709,22 @@ impl Engine {
     /// remote (a config change only: nothing in the cloud is touched).
     pub async fn forget_drive(&self, id: DriveId, sign_out: bool) -> Result<()> {
         let d = self.drive(id)?;
+        if sign_out {
+            let others: Vec<String> = self
+                .db
+                .drives_on_remote(&d.remote_name)?
+                .into_iter()
+                .filter(|o| o.id != id)
+                .map(|o| o.display_name)
+                .collect();
+            if !others.is_empty() {
+                bail!(
+                    "{} uses the same sign-in as {}; disconnect without signing out, or remove those first",
+                    d.display_name,
+                    others.join(", ")
+                );
+            }
+        }
         if d.state == DriveState::Connected {
             self.disconnect(id, false).await?;
         }
@@ -406,6 +755,37 @@ impl Engine {
     pub fn arc(self: &Arc<Self>) -> Arc<Self> {
         self.clone()
     }
+}
+
+/// The text shown when a folder would be synced by two drives.
+pub fn overlap_message(other: &Drive, root: &str) -> String {
+    let root = root.trim_matches('/');
+    let theirs = other.root_path.trim_matches('/');
+    let n = &other.display_name;
+    let what = if theirs.is_empty() {
+        format!("\u{201c}{n}\u{201d} already syncs all of this cloud")
+    } else if theirs.eq_ignore_ascii_case(root) {
+        format!("\u{201c}{n}\u{201d} already syncs this folder")
+    } else if root.is_empty() || scope::within_root(&root.to_lowercase(), &theirs.to_lowercase()) {
+        format!("\u{201c}{n}\u{201d} already syncs the folder \u{201c}{theirs}\u{201d}, which is inside it")
+    } else {
+        format!(
+            "\u{201c}{n}\u{201d} already syncs the folder \u{201c}{theirs}\u{201d}, and this folder is inside that one"
+        )
+    };
+    format!(
+        "{what}. Synclone never syncs the same files from two cloud drives. Pick a folder outside \u{201c}{n}\u{201d}, or disconnect \u{201c}{n}\u{201d} first."
+    )
+}
+
+/// An alias into a `_synclone-test` folder: a live-test fixture (§7 layer 4).
+fn is_test_alias(cfg: &Map<String, Value>) -> bool {
+    cfg.get("type").and_then(Value::as_str) == Some("alias")
+        && cfg
+            .get("remote")
+            .and_then(Value::as_str)
+            .map(|t| t.split([':', '/', '\\']).any(|seg| seg == "_synclone-test"))
+            .unwrap_or(false)
 }
 
 /// Make a string safe as a folder name on Windows and macOS.

@@ -45,12 +45,23 @@ struct Inner {
     stores: HashMap<String, MockStore>,
     config: BTreeMap<String, Map<String, Value>>,
     calls: Vec<String>,
+    addressed: Vec<Addressed>,
     faults: HashMap<String, VecDeque<RcloneError>>,
     next_id: u64,
     oauth: Option<(String, OAuthOutcome)>,
     bwlimit: String,
     clock_offset_secs: i64,
     latency_ms: u64,
+}
+
+/// One location a call named: which call, which fs, which path in it.
+/// Tests use these to prove a drive never addressed anything outside its
+/// folder (D-034).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Addressed {
+    pub method: String,
+    pub fs: String,
+    pub path: String,
 }
 
 /// See the module docs.
@@ -119,6 +130,12 @@ impl MockRclone {
         m.insert("type".into(), Value::String("memory".into()));
         g.config.insert(name.to_string(), m);
         g.stores.entry(format!("{name}:")).or_default();
+    }
+
+    /// Add a remote with these settings (e.g. an alias:
+    /// `{"type": "alias", "remote": "r:Work"}`). It stores nothing itself.
+    pub fn add_remote_with(&self, name: &str, settings: Map<String, Value>) {
+        self.inner.lock().unwrap().config.insert(name.to_string(), settings);
     }
 
     // ---- direct access to remote contents (the "other device") ----
@@ -267,7 +284,21 @@ impl MockRclone {
         self.inner.lock().unwrap().calls.clone()
     }
 
+    /// Every location named by a call that takes one (see [`Addressed`]).
+    pub fn addressed(&self) -> Vec<Addressed> {
+        self.inner.lock().unwrap().addressed.clone()
+    }
+
+    fn note(&self, method: &str, fs: &str, path: &str) {
+        self.inner.lock().unwrap().addressed.push(Addressed {
+            method: method.to_string(),
+            fs: fs.to_string(),
+            path: path.trim_matches('/').to_string(),
+        });
+    }
+
     pub fn clear_calls(&self) {
+        self.inner.lock().unwrap().addressed.clear();
         self.inner.lock().unwrap().calls.clear();
     }
 
@@ -709,6 +740,7 @@ impl RcloneApi for MockRclone {
     }
 
     async fn list(&self, fs: &str, remote: &str, opts: &ListOpts) -> Result<Vec<RemoteEntry>> {
+        self.note("operations/list", fs, remote);
         self.enter("operations/list")?;
         if is_local(fs) {
             return Err(RcloneError::new(
@@ -776,6 +808,7 @@ impl RcloneApi for MockRclone {
     }
 
     async fn stat(&self, fs: &str, remote: &str, opts: &ListOpts) -> Result<Option<RemoteEntry>> {
+        self.note("operations/stat", fs, remote);
         self.enter("operations/stat")?;
         self.pause().await;
         if is_local(fs) {
@@ -819,6 +852,7 @@ impl RcloneApi for MockRclone {
     }
 
     async fn fsinfo(&self, fs: &str) -> Result<FsInfo> {
+        self.note("operations/fsinfo", fs, "");
         self.enter("operations/fsinfo")?;
         let mut features = BTreeMap::new();
         features.insert("CanHaveEmptyDirectories".to_string(), true);
@@ -834,6 +868,7 @@ impl RcloneApi for MockRclone {
     }
 
     async fn about(&self, fs: &str) -> Result<About> {
+        self.note("operations/about", fs, "");
         self.enter("operations/about")?;
         let used: i64 = self.store(fs).files.values().map(|o| o.data.len() as i64).sum();
         Ok(About {
@@ -845,6 +880,7 @@ impl RcloneApi for MockRclone {
     }
 
     async fn hashsum_file(&self, fs: &str, remote: &str, hash_type: &str) -> Result<Option<String>> {
+        self.note("operations/hashsumfile", fs, remote);
         self.enter("operations/hashsumfile")?;
         if hash_type != "md5" {
             return Ok(None);
@@ -854,6 +890,8 @@ impl RcloneApi for MockRclone {
     }
 
     async fn copyfile(&self, src_fs: &str, src_remote: &str, dst_fs: &str, dst_remote: &str) -> Result<()> {
+        self.note("operations/copyfile", src_fs, src_remote);
+        self.note("operations/copyfile", dst_fs, dst_remote);
         self.enter("operations/copyfile")?;
         self.pause().await;
         let (data, t) = self.read_any(src_fs, src_remote, "operations/copyfile")?;
@@ -861,6 +899,8 @@ impl RcloneApi for MockRclone {
     }
 
     async fn movefile(&self, src_fs: &str, src_remote: &str, dst_fs: &str, dst_remote: &str) -> Result<()> {
+        self.note("operations/movefile", src_fs, src_remote);
+        self.note("operations/movefile", dst_fs, dst_remote);
         self.enter("operations/movefile")?;
         self.pause().await;
         if src_fs == dst_fs && !is_local(src_fs) {
@@ -882,6 +922,7 @@ impl RcloneApi for MockRclone {
     }
 
     async fn deletefile(&self, fs: &str, remote: &str) -> Result<()> {
+        self.note("operations/deletefile", fs, remote);
         self.enter("operations/deletefile")?;
         self.pause().await;
         self.store_for(fs)?;
@@ -897,6 +938,7 @@ impl RcloneApi for MockRclone {
     }
 
     async fn mkdir(&self, fs: &str, remote: &str) -> Result<()> {
+        self.note("operations/mkdir", fs, remote);
         self.enter("operations/mkdir")?;
         self.store_for(fs)?;
         let mut g = self.inner.lock().unwrap();
@@ -912,6 +954,7 @@ impl RcloneApi for MockRclone {
     }
 
     async fn rmdir(&self, fs: &str, remote: &str) -> Result<()> {
+        self.note("operations/rmdir", fs, remote);
         self.enter("operations/rmdir")?;
         let p = remote.trim_matches('/').to_string();
         let mut g = self.inner.lock().unwrap();
@@ -933,6 +976,7 @@ impl RcloneApi for MockRclone {
     }
 
     async fn purge(&self, fs: &str, remote: &str) -> Result<()> {
+        self.note("operations/purge", fs, remote);
         self.enter("operations/purge")?;
         if !self.exists(fs, remote)
             && !self
@@ -948,6 +992,8 @@ impl RcloneApi for MockRclone {
     }
 
     async fn movedir(&self, fs: &str, src: &str, dst: &str) -> Result<()> {
+        self.note("sync/move", fs, src);
+        self.note("sync/move", fs, dst);
         self.enter("sync/move")?;
         let s = self.store(fs);
         let prefix = format!("{}/", src.trim_matches('/'));

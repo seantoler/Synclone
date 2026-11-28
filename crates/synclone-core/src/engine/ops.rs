@@ -36,7 +36,7 @@ impl Engine {
             .db
             .drives()?
             .into_iter()
-            .filter(|d| d.paused || d.state != DriveState::Connected)
+            .filter(|d| d.paused || d.state != DriveState::Connected || d.attention.is_some())
             .map(|d| d.id)
             .collect();
         due.retain(|op| !paused.contains(&op.drive_id) && seen.insert((op.drive_id, op.path.clone())));

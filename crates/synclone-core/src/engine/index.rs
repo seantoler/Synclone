@@ -110,6 +110,13 @@ impl Engine {
         if drive.state != DriveState::Connected {
             return Ok(PollReport::default());
         }
+        // A drive showing one folder: if that folder is gone, hold the
+        // drive instead of reading its absence as deleted files (D-034).
+        if !self.check_root(drive.id).await? {
+            self.db.set_last_poll(drive.id, self.now())?;
+            return Ok(PollReport::default());
+        }
+        let drive = self.drive(drive_id)?;
         self.db.ensure_root(drive.id)?;
         let mut report = PollReport::default();
         let mut missing: Vec<Item> = Vec::new();
@@ -156,13 +163,11 @@ impl Engine {
         report: &mut PollReport,
         missing: &mut Vec<Item>,
     ) -> Result<Vec<(RelPath, bool)>> {
-        let fs = drive.fs();
-        let remote = drive.remote_path(&task.path);
-        let entries = match self.api.list(&fs, &remote, &self.list_opts(drive)).await {
+        let entries = match self.cloud(drive).list(&task.path, &self.list_opts(drive)).await {
             Ok(e) => e,
             // The folder vanished since its parent was listed: the parent's
             // next listing reports it.
-            Err(e) if e.kind == ErrorKind::NotFound && !task.path.is_root() => return Ok(Vec::new()),
+            Err(e) if e.is_not_found() && !task.path.is_root() => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
         report.listed_dirs += 1;
@@ -277,11 +282,7 @@ impl Engine {
             let old_gone = if old_parent == task.path {
                 !listed_names.contains(old.path.name())
             } else {
-                match self
-                    .api
-                    .stat(&drive.fs(), &drive.remote_path(&old.path), &ListOpts::default())
-                    .await
-                {
+                match self.cloud(drive).stat(&old.path, &ListOpts::default()).await {
                     Ok(None) => true,
                     Ok(Some(e)) => e.id.as_deref() != meta.id.as_deref(),
                     Err(e) => return Err(e.into()),
@@ -330,6 +331,11 @@ impl Engine {
 
     /// Items missing from their folder's listing: deleted remotely.
     pub(crate) async fn apply_missing(&self, drive: &Drive, missing: Vec<Item>, report: &mut PollReport) -> Result<()> {
+        // The drive's folder may have gone between listings: then nothing
+        // was deleted, the whole drive is missing (D-034).
+        if !missing.is_empty() && drive.is_folder_drive() && !self.check_root(drive.id).await? {
+            return Ok(());
+        }
         for m in missing {
             // Skip if it was renamed away or re-created meanwhile.
             let Some(cur) = self.db.item(drive.id, &m.path)? else {
@@ -363,7 +369,8 @@ impl Db {
 
 /// Classify a listing error for callers.
 pub fn is_rate_limited(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<RcloneError>()
+    e.chain()
+        .find_map(|c| c.downcast_ref::<RcloneError>())
         .map(|r| r.kind == ErrorKind::RateLimited)
         .unwrap_or(false)
 }

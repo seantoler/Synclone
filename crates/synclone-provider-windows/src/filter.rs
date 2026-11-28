@@ -88,9 +88,12 @@ impl Filter {
         cancel: &AtomicBool,
     ) -> Result<()> {
         let inner = &self.inner;
+        let path = d.remote_path(rel);
+        // Never read above the drive's folder (D-034).
+        synclone_core::scope::check(d, &path)?;
         let mut reader = inner
             .rt
-            .block_on(inner.rc.open_read(&d.fs(), &d.remote_path(rel), 0))
+            .block_on(inner.rc.open_read(&d.fs(), &path, 0))
             .map_err(|e| anyhow!("{e}"))?;
         if reader.total != size {
             // The cloud has another version: rule 1 updates the placeholder.
