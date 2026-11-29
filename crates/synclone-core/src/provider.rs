@@ -78,6 +78,23 @@ pub enum ProviderEvent {
         drive: DriveId,
         path: RelPath,
     },
+    /// A file or folder left its drive: to another drive, to the Synclone
+    /// folder itself, or out of the Synclone folder. Moving out is copying
+    /// (the owner's rule, 29 Nov): the cloud original stays and shows here
+    /// again as a placeholder, and nothing goes to Synclone's trash.
+    LocalMovedOut {
+        drive: DriveId,
+        path: RelPath,
+    },
+    /// A file or folder arrived at `path` from `from` in another drive.
+    /// What has content here is uploaded; what was only in the other cloud
+    /// (placeholders, folders never opened) is copied cloud to cloud.
+    LocalMovedIn {
+        drive: DriveId,
+        path: RelPath,
+        from_drive: DriveId,
+        from: RelPath,
+    },
     /// The user browsed into a folder.
     FolderEnumerated {
         drive: DriveId,

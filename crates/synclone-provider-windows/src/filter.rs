@@ -157,6 +157,35 @@ impl Filter {
     }
 }
 
+/// Whether `p` is in a Recycle Bin (`<volume>\$Recycle.Bin\...`).
+fn in_recycle_bin(p: &Path) -> bool {
+    p.components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
+}
+
+/// Something that arrived from elsewhere is not in sync here until the
+/// engine has uploaded or copied it (a moved file keeps the mark it had).
+fn mark_not_in_sync(p: &Path) {
+    let walk = |f: &Path| {
+        if let Ok(mut ph) = cloud_filter::placeholder::Placeholder::open(f) {
+            let _ = ph.mark_in_sync(false, None);
+        }
+    };
+    walk(p);
+    if p.is_dir() {
+        let mut stack = vec![p.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let q = e.path();
+                walk(&q);
+                if q.is_dir() {
+                    stack.push(q);
+                }
+            }
+        }
+    }
+}
+
 fn kind(e: &anyhow::Error) -> CloudErrorKind {
     let s = format!("{e:#}");
     if s.contains("cancelled") {
@@ -248,9 +277,18 @@ impl SyncFilter for Filter {
                     drive: d.id,
                     path: rel.clone(),
                 });
-                // Never indexed: wait for the engine to list it (§4.2).
+                // Never indexed: wait for the engine to list it (§4.2). A
+                // folder that just arrived from another drive also waits for
+                // its cloud copy, or it would be shown empty for good.
                 let until = Instant::now() + inner.list_wait;
-                while inner.db.listed_at(d.id, &rel).ok().flatten().is_none() && Instant::now() < until {
+                let copying = || {
+                    inner
+                        .db
+                        .ops_for(d.id)
+                        .map(|ops| ops.iter().any(|o| o.kind == "copyin" && rel.starts_with(&o.path)))
+                        .unwrap_or(false)
+                };
+                while (inner.db.listed_at(d.id, &rel).ok().flatten().is_none() || copying()) && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let mut infos = self.children_infos(&d, &rel, &path);
@@ -319,19 +357,30 @@ impl SyncFilter for Filter {
             // Moving a drive folder out is like deleting it: a disconnect.
             (Place::TopLevel(_), Place::Outside) => true,
             (Place::TopLevel(f), _) => inner.drive_by_folder(&f).is_none(),
-            (Place::Inside { folder: a, .. }, Place::Inside { folder: b, .. }) if a.eq_ignore_ascii_case(&b) => true,
-            // Leaving its drive: only a downloaded file can (its content is
-            // here); a placeholder or a folder would arrive empty.
-            (Place::Inside { .. }, _) => {
-                std::fs::symlink_metadata(&src).map(|m| m.is_file()).unwrap_or(false) && !win::is_dehydrated(&src)
-            }
+            // Leaving its drive is allowed for everything: moving out is
+            // copying (item 13, D-037). Out of the Synclone folder, Windows
+            // downloads the content first; into another drive, the engine
+            // copies what was only in the cloud. (Refusing it was bug 6:
+            // "The cloud operation is invalid".)
             _ => true,
         };
         if !ok {
             tracing::info!("refused moving {} to {}", src.display(), dst.display());
             return Err(CloudErrorKind::InvalidRequest);
         }
-        ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
+        ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)?;
+        // Out of its drive, but not into another drive (the "renamed"
+        // notification reports those) and not into the Recycle Bin (that is
+        // a delete): the source drive keeps its cloud original. Windows sends
+        // no "renamed" notification for a target outside the Synclone folder.
+        if let Some((d, rel)) = inner.locate(&src) {
+            let same_drive = inner.locate(&dst).map(|(o, _)| o.id == d.id).unwrap_or(false);
+            let other_drive = inner.locate(&dst).map(|(o, _)| o.id != d.id).unwrap_or(false);
+            if !rel.is_root() && !same_drive && !other_drive && !in_recycle_bin(&dst) {
+                inner.emit(ProviderEvent::LocalMovedOut { drive: d.id, path: rel });
+            }
+        }
+        Ok(())
     }
 
     fn renamed(&self, req: Request, info: info::Renamed) {
@@ -361,14 +410,28 @@ impl SyncFilter for Filter {
                         from: ra,
                         to: rb,
                     }),
-                    (a, b) => {
-                        if let Some((d, r)) = a {
-                            inner.emit(ProviderEvent::LocalDeleted { drive: d.id, path: r });
-                        }
-                        if let Some((d, r)) = b {
-                            inner.emit(ProviderEvent::LocalCreated { drive: d.id, path: r });
-                        }
+                    // From one drive to another: a copy (item 13, D-037).
+                    (Some((da, ra)), Some((db, rb))) => {
+                        mark_not_in_sync(&to);
+                        inner.emit(ProviderEvent::LocalMovedOut {
+                            drive: da.id,
+                            path: ra.clone(),
+                        });
+                        inner.emit(ProviderEvent::LocalMovedIn {
+                            drive: db.id,
+                            path: rb,
+                            from_drive: da.id,
+                            from: ra,
+                        });
                     }
+                    (Some(_), None) => {
+                        // Reported by the rename callback already.
+                    }
+                    (None, Some((d, r))) => {
+                        mark_not_in_sync(&to);
+                        inner.emit(ProviderEvent::LocalCreated { drive: d.id, path: r });
+                    }
+                    (None, None) => {}
                 }
             }
             _ => {}

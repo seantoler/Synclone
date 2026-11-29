@@ -421,3 +421,27 @@ async fn files_deleted_and_restored_in_the_cloud_come_back_every_time() {
         }
     }
 }
+
+/// Item 14: restored in the cloud inside a folder kept with "Always keep on
+/// this device", a file comes back downloaded.
+#[tokio::test]
+async fn a_file_restored_in_the_cloud_in_a_kept_folder_comes_back_downloaded() {
+    let h = harness().await;
+    h.put("kept/song.mp3", b"song");
+    h.sync().await;
+    h.eng.pin(h.d.id, &rp("kept"), true).await.unwrap();
+    h.eng.run_until_idle(true, 50).await.unwrap();
+    assert_eq!(h.read_local("kept/song.mp3").as_deref(), Some(&b"song"[..]));
+    let id = h.mock.id_of(FS, "kept/song.mp3").unwrap();
+    h.mock.remove(FS, "kept/song.mp3");
+    h.sync().await;
+    assert_eq!(h.status("kept/song.mp3"), LocalStatus::Absent);
+    h.mock.restore_with_id(FS, "kept/song.mp3", b"song", &id);
+    h.sync().await;
+    assert_eq!(
+        h.read_local("kept/song.mp3").as_deref(),
+        Some(&b"song"[..]),
+        "{:?}",
+        h.status("kept/song.mp3")
+    );
+}

@@ -71,6 +71,11 @@ impl Engine {
         if self.db.item(d, p)?.map(|i| i.pinned).unwrap_or(false) {
             return Ok(true);
         }
+        // Freed by the user inside a kept folder: the folder's setting does
+        // not bring it back (item 15).
+        if self.db.is_freed(d, p)? {
+            return Ok(false);
+        }
         for a in p.ancestors() {
             if self.db.item(d, &a)?.map(|i| i.pinned).unwrap_or(false) {
                 return Ok(true);
@@ -244,6 +249,28 @@ impl Engine {
                     self.now() + deb,
                 )?;
             }
+            E::LocalMovedOut { drive, path } => {
+                self.touch_parent(drive, &path);
+                // After the OS finished the move (and before the watcher's
+                // own reconciles, which wait for this one).
+                self.db
+                    .enqueue_op("movedout", drive, &path, &serde_json::json!({}), self.now() + 1_000)?;
+            }
+            E::LocalMovedIn {
+                drive,
+                path,
+                from_drive,
+                from,
+            } => {
+                self.touch_parent(drive, &path);
+                self.db.enqueue_op(
+                    "copyin",
+                    drive,
+                    &path,
+                    &serde_json::json!({ "from_drive": from_drive, "from": from.as_str() }),
+                    self.now() + deb,
+                )?;
+            }
             E::FolderEnumerated { drive, path } => {
                 self.touch_folder(drive, &path);
                 let stale = match self.db.listed_at(drive, &path)? {
@@ -283,6 +310,7 @@ impl Engine {
             return self.enqueue_reconcile(drive, p, 0);
         }
         let mut it = item.expect("checked above");
+        self.db.clear_freed(drive, p)?;
         it.synced = it.remote.clone();
         it.local_base = Some(served);
         it.local_state = LocalState::Downloaded;
@@ -370,6 +398,11 @@ impl Engine {
         // A pending local rename covers this path: the move op handles it
         // (otherwise the old name would look deleted and the new one new).
         if self.pending_move_involving(d.id, p)? {
+            return Ok(Outcome::Done);
+        }
+        // It left the drive: the "moved out" op shows the cloud original
+        // again; its absence is not a delete (item 13, D-037).
+        if self.pending_move_out_covering(d.id, p)? {
             return Ok(Outcome::Done);
         }
         if self.ignore.is_ignored(p.name()) {
@@ -1087,6 +1120,7 @@ impl Engine {
         };
         it.pinned = true;
         self.db.upsert_item(&it)?;
+        self.db.clear_freed(d.id, p)?;
         if !it.is_dir {
             return self.reconcile(&d, p, Want::Download).await;
         }
@@ -1167,6 +1201,10 @@ impl Engine {
             t.local_state = LocalState::Placeholder;
             t.local_base = None;
             self.db.upsert_item(&t)?;
+            if self.pinned(d.id, &t.path)? {
+                // Inside a folder kept on this device: this file stays free.
+                self.db.set_freed(d.id, &t.path)?;
+            }
         }
         self.db.log_activity(
             Some(d.id),

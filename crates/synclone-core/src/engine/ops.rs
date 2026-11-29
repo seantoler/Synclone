@@ -175,7 +175,11 @@ impl Engine {
         let d = self.drive(op.drive_id)?;
         match op.kind.as_str() {
             "reconcile" => self.reconcile(&d, &op.path, Want::Sync).await,
-            "hydrate" => self.reconcile(&d, &op.path, Want::Download).await,
+            "hydrate" => {
+                // Opened or saved on purpose: no longer "freed" (item 15).
+                self.db.clear_freed(d.id, &op.path)?;
+                self.reconcile(&d, &op.path, Want::Download).await
+            }
             "pin" => {
                 let recursive = op.payload.get("recursive").and_then(|v| v.as_bool()).unwrap_or(true);
                 self.pin(d.id, &op.path, recursive).await
@@ -203,6 +207,17 @@ impl Engine {
             "list" => {
                 self.index_dir(&d, &op.path).await?;
                 Ok(Outcome::Done)
+            }
+            "movedout" => self.moved_out(&d, &op.path),
+            "copyin" => {
+                let from_drive = op.payload.get("from_drive").and_then(|v| v.as_i64()).unwrap_or(-1);
+                let from = op
+                    .payload
+                    .get("from")
+                    .and_then(|v| v.as_str())
+                    .and_then(RelPath::new)
+                    .ok_or_else(|| anyhow::anyhow!("copy op without a source"))?;
+                self.copy_in(&d, &op.path, from_drive, &from).await
             }
             "rootcheck" => {
                 // `d` is read now, so a renamed drive is checked by its new name.

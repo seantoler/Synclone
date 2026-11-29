@@ -142,6 +142,16 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE conflicts ADD COLUMN local_size INTEGER;
     ALTER TABLE conflicts ADD COLUMN local_mtime INTEGER;
     "#,
+    // 4: files the user freed ("Free up space") inside a folder kept with
+    // "Always keep on this device": the folder's setting does not download
+    // them again (the owner's rule, item 15; D-037).
+    r#"
+    CREATE TABLE freed (
+        drive_id INTEGER NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        PRIMARY KEY (drive_id, path)
+    );
+    "#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -928,6 +938,38 @@ impl Db {
             "DELETE FROM ops WHERE drive_id = ?1 AND kind = ?2 AND path = ?3 AND state = 'pending'",
             params![drive, kind, path.as_str()],
         )
+    }
+
+    // ---------------- freed inside kept folders ----------------
+
+    pub fn set_freed(&self, drive: DriveId, path: &RelPath) -> DbResult<()> {
+        self.lock().execute(
+            "INSERT OR IGNORE INTO freed (drive_id, path) VALUES (?1, ?2)",
+            params![drive, path.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_freed(&self, drive: DriveId, path: &RelPath) -> DbResult<bool> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT 1 FROM freed WHERE drive_id = ?1 AND path = ?2",
+                params![drive, path.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Forget "freed" for `path` and everything beneath it.
+    pub fn clear_freed(&self, drive: DriveId, path: &RelPath) -> DbResult<()> {
+        let c = self.lock();
+        c.execute(
+            &format!("DELETE FROM freed WHERE drive_id = ?1 AND {}", subtree_sql("path", 2)),
+            params![drive, path.as_str()],
+        )?;
+        Ok(())
     }
 
     // ---------------- conflicts ----------------

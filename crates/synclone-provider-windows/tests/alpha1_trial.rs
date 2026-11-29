@@ -178,7 +178,26 @@ async fn moving_between_two_cloud_drives_copies() {
         ("album", "album/disc/b.mp3"),
     ] {
         let r = shell_op("MoveHere", &h.local(name), &dst, &h.local_in(&other, done));
-        assert_eq!(r, "True", "{name} arrived in the other drive");
+        assert_eq!(
+            r,
+            "True",
+            "{name} arrived in the other drive
+ops {:?}
+activity {:#?}
+there: {}",
+            h.eng.db.ops(None).unwrap(),
+            h.eng
+                .db
+                .activity(15)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.message)
+                .collect::<Vec<_>>(),
+            ps(&format!(
+                "(Get-ChildItem -Recurse -Force {} | % {{ $_.FullName }}) -join ' | '",
+                q(&dst)
+            ))
+        );
     }
     let in_other = |p: &str| std::fs::read(other_cloud.join(p)).ok();
     wait_for("uploaded to the other cloud", 40, || {
@@ -450,4 +469,121 @@ async fn a_deleted_conflict_copy_does_not_come_back() {
     assert!(copies(&h.local("")).is_empty(), "came back: {:?}", copies(&h.local("")));
     assert_eq!(copies(&h.cloud).len(), 1);
     assert_eq!(h.eng.db.conflicts(true).unwrap().len(), 1);
+}
+
+/// Item 13: moving out to an ordinary folder is copying too. The files
+/// arrive with their content (Windows downloads them on the way out), the
+/// cloud keeps them, they come back here as placeholders, and nothing goes
+/// into Synclone's trash. Deleting (to the Recycle Bin) still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_out_to_an_ordinary_folder_keeps_the_cloud_original() {
+    require_cloud_files!();
+    let h = harness_with(|c| {
+        std::fs::write(c.join("downloaded.txt"), b"downloaded one").unwrap();
+        std::fs::write(c.join("placeholder.txt"), b"only in the cloud").unwrap();
+        std::fs::create_dir_all(c.join("album/disc")).unwrap();
+        std::fs::write(c.join("album/disc/b.mp3"), b"track b").unwrap();
+        std::fs::write(c.join("deleted.txt"), b"deleted").unwrap();
+    })
+    .await;
+    names(&h.local(""));
+    ps(&format!(
+        "[IO.File]::ReadAllText({}) | Out-Null",
+        q(&h.local("downloaded.txt"))
+    ));
+    wait_for("downloaded", 10, || {
+        h.item("downloaded.txt").map(|i| i.local_state) == Some(LocalState::Downloaded)
+    })
+    .await;
+    let outside = h.base.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    for (name, done) in [
+        ("downloaded.txt", "downloaded.txt"),
+        ("placeholder.txt", "placeholder.txt"),
+        ("album", "album/disc/b.mp3"),
+    ] {
+        assert_eq!(
+            shell_op("MoveHere", &h.local(name), &outside, &outside.join(done)),
+            "True",
+            "{name}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(outside.join("placeholder.txt")).unwrap(),
+        b"only in the cloud"
+    );
+    assert_eq!(std::fs::read(outside.join("album/disc/b.mp3")).unwrap(), b"track b");
+    wait_for("originals back as placeholders", 20, || {
+        h.local("downloaded.txt").exists() && h.local("placeholder.txt").exists() && h.local("album").exists()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(is_dehydrated(&h.local("downloaded.txt")));
+    assert!(
+        h.eng.trash_list().unwrap().is_empty(),
+        "{:?}",
+        h.eng.trash_list().unwrap()
+    );
+    for p in ["downloaded.txt", "placeholder.txt", "album/disc/b.mp3", "deleted.txt"] {
+        assert!(h.cloud_file(p).is_some(), "{p} kept in the cloud");
+    }
+    // A delete is still a delete: into Synclone's trash.
+    ps(&format!(
+        "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile({}, 'OnlyErrorDialogs', 'SendToRecycleBin')",
+        q(&h.local("deleted.txt"))
+    ));
+    wait_for("in the trash", 20, || h.eng.trash_list().unwrap().len() == 1).await;
+}
+
+/// Item 15: "Free up space" on one file inside an "Always keep on this
+/// device" folder sticks for that file; the folder's setting does not
+/// download it again. Opening it or "Always keep" on it brings it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn freeing_one_file_in_a_kept_folder_sticks() {
+    require_cloud_files!();
+    let h = harness_with(|c| {
+        std::fs::create_dir_all(c.join("music")).unwrap();
+        std::fs::write(c.join("music/a.mp3"), b"track a").unwrap();
+        std::fs::write(c.join("music/b.mp3"), b"track b").unwrap();
+    })
+    .await;
+    names(&h.local(""));
+    ps(&format!("attrib +P {}", q(&h.local("music"))));
+    wait_for("folder kept", 30, || {
+        h.local("music/b.mp3").exists()
+            && !is_dehydrated(&h.local("music/a.mp3"))
+            && !is_dehydrated(&h.local("music/b.mp3"))
+    })
+    .await;
+    wait_for("recorded", 10, || {
+        h.item("music/b.mp3").map(|i| i.local_state) == Some(LocalState::Downloaded)
+    })
+    .await;
+    ps(&format!("attrib -P +U {}", q(&h.local("music/b.mp3"))));
+    wait_for("freed", 20, || is_dehydrated(&h.local("music/b.mp3"))).await;
+    // Polls, scans and reconciles: it stays free.
+    for _ in 0..3 {
+        h.poll().await;
+        h.eng.scan_drive(h.d.id).unwrap();
+        h.eng.enqueue_reconcile(h.d.id, &rp("music/b.mp3"), 0).unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert!(
+        is_dehydrated(&h.local("music/b.mp3")),
+        "downloaded again: {:?}",
+        h.item("music/b.mp3")
+    );
+    assert!(!is_dehydrated(&h.local("music/a.mp3")), "the rest stays kept");
+    // A new file in the kept folder still downloads by itself.
+    h.put_cloud("music/c.mp3", b"track c");
+    h.poll().await;
+    wait_for("new file kept", 20, || {
+        h.local("music/c.mp3").exists() && !is_dehydrated(&h.local("music/c.mp3"))
+    })
+    .await;
+    // Opening the freed file downloads it again.
+    assert_eq!(
+        ps(&format!("[IO.File]::ReadAllText({})", q(&h.local("music/b.mp3")))),
+        "track b"
+    );
 }

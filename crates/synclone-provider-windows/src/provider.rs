@@ -567,7 +567,11 @@ impl Provider for WindowsProvider {
                 // mark is not the test: a rename clears it although the
                 // content is unchanged, and freeing then failed for good
                 // (bug 3 of the alpha.1 trial).
-                self.inner.set_pin(&full, PinState::Unspecified)?;
+                // Explicitly online-only, as Explorer's "Free up space" sets it:
+                // with no pin state of its own, a file in a folder kept on this
+                // device inherits the folder's and Windows downloads it again
+                // (item 15).
+                self.inner.set_pin(&full, PinState::Unpinned)?;
                 let mut ph = win32_placeholder(&full, true).with_context(|| format!("freeing {path}"))?;
                 let now = std::fs::symlink_metadata(&full).map(|m| paths::fingerprint(&m)).ok();
                 let recorded = self
