@@ -45,8 +45,22 @@ pub async fn run(config: &synclone_daemon::Config) -> Outcome {
         // Let the process exit and Windows drop its connection to the folder.
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    release(config, &mut out);
     // The service stops answering before its process has exited and let go
+    // of the folder: retry the release while that fails (up to 30 s).
+    let t = Instant::now();
+    loop {
+        let mut attempt = Outcome::default();
+        release(config, &mut attempt);
+        if attempt.problems.is_empty() || t.elapsed() > Duration::from_secs(30) {
+            out.files_kept = attempt.files_kept;
+            out.placeholders_removed += attempt.placeholders_removed;
+            out.problems.extend(attempt.problems);
+            break;
+        }
+        out.placeholders_removed += attempt.placeholders_removed;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // The same for Synclone's own files: the service stops answering before its process has exited and let go
     // of the database: retry while files are still in use (up to 30 s).
     let t = Instant::now();
     loop {
@@ -58,6 +72,15 @@ pub async fn run(config: &synclone_daemon::Config) -> Outcome {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    // The uninstaller hides this program's output: leave a log where a
+    // person can find it.
+    let _ = std::fs::write(
+        std::env::temp_dir().join(format!("{} uninstall.log", synclone_core::APP_NAME)),
+        format!(
+            "{out:#?}
+"
+        ),
+    );
     out
 }
 

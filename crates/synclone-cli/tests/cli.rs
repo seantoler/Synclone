@@ -691,3 +691,29 @@ fn one_folder_of_a_cloud_against_the_local_backend() {
     });
     assert_eq!(outside(&d, "Work/Projects"), before);
 }
+
+/// First run on a clean PC (the installer's first start, D-036): no rclone
+/// config file, not even its folder, and no Synclone data. The service
+/// starts, shows no drives, and adding a cloud creates the config file.
+#[test]
+fn first_run_without_an_rclone_config_or_synclone_data() {
+    let mut e = Env::new();
+    let conf = e.path("fresh-profile/AppData/Roaming/rclone/rclone.conf");
+    let state = e.path("fresh-profile/AppData/Local/Synclone");
+    e.extra_env = vec![
+        ("SYNCLONE_RCLONE_CONFIG".into(), conf.display().to_string()),
+        ("RCLONE_CONFIG".into(), conf.display().to_string()),
+        ("SYNCLONE_STATE_DIR".into(), state.display().to_string()),
+    ];
+    assert!(!conf.parent().unwrap().exists() && !state.exists());
+    e.start();
+    assert_eq!(e.ctl(&["drive", "list"]), Value::Array(vec![]));
+    assert_eq!(e.ctl(&["status"])["state"], "Up to date");
+    write(&e.data().join("hello.txt"), b"hi");
+    e.add_local_drive("First");
+    let conf_text = std::fs::read_to_string(&conf).expect("rclone made its config file");
+    assert!(conf_text.contains("[first]"), "{conf_text}");
+    assert!(state.join("state.db").exists());
+    e.ctl(&["sync"]);
+    assert!(e.root().join("First/hello.txt.sclstub").exists());
+}
