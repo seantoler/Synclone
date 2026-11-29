@@ -28,6 +28,8 @@ pub struct H {
     pub eng: Arc<Engine>,
     pub prov: Arc<WindowsProvider>,
     pub d: Drive,
+    /// The test's own sync root account (`test-<pid>-<n>`).
+    pub account: String,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -96,6 +98,7 @@ pub async fn harness_with(setup_cloud: impl FnOnce(&Path)) -> H {
     let db = Arc::new(Db::open(&state.join("state.db")).unwrap());
     let mut cfg = WindowsProviderConfig::new(&root);
     cfg.account = format!("test-{tag}");
+    let account = cfg.account.clone();
     cfg.display_name = format!("Synclone test {tag}");
     cfg.list_wait = Duration::from_secs(15);
     // One registration at a time across the parallel tests.
@@ -152,6 +155,7 @@ pub async fn harness_with(setup_cloud: impl FnOnce(&Path)) -> H {
         eng,
         prov,
         d,
+        account,
         tasks,
     }
 }
@@ -281,6 +285,15 @@ impl Drop for H {
 }
 
 impl H {
+    /// Stop the engine's background work and disconnect the provider, as
+    /// when the service quits. The registration stays.
+    pub fn stop(&mut self) {
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+        self.prov.disconnect();
+    }
+
     /// Path of `p` inside the drive folder.
     pub fn local(&self, p: &str) -> PathBuf {
         let mut x = self.root.join(&self.d.display_name);

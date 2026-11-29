@@ -513,3 +513,59 @@ async fn folders_open_in_explorer_are_checked_often() {
         "a new cloud file in the open folder appears"
     );
 }
+
+/// Uninstalling (D-036): with the service stopped, files with content stay
+/// as ordinary files (downloaded ones and new ones never uploaded),
+/// cloud-only placeholders go, and so does the sync root registration.
+/// Nothing here starts or calls rclone; the cloud is unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uninstalling_keeps_files_with_content_and_removes_the_registration() {
+    require_cloud_files!();
+    let mut h = harness_with(|c| {
+        std::fs::create_dir_all(c.join("docs/deeper")).unwrap();
+        std::fs::write(c.join("docs/report.txt"), b"downloaded").unwrap();
+        std::fs::write(c.join("docs/cloud-only.txt"), b"only in the cloud").unwrap();
+        std::fs::write(c.join("docs/deeper/far.txt"), b"far").unwrap();
+        std::fs::write(c.join("top.txt"), b"top").unwrap();
+    })
+    .await;
+    names(&h.local(""));
+    names(&h.local("docs"));
+    names(&h.local("docs/deeper"));
+    assert_eq!(read(&h.local("docs/report.txt")), "downloaded");
+    wait_for("recorded as downloaded", 10, || {
+        h.item("docs/report.txt").map(|i| i.local_state) == Some(LocalState::Downloaded)
+    })
+    .await;
+    let cloud_before = h.cloud_snapshot();
+    h.stop();
+    // Written after the service stopped: never uploaded.
+    std::fs::write(h.local("docs/mine.txt"), b"not uploaded").unwrap();
+    assert!(synclone_provider_windows::WindowsProvider::is_registered(&h.account).unwrap());
+    assert!(synclone_provider_windows::uninstall::is_placeholder(&h.local("docs/report.txt")).unwrap());
+    assert!(!synclone_provider_windows::uninstall::is_placeholder(&h.local("docs/mine.txt")).unwrap());
+
+    let r = synclone_provider_windows::uninstall::release_sync_root(&h.root, &h.account).unwrap();
+    assert!(r.left_alone.is_empty(), "{:?}", r.left_alone);
+    assert!(r.placeholders_removed >= 3, "{r:?}");
+    for (p, body) in [("docs/report.txt", "downloaded"), ("docs/mine.txt", "not uploaded")] {
+        let path = h.local(p);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "{p} kept");
+        assert!(!attributes(&path).unwrap().dehydrated(), "{p} has its content");
+        assert!(
+            !synclone_provider_windows::uninstall::is_placeholder(&path).unwrap(),
+            "{p} is an ordinary file now"
+        );
+        assert!(r.kept.contains(&path), "{p} reported as kept");
+    }
+    for gone in ["docs/cloud-only.txt", "top.txt", "docs/deeper"] {
+        assert!(!h.local(gone).exists(), "{gone} (no local content) removed");
+    }
+    assert!(
+        !synclone_provider_windows::uninstall::is_placeholder(&h.local("docs")).unwrap(),
+        "folders kept are ordinary"
+    );
+    assert!(!r.root_removed, "files are left in it");
+    assert!(!synclone_provider_windows::WindowsProvider::is_registered(&h.account).unwrap());
+    assert_eq!(h.cloud_snapshot(), cloud_before, "the cloud is untouched");
+}

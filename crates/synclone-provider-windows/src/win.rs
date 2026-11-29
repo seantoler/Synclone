@@ -8,7 +8,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE};
+use windows::Win32::Foundation::{ERROR_NOT_A_CLOUD_FILE, ERROR_SHARING_VIOLATION, HANDLE};
 use windows::Win32::Storage::CloudFilters::{CfRevertPlaceholder, CF_REVERT_FLAG_NONE};
 use windows::Win32::Storage::FileSystem::{
     MoveFileExW, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
@@ -95,6 +95,22 @@ pub fn revert_placeholder(path: &Path) -> Result<()> {
         .with_context(|| format!("opening {}", path.display()))?;
     unsafe { CfRevertPlaceholder(HANDLE(f.as_raw_handle()), CF_REVERT_FLAG_NONE, None) }
         .with_context(|| format!("converting {} back to an ordinary file", path.display()))
+}
+
+/// [`revert_placeholder`] for a file or folder that may or may not be a
+/// placeholder. Returns whether it was one. (Windows hides the cloud-files
+/// reparse attribute from most processes, so asking is the reliable test.)
+pub fn revert_if_placeholder(path: &Path) -> Result<bool> {
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_NO_RECALL.0)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match unsafe { CfRevertPlaceholder(HANDLE(f.as_raw_handle()), CF_REVERT_FLAG_NONE, None) } {
+        Ok(()) => Ok(true),
+        Err(e) if e.code() == ERROR_NOT_A_CLOUD_FILE.to_hresult() => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("converting {} back to an ordinary file", path.display())),
+    }
 }
 
 /// Move a file or folder to the Recycle Bin, silently (§5 rule 6).

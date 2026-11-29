@@ -7,6 +7,7 @@
 //!   on Quit.
 
 pub mod daemon;
+pub mod uninstall;
 
 use anyhow::{bail, Result};
 use serde_json::Value;

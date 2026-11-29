@@ -15,6 +15,15 @@ fn main() {
         }
         return;
     }
+    // The Windows uninstaller runs `Synclone --uninstall` first (D-036).
+    if std::env::args().any(|a| a == "--uninstall") {
+        synclone_daemon::init_logging();
+        let rt = tokio::runtime::Runtime::new().expect("starting the uninstall runtime");
+        let out = rt.block_on(synclone_app::uninstall::run(&synclone_daemon::Config::from_env()));
+        tracing::info!("uninstall: {out:?}");
+        // Never block the uninstaller; problems are in the log above.
+        return;
+    }
     #[cfg(any(windows, target_os = "macos"))]
     gui::run();
     #[cfg(not(any(windows, target_os = "macos")))]
