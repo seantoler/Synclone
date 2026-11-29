@@ -48,15 +48,37 @@ The release workflow (`.github/workflows/release.yml`) reads the Google OAuth cl
    (If you set them for the machine rather than your user, use `'Machine'`.)
 5. Check: **Actions**, then **Windows release**, then **Run workflow** on `main`. The run's summary says "Built with Synclone's Google client." (and not the warning). Its artifact is a test installer you can ignore.
 
-## 6. Publish the Windows pre-release 0.1.0-alpha.1 (in this order)
+## 6. Rebuild 0.1.0-alpha.1 and retest (the trial fixes, D-037), then publish
 
-1. Do item 5 (secrets).
-2. Create and push the tag from an up-to-date `main`:
-   `git checkout main; git pull; git tag v0.1.0-alpha.1; git push origin v0.1.0-alpha.1`
-3. Wait for **Actions**, then **Windows release** to finish (about 15–25 minutes). It creates a **draft** pre-release with `Synclone-0.1.0-alpha.1-windows-x64-setup.exe` and its `.sha256`. Its summary must say "Built with Synclone's Google client."
-4. Download the installer from the draft (https://github.com/seantoler/Synclone/releases) and run the clean-machine checklist (`docs/MANUAL_CHECKLIST.md`, "Windows: clean-machine install"), at least on Windows 11 and, if you can, on Windows 10 22H2. A new Windows user account on your PC counts as a clean machine for most items.
-5. If something is wrong: tell the agent. Delete the draft and the tag (`git push --delete origin v0.1.0-alpha.1; git tag -d v0.1.0-alpha.1`); the next build reuses the name after the fix.
-6. Read the release notes in the draft (from `.github/release-notes.md`) and edit them if you like. Keep **"Set as a pre-release"** ticked, then **Publish release**.
-7. Reply on issue #5 yourself (the agent did not comment on it).
-8. Remember the Google limit: until Google verifies the app (item 1), at most 100 people in total can sign in to Google Drive with Synclone's client.
+The first trial build was not published, so the version stays 0.1.0-alpha.1. **Do not push a tag yet.**
 
+1. **Actions**, then **Windows release**, then **Run workflow** on `main`. Its summary must say "Built with Synclone's Google client." Download the installer from the run's artifacts.
+2. In the trial Windows account: uninstall the old copy first (Settings, then Apps, then Synclone, then Uninstall). Then install the new one.
+3. Retest, in this order (the reasons are in D-037):
+   1. no console window at any time, also after signing out and in (checklist item 18);
+   2. a OneDrive drive limited to `_synclone-test`: Disconnect, then Connect again, twice; it must stay that folder (item 17);
+   3. upload a few photos and an audio file to Drime and to OneDrive: green checks on files and folders, no sync arrows left; "Free up space" on the folder works (items 6 and 8);
+   4. on Drime, move files back and forth between the two clouds a few times: no conflicts, no reappearing copies, Free up space still works (item 19);
+   5. a real conflict (checklist item 10, rewritten), then delete the conflict copy: it stays gone;
+   6. drag and drop: onto an unopened cloud folder, between the two clouds, and out to the desktop (item 19);
+   7. delete a file in the website and restore it there, three times, with the folder open: it reappears each time within about 30 s, as a cloud-only file;
+   8. Trash window: one press of "Empty trash…" shows the question in view (checklist item 9);
+   9. click "Attention needed" when it shows (item 21); Disconnect with downloaded files, edit one, reconnect (item 11); settings save without a button; the wizard comes back after the browser sign-in, and the folder does not open by itself.
+4. If all is well: create and push the tag from an up-to-date `main` (`git checkout main; git pull; git tag v0.1.0-alpha.1; git push origin v0.1.0-alpha.1`). Wait for **Windows release** (15–25 minutes): it creates a **draft** pre-release.
+5. If something is wrong: tell the agent, with item 7's logs.
+6. Read the draft's release notes (from `.github/release-notes.md`), keep **"Set as a pre-release"** ticked, then **Publish release**. Reply on issue #5 yourself.
+7. Remember the Google limit: until Google verifies the app (item 1), at most 100 people in total can sign in to Google Drive with Synclone's client.
+
+## 7. If the retest goes wrong: hand the agent the trial account's logs
+
+The agent cannot read another Windows account's files. In the **trial** account, in PowerShell (not as administrator):
+
+```powershell
+$dest = "$env:PUBLIC\synclone-trial-logs"
+New-Item -ItemType Directory -Force $dest | Out-Null
+Copy-Item "$env:LOCALAPPDATA\Synclone\logs\*" $dest -Recurse -Force
+Copy-Item "$env:LOCALAPPDATA\Synclone\state.db*" $dest -Force
+Copy-Item "$env:TEMP\Synclone uninstall.log" $dest -ErrorAction SilentlyContinue
+```
+
+Then, in **your** account, move `C:\Users\Public\synclone-trial-logs` to `C:\Users\talle\Synclone\target\trial-logs` (inside the repo's `target` folder, which git ignores) and tell the agent. The logs and the database hold file names and paths but no passwords or tokens; they never leave your PC. Delete `C:\Users\Public\synclone-trial-logs` afterwards.

@@ -24,7 +24,7 @@ You need Windows 10 version 22H2 or Windows 11. Nothing else needs to be install
    - Google Drive and OneDrive open your web browser. Sign in there and allow access, then come back.
    - Drime asks for an access token. Create one in Drime's web settings and paste it.
 2. **What should Synclone sync?** Choose **Just one folder**, then open the folder you want (or type its path, such as `Work/Test`). Start with a folder that holds a few test files. Nothing outside that folder is shown, downloaded, uploaded or deleted.
-3. Keep or change the name, then **Finish**. The folder opens in Explorer, under **Synclone** in the navigation pane (`%USERPROFILE%\Synclone`).
+3. Keep or change the name, then **Finish**. **Open folder** on the last page opens it in Explorer; it is also under **Synclone** in the navigation pane (`%USERPROFILE%\Synclone`).
 
 If you already use rclone, the remotes in your rclone configuration appear as cloud drives by themselves, each showing its whole cloud (as placeholders; nothing downloads until you open it). Disconnect any you do not want (tray menu, the drive, then **Disconnect…**). The same happens after uninstalling and installing again, because uninstalling keeps your sign-ins.
 
@@ -43,7 +43,9 @@ Google is still reviewing Synclone. Until that is done, signing in to Google Dri
   - **Free up space** removes the local copy. The cloud copy stays, and files with changes not uploaded yet are kept.
 - **Changes upload by themselves**, a few seconds after you save. Changes made elsewhere show up within minutes; opening a folder checks it sooner. **Refresh** in the tray menu checks now.
 - **When a file changed in two places**, Synclone keeps both copies. One of them is called `name (conflict - <computer> <date>)`. The tray menu lists them under **Conflicts**.
-- **Disconnecting** a cloud drive (tray menu, then the drive, then **Disconnect…**) removes its folder from this computer. Nothing is deleted in the cloud, and **Connect again** brings it back.
+- **Disconnecting** a cloud drive (tray menu, then the drive, then **Disconnect…**) stops syncing it. Its folder stays, with the files you downloaded and any changes not uploaded yet, as ordinary files; files that are only in the cloud are removed from this computer. Nothing is deleted in the cloud. **Connect again** picks up where it left off: changes made in the meantime, on either side, sync by the usual rules.
+- **Moving a file or folder out of a cloud drive copies it.** Drag it to another folder, or to another cloud drive, and the original stays in the cloud (it shows again as a cloud-only file). A move within one cloud drive is an ordinary move.
+- **When the tray says "Attention needed"**, click that line to see what needs you.
 - **If the folder you connected is renamed or deleted in the cloud**, the tray says **Attention needed**. That drive stops syncing, and nothing on your computer is removed. The drive's **Details…** window explains what to do.
 
 ## Deleting files, and Synclone's Trash

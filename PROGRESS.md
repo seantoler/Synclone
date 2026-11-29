@@ -1,17 +1,25 @@
 # Progress
 
-_Last updated: 2026-11-28 (Windows 11 PC session; task 1 merged as PR #6, task 2 on branch `windows-installer`)._
+_Last updated: 2026-11-29 (Windows 11 PC session; the alpha.1 trial fixes, branch `alpha1-trial-fixes`)._
 
-## Current work: a Windows alpha pre-release before Phase 6
+## Current work: fixing what the 0.1.0-alpha.1 clean-account trial found
 
-The owner decided on 28 Nov (GitHub issue #5 asked for an installer) to ship an early Windows pre-release before the interface redesign and before Phase 6 (macOS). Two tasks, each on its own branch and pull request:
+The owner tested the alpha.1 installer (built by a manual run of the "Windows release" workflow, with the Google client) in a new Windows account with real OneDrive and Drime accounts. It was not fit to publish; nothing was published and no tag exists. The version stays `0.1.0-alpha.1`. Causes, fixes and the owner's new rules are in D-037.
 
-1. "One folder only" in the Add cloud storage wizard (D-034). Done, merged (PR #6).
-2. The Windows installer and release workflow (the Windows half of Phase 7, D-035, D-036). Built and tested locally; see below. The release itself waits for the owner (HUMAN_TODO 5 and 6).
+- [x] Bugs 1–5 and 7–9 reproduced in tests, then fixed. Bug 6 half reproduced: moving between drives was refused (fixed); dropping onto an unopened cloud folder could not be reproduced (it works in the test; checklist item 19).
+- [x] The owner's decisions 10–17: no automatic folder opening, settings save as they change, Disconnect keeps local files and resumes on reconnect, moving out is copying, cloud restores come back as placeholders, Free up space sticks in kept folders, a notice after deleting, the wizard comes back after sign-in.
+- [x] `docs/MANUAL_CHECKLIST.md`: both item 10s rewritten (Conflicts; Start at login, which had a Save button no longer there), and items 17–21 added (reconnect keeps the folder, no console window, drag and drop, delete notice, attention).
+- [ ] Rebuild with the "Windows release" workflow and the owner's retest (HUMAN_TODO 6).
 
-Phases 4 and 5 are done locally, with human follow-ups pending.
+New tests from this session (all pass in the recorded local run below):
 
-Phases 0–3 were completed in the cloud (Linux + CI). Phases 4 and 5 were built and tested on the Windows 11 PC; all their automated exit criteria pass in a recorded local run (below). CI is green on the pull request, including layer 3 on `windows-latest`. Still open: the live sign-in checklist with real accounts (HUMAN_TODO item 3).
+| Where | Tests |
+|---|---|
+| layer 3, real sync root (`alpha1_trial.rs`) | 9: in sync after upload, rename/move/free, free with a lost in-sync mark, drop onto an unopened folder, moves between drives, moves out of Synclone, deleted conflict copy stays gone, free sticks in a kept folder, disconnect and reconnect |
+| engine, stub + mock | `drime_like.rs` (4), reconnect and offline (`engine_behaviour.rs`), restores in the cloud (`hot_and_restore.rs`, 2) |
+| daemon (`polling.rs`) | open folders checked during a long full poll |
+| app | console windows (`no_console.rs`), reconnect keeps the folder, attention, trash empty (`ui_layer.rs`); Trash window confirmation on screen (WebDriver) |
+| layer 4 live | `live_metadata_after_upload` (Drime and OneDrive, through the TestRoot guard) |
 
 ## Phase exit criteria
 
@@ -102,17 +110,21 @@ The Windows kill-and-restart test was also checked the other way round: with the
 - [ ] Start at login from the installed copy is in the checklist; not automated (needs the tray window).
 
 ## Next
-1. Human: secrets, tag, clean-machine checklist, publish (HUMAN_TODO 5, 6). Then the live sign-ins (HUMAN_TODO 3), which the checklist largely covers.
-2. Fix whatever the clean-machine run finds.
+1. Human: rebuild 0.1.0-alpha.1 with the "Windows release" workflow (manual run, no tag) and retest in a new account (HUMAN_TODO 6). If anything is still wrong, export the logs (HUMAN_TODO 7).
+2. Fix whatever the retest finds; then the tag and the draft release.
 3. Phase 6 on the MacBook (not before the owner says so): spikes (App Group socket from a sandboxed extension; `.appex` in the Tauri bundle), then the File Provider shim. The tray app's code is cross-platform Tauri already. The daemon picks the stub provider on macOS until the native one exists (`SYNCLONE_PROVIDER`).
 
 ## Known gaps / failures
+- Moving something from a cloud drive to **another disk** is a copy plus a delete to Windows, so its delete goes to Synclone's Trash (nothing is deleted from the cloud; Restore brings it back). Moves on the same disk keep the cloud original as the owner asked (D-037).
+- Bug 6a (dropping onto an unopened cloud folder) could not be reproduced; checklist item 19 covers it.
+- Bug 7: the starvation of open-folder checks by long full polls is fixed and tested; without the trial's logs it is not proven to be the only cause.
+- The delete notice needs the installed copy (Windows shows notifications only for an app with a Start menu entry); it is a checklist item, not automated.
+- Disconnecting no longer uses the Recovered folder (D-037 item 12); Recovered is still used by uninstall and by trash restores that could not put a file back.
 - CI on the PR found two more property-test cases (fresh random seeds each run). The Windows one was a test-model bug: a poll between a placeholder rename and an overwrite of the new name made the model forget what the placeholder stood for. The macOS one was an engine bug. When a pending local move was dropped because the cloud renamed the same file (rule 11), and the local file could not follow, nothing queued it, so it never uploaded. `relocate_local` now queues what it leaves behind. Both cases are now in `REGRESSIONS`. Pull requests run fixed seeds; random seeds run nightly and file an issue (D-028).
 - When a layer 3 test process dies before unregistering, its sync root can be left as a stale HKLM registry key that WinRT no longer lists, so the harness sweep cannot remove it (two exist now; HUMAN_TODO 4). A test-only issue; the app's own registration is stable.
 - A file opened while its parent folder is renamed, before the engine applies the cloud rename, fails to download with "try again" (FETCH_DATA reads from the new path). It works once the rename syncs, about 3 s later (D-022).
 - Desktop notifications for conflicts are not built; the tray shows "Attention needed" and Conflicts (N) (D-026).
 - Settings: diagnostics export (Phase 8), hiding imported drives, and moving the Synclone folder are not built yet; ignore-list changes apply after a restart.
-- The pending-upload list in the Disconnect window is parsed from the daemon's error text; a structured `drive.pending_work` RPC would be cleaner.
 - macOS has no equivalent of `PR_SET_PDEATHSIG` or a job object yet (Phase 6).
 - Google Docs handling (§4.7) still needs a live Drive account (D-019).
 - Recursive fast-list for ListR backends is not implemented (D-016).

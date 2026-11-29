@@ -330,6 +330,9 @@ async fn wizard_and_trash_windows_through_webdriver() {
         .await
         .unwrap();
     assert!(confirm.contains("1 item"), "{confirm}");
+    // A click right as the question appears counts as a double click on
+    // "Empty trash" and is ignored (bug 8); a person reads it first.
+    tokio::time::sleep(Duration::from_millis(700)).await;
     click(&c, "#confirm-yes").await;
     wait_for("deleted from the cloud", 20, || async {
         !d.cloud().join("old.txt").exists()
