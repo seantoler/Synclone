@@ -2,6 +2,7 @@
 //! background loops (ops, polling, local scans) and serves JSON-RPC to the
 //! CLI and, later, the tray app (PLAN.md §2.1).
 
+pub mod loops;
 pub mod rpc;
 
 use std::path::{Path, PathBuf};
@@ -141,7 +142,7 @@ pub struct Daemon {
     pub engine: Arc<Engine>,
     pub rclone: Arc<RcloneDaemon>,
     pub config: Config,
-    wake: Notify,
+    wake: Arc<Notify>,
     stop: tokio::sync::watch::Sender<bool>,
 }
 
@@ -225,7 +226,7 @@ impl Daemon {
             engine,
             rclone,
             config,
-            wake: Notify::new(),
+            wake: Arc::new(Notify::new()),
             stop,
         }))
     }
@@ -245,8 +246,17 @@ impl Daemon {
         let mut tasks = Vec::new();
         let me = self.clone();
         tasks.push(tokio::spawn(async move { me.ops_loop().await }));
-        let me = self.clone();
-        tasks.push(tokio::spawn(async move { me.poll_loop().await }));
+        let polling = loops::Polling::default();
+        tasks.push(tokio::spawn(loops::poll_loop(
+            self.engine.clone(),
+            self.wake.clone(),
+            polling.clone(),
+        )));
+        tasks.push(tokio::spawn(loops::hot_loop(
+            self.engine.clone(),
+            self.wake.clone(),
+            polling,
+        )));
         let me = self.clone();
         tasks.push(tokio::spawn(async move { me.scan_loop().await }));
         if let Some(rx) = self.engine.provider.take_events() {
@@ -287,39 +297,6 @@ impl Daemon {
                 _ = tokio::time::sleep(Duration::from_millis(wait)) => {}
                 _ = self.wake.notified() => {}
             }
-        }
-    }
-
-    async fn poll_loop(&self) {
-        loop {
-            if let Ok(drives) = self.engine.drives() {
-                for d in drives {
-                    if d.state != DriveState::Connected || d.paused {
-                        continue;
-                    }
-                    let last = self.engine.db.last_poll(d.id).ok().flatten().unwrap_or(0);
-                    if self.engine.now() - last >= d.poll_interval_secs * 1000 {
-                        match self.engine.poll_drive(d.id).await {
-                            Ok(r) if r.changes() > 0 => self.wake.notify_one(),
-                            Ok(_) => {}
-                            Err(e) => {
-                                if synclone_core::engine::index::is_rate_limited(&e) {
-                                    self.engine.note_rate_limited(d.id);
-                                }
-                                tracing::warn!("checking {} for changes: {e:#}", d.display_name);
-                                let _ = self.engine.db.set_last_poll(d.id, self.engine.now());
-                            }
-                        }
-                    }
-                    // Open and recently used folders, more often (D-031).
-                    match self.engine.poll_hot(d.id).await {
-                        Ok(r) if r.polled.changes() > 0 || r.full_poll_requested => self.wake.notify_one(),
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!("checking open folders of {}: {e:#}", d.display_name),
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     }
 

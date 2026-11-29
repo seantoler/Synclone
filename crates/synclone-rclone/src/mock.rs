@@ -55,6 +55,8 @@ struct Inner {
     /// Calls that do their work and then report an error anyway (a
     /// connection lost after the server finished).
     fail_after: HashMap<String, VecDeque<RcloneError>>,
+    /// Extra latency for listings of one remote (`fs` → ms).
+    list_latency: HashMap<String, u64>,
 }
 
 /// One location a call named: which call, which fs, which path in it.
@@ -214,6 +216,26 @@ impl MockRclone {
                 id,
             },
         );
+    }
+
+    /// The provider ID of the file at `path`.
+    pub fn id_of(&self, fs: &str, path: &str) -> Option<String> {
+        self.store(fs).files.get(path.trim_matches('/')).map(|o| o.id.clone())
+    }
+
+    /// Put a file back under its old ID, as a service's own "restore from
+    /// the recycle bin" does (OneDrive, Google Drive).
+    pub fn restore_with_id(&self, fs: &str, path: &str, data: &[u8], id: &str) {
+        let mut g = self.inner.lock().unwrap();
+        let t = Utc::now();
+        Self::put_locked(&mut g, fs, path, data, t);
+        if let Some(o) = g
+            .stores
+            .get_mut(fs)
+            .and_then(|s| s.files.get_mut(path.trim_matches('/')))
+        {
+            o.id = id.to_string();
+        }
     }
 
     pub fn get(&self, fs: &str, path: &str) -> Option<Vec<u8>> {
@@ -387,6 +409,11 @@ impl MockRclone {
     /// really interleave (as they do against a real cloud).
     pub fn set_latency(&self, ms: u64) {
         self.inner.lock().unwrap().latency_ms = ms;
+    }
+
+    /// Make every listing of `fs` take `ms` (a slow or very large cloud).
+    pub fn set_list_latency(&self, fs: &str, ms: u64) {
+        self.inner.lock().unwrap().list_latency.insert(fs.to_string(), ms);
     }
 
     async fn pause(&self) {
@@ -784,6 +811,10 @@ impl RcloneApi for MockRclone {
     async fn list(&self, fs: &str, remote: &str, opts: &ListOpts) -> Result<Vec<RemoteEntry>> {
         self.note("operations/list", fs, remote);
         self.enter("operations/list")?;
+        let slow = self.inner.lock().unwrap().list_latency.get(fs).copied().unwrap_or(0);
+        if slow > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+        }
         if is_local(fs) {
             return Err(RcloneError::new(
                 ErrorKind::BadRequest,

@@ -375,3 +375,49 @@ async fn deleting_again_before_the_restore_finishes_is_a_delete() {
     h.eng.run_until_idle(true, 20).await.unwrap();
     assert!(h.remote("a.txt").is_none());
 }
+
+// ------------------------------------------- deleted and restored in the cloud
+
+/// Bug 7 of the alpha.1 trial: files deleted on the service's website and
+/// restored there came back within seconds the first time; on a later try
+/// the open folder never showed them again. And the owner's rule (item 14):
+/// a file restored in the cloud comes back as a placeholder.
+#[tokio::test]
+async fn files_deleted_and_restored_in_the_cloud_come_back_every_time() {
+    let h = harness().await;
+    h.put("docs/ph.txt", b"placeholder");
+    h.put("docs/dl.txt", b"downloaded");
+    h.sync().await;
+    h.open("docs/dl.txt").await;
+    h.stub.set_open_folders(vec![(h.d.id, rp("docs"))]);
+    for round in 1..=3 {
+        let ids: Vec<String> = ["docs/ph.txt", "docs/dl.txt"]
+            .iter()
+            .map(|p| h.mock.id_of(FS, p).unwrap())
+            .collect();
+        // Deleted on the website.
+        h.mock.remove(FS, "docs/ph.txt");
+        h.mock.remove(FS, "docs/dl.txt");
+        h.clock.advance(31_000);
+        let r = h.eng.poll_hot(h.d.id).await.unwrap();
+        if r.full_poll_requested {
+            h.sync().await;
+        }
+        h.eng.run_until_idle(true, 50).await.unwrap();
+        assert_eq!(h.status("docs/ph.txt"), LocalStatus::Absent, "round {round}");
+        assert_eq!(h.status("docs/dl.txt"), LocalStatus::Absent, "round {round}");
+        // Restored on the website, under the same IDs.
+        h.mock.restore_with_id(FS, "docs/ph.txt", b"placeholder", &ids[0]);
+        h.mock.restore_with_id(FS, "docs/dl.txt", b"downloaded", &ids[1]);
+        h.clock.advance(31_000);
+        h.eng.poll_hot(h.d.id).await.unwrap();
+        h.eng.run_until_idle(true, 50).await.unwrap();
+        for p in ["docs/ph.txt", "docs/dl.txt"] {
+            assert!(
+                h.is_placeholder(p),
+                "round {round}: {p} back as a placeholder ({:?})",
+                h.status(p)
+            );
+        }
+    }
+}

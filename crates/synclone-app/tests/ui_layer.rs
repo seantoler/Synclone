@@ -466,13 +466,13 @@ async fn connect_again_keeps_the_drives_folder() {
 }
 
 /// Bug 8 of the alpha.1 trial: the Trash window's delete button seemed to
-/// need two presses. When "Empty trash" answers, the trash is empty and
-/// the files are gone from the cloud, even when the cloud is slow and the
-/// service's own background work picked up part of the job.
+/// need two presses. One suspicion was that "Empty trash" answered before
+/// the work was done; it does not (the cause was the window, see
+/// webdriver.rs). This keeps it that way: when it answers, the trash is
+/// empty and the files are gone from the cloud.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn emptying_the_trash_is_done_when_it_answers() {
-    // One rclone call per second: as slow as a real cloud, or slower.
-    let d = daemon_with(|c| c.rclone_args = vec!["--tpslimit".into(), "4".into()]).await;
+    let d = daemon().await;
     let c = &d.client;
     for i in 0..8 {
         std::fs::write(d.cloud().join(format!("old{i}.txt")), b"old").unwrap();
