@@ -587,3 +587,75 @@ async fn freeing_one_file_in_a_kept_folder_sticks() {
         "track b"
     );
 }
+
+/// Item 12 on a real sync root: Disconnect keeps the folder, its downloaded
+/// files and edits as ordinary files, removes cloud-only placeholders, and
+/// makes no cloud calls; connecting again resumes with the three-way rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disconnect_keeps_files_in_place_and_reconnecting_resumes() {
+    require_cloud_files!();
+    let h = harness_with(|c| {
+        std::fs::write(c.join("kept.txt"), b"kept").unwrap();
+        std::fs::write(c.join("edited.txt"), b"before").unwrap();
+        std::fs::write(c.join("cloud.txt"), b"cloud v1").unwrap();
+        std::fs::write(c.join("online.txt"), b"only in the cloud").unwrap();
+        std::fs::create_dir_all(c.join("sub")).unwrap();
+        std::fs::write(c.join("sub/deep.txt"), b"deep").unwrap();
+    })
+    .await;
+    names(&h.local(""));
+    names(&h.local("sub"));
+    for p in ["kept.txt", "edited.txt", "cloud.txt"] {
+        ps(&format!("[IO.File]::ReadAllText({}) | Out-Null", q(&h.local(p))));
+    }
+    wait_for("downloaded", 15, || {
+        ["kept.txt", "edited.txt", "cloud.txt"]
+            .iter()
+            .all(|p| h.item(p).map(|i| i.local_state) == Some(LocalState::Downloaded))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let cloud_before = h.cloud_snapshot();
+    h.eng.disconnect(h.d.id, false).await.unwrap();
+    assert_eq!(h.cloud_snapshot(), cloud_before, "nothing changed in the cloud");
+    assert!(h.local("").is_dir(), "the folder keeps its place and name");
+    for p in ["kept.txt", "edited.txt", "cloud.txt"] {
+        assert!(
+            !synclone_provider_windows::uninstall::is_placeholder(&h.local(p)).unwrap_or(true),
+            "{p} is an ordinary file"
+        );
+    }
+    assert_eq!(std::fs::read(h.local("kept.txt")).unwrap(), b"kept");
+    assert!(!h.local("online.txt").exists(), "cloud-only placeholder removed");
+    assert!(!h.local("sub/deep.txt").exists());
+    // While disconnected.
+    std::fs::write(h.local("edited.txt"), b"after, edited while disconnected").unwrap();
+    std::fs::write(h.local("new.txt"), b"new while disconnected").unwrap();
+    h.put_cloud("cloud.txt", b"cloud v2, longer");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        h.cloud_file("edited.txt").unwrap(),
+        b"before",
+        "nothing syncs while disconnected"
+    );
+    // Connect again.
+    h.eng.reconnect(h.d.id).await.unwrap();
+    h.poll().await;
+    wait_for("changes synced", 30, || {
+        h.cloud_file("edited.txt").as_deref() == Some(b"after, edited while disconnected".as_slice())
+            && h.cloud_file("new.txt").as_deref() == Some(b"new while disconnected".as_slice())
+            && std::fs::read(h.local("cloud.txt")).ok().as_deref() == Some(b"cloud v2, longer".as_slice())
+            && h.local("online.txt").exists()
+    })
+    .await;
+    assert!(is_dehydrated(&h.local("online.txt")), "back as a placeholder");
+    assert_eq!(names(&h.local("sub")), "deep.txt");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for p in ["kept.txt", "edited.txt", "cloud.txt", "new.txt", "online.txt", ""] {
+        assert_eq!(in_sync(&h.local(p)), Some(true), "{p} in sync");
+    }
+    assert!(h.eng.db.conflicts(false).unwrap().is_empty());
+    assert!(h.eng.trash_list().unwrap().is_empty());
+    let names_now = names(&h.local(""));
+    assert!(!names_now.contains("conflict"), "{names_now}");
+}

@@ -397,11 +397,21 @@ impl Engine {
         if d.is_folder_drive() && !self.root_present(&d).await? {
             bail!("There is no folder \u{201c}{root}\u{201d} in this cloud any more.");
         }
+        // The folder disconnecting left behind is gone too: start afresh
+        // (otherwise every file in the records would look deleted here).
+        let fresh = self.provider.local_status(&d, &RelPath::root())? == LocalStatus::Absent;
+        if fresh {
+            self.db.clear_drive_state(d.id)?;
+        }
         d.state = DriveState::Connected;
         d.attention = None;
         self.db.update_drive(&d)?;
         self.db.ensure_root(d.id)?;
         self.provider.register_drive(&d)?;
+        if !fresh {
+            self.resume(&d)?;
+        }
+        self.request_full_poll(d.id)?;
         self.db.log_activity(
             Some(d.id),
             None,
@@ -410,6 +420,49 @@ impl Engine {
             false,
         );
         Ok(d)
+    }
+
+    /// After a reconnect: bring the folder back in line with the records
+    /// kept at disconnect (item 12). Placeholders that disconnecting
+    /// removed come back; downloads still exactly as recorded are shown in
+    /// sync again; everything else (edited here, deleted here, new here) is
+    /// reconciled by the usual rules, and the full poll that follows brings
+    /// in what changed in the cloud. Unchanged files are never copied.
+    fn resume(&self, d: &Drive) -> Result<()> {
+        let mut rows = self.db.subtree(d.id, &RelPath::root())?;
+        rows.sort_by_key(|r| r.path.depth());
+        for r in rows {
+            if r.local_state == LocalState::Trashed || r.unsyncable.is_some() {
+                continue;
+            }
+            let st = self.provider.local_status(d, &r.path)?;
+            let parent = r.path.parent().unwrap_or_default();
+            if r.is_dir {
+                match st {
+                    LocalStatus::Absent if r.remote.is_some() && r.local_state == LocalState::Placeholder => {
+                        if self.provider.is_populated(d, &parent) {
+                            self.provider.upsert_placeholders(d, &parent, &[r.meta()])?;
+                        }
+                    }
+                    _ => self.enqueue_reconcile(d.id, &r.path, 0)?,
+                }
+                continue;
+            }
+            match (r.local_state, st) {
+                (LocalState::Placeholder, LocalStatus::Absent) if r.remote.is_some() => {
+                    if self.provider.is_populated(d, &parent) {
+                        self.provider.upsert_placeholders(d, &parent, &[r.meta()])?;
+                    }
+                }
+                (LocalState::Downloaded, LocalStatus::File(fp)) if r.synced.is_some() && r.local_base == Some(fp) => {
+                    self.provider.set_state(d, &r.path, LocalState::Downloaded)?;
+                }
+                _ => self.enqueue_reconcile(d.id, &r.path, 0)?,
+            }
+        }
+        // New files made here while disconnected.
+        self.scan_drive(d.id)?;
+        Ok(())
     }
 
     /// Before connecting `root` of `remote`: it must be a folder there, and
@@ -623,61 +676,60 @@ impl Engine {
         })
     }
 
-    /// Disconnect: remove the local folder, keep the sign-in, issue zero
-    /// remote calls (PLAN.md §6.5, §9 rule 8). With unsynced local edits
-    /// this refuses unless `recover` is set, in which case those files are
-    /// first copied to the Recovered folder.
-    pub async fn disconnect(&self, id: DriveId, recover: bool) -> Result<Option<PathBuf>> {
+    /// Disconnect (the owner's rule of 29 Nov, item 12; D-037). What is on
+    /// this computer stays, in place: the drive's folder keeps its location
+    /// and name, downloaded files and unsynced edits stay as ordinary,
+    /// usable files, and cloud-only placeholders are removed. The sign-in
+    /// and the drive's sync records stay (its folder limit, the last-synced
+    /// state of every file, pending trash entries), so connecting it again
+    /// resumes with the usual three-way rules. Issues zero remote calls
+    /// (PLAN.md §9 rule 8). `_recover` is accepted for older callers; it is
+    /// no longer needed, since nothing is removed.
+    pub async fn disconnect(&self, id: DriveId, _recover: bool) -> Result<Option<PathBuf>> {
         let mut d = self.drive(id)?;
-        let mut pending = self.pending_work(id)?;
-        let mut recover = recover;
-        if d.attention.is_some() {
-            // The drive's folder is gone from the cloud: what is on this
-            // computer may be the only copy. Keep every downloaded file.
-            for it in self.db.subtree(id, &RelPath::root())? {
-                if !it.is_dir
-                    && it.local_state == LocalState::Downloaded
-                    && matches!(self.provider.local_status(&d, &it.path), Ok(LocalStatus::File(_)))
-                    && !pending.unsynced.contains(&it.path)
-                {
-                    pending.unsynced.push(it.path);
-                }
-            }
-            recover = true;
-        }
-        let mut recovered = None;
-        if !pending.unsynced.is_empty() {
-            if !recover {
-                bail!(
-                    "{} has {} file(s) with changes not uploaded yet: {}. Wait for them to upload, or disconnect with recovery to keep them in a local Recovered folder.",
-                    d.display_name,
-                    pending.unsynced.len(),
-                    pending.unsynced.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
-                );
-            }
-            let dest = self.recovered_dir.join(sanitize_folder_name(&d.display_name));
-            for p in &pending.unsynced {
-                let src = self.provider.content_path(&d, p);
-                let dst = dest.join(p.as_str());
-                if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::copy(&src, &dst).with_context(|| format!("copying {} to the Recovered folder", p))?;
-            }
-            recovered = Some(dest);
-        }
-        self.provider.unregister_drive(&d)?;
-        self.db.clear_drive_state(id)?;
+        // No new work starts on the drive; let what is running finish, so
+        // nothing writes into the folder while it is released.
         d.state = DriveState::Disconnected;
         self.db.update_drive(&d)?;
+        let t = std::time::Instant::now();
+        while self.busy.lock().unwrap().iter().any(|(drive, _)| *drive == id)
+            && t.elapsed() < std::time::Duration::from_secs(60)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        self.provider.release_drive(&d)?;
+        // The records now say what is on disk: anything gone from it was a
+        // cloud-only placeholder, and comes back as one on reconnect.
+        for mut it in self.db.subtree(id, &RelPath::root())? {
+            if it.local_state == LocalState::Trashed {
+                continue;
+            }
+            if self.provider.local_status(&d, &it.path)? == LocalStatus::Absent
+                && it.local_state != LocalState::Placeholder
+            {
+                if it.remote.is_none() && it.synced.is_none() {
+                    self.db.delete_item(id, &it.path)?;
+                    continue;
+                }
+                it.local_state = LocalState::Placeholder;
+                it.local_base = None;
+                it.dirty = false;
+                self.db.upsert_item(&it)?;
+            }
+        }
+        // Queued work is re-derived on reconnect (a scan and a full poll).
+        self.db.clear_ops(id)?;
         self.db.log_activity(
             Some(id),
             None,
             "drive",
-            &format!("Disconnected {}", d.display_name),
+            &format!(
+                "Disconnected {}; the files on this computer stay in its folder",
+                d.display_name
+            ),
             false,
         );
-        Ok(recovered)
+        Ok(None)
     }
 
     /// The drive's folder looks gone. Check again in a moment, by the

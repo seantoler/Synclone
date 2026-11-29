@@ -219,6 +219,33 @@ impl Provider for StubProvider {
         Ok(())
     }
 
+    fn release_drive(&self, drive: &Drive) -> Result<()> {
+        // Placeholders here are `.sclstub` files: they go, the rest stays.
+        fn walk(dir: &std::path::Path) -> Result<()> {
+            for e in std::fs::read_dir(dir)?.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p)?;
+                } else if p
+                    .extension()
+                    .map(|x| x == STUB_EXT.trim_start_matches('.'))
+                    .unwrap_or(false)
+                {
+                    std::fs::remove_file(&p)?;
+                }
+            }
+            Ok(())
+        }
+        let dir = self.drive_dir(drive);
+        if dir.is_dir() {
+            if !dir.starts_with(&self.root) {
+                bail!("refusing to change {} outside the sync root", dir.display());
+            }
+            walk(&dir)?;
+        }
+        Ok(())
+    }
+
     fn upsert_placeholders(&self, drive: &Drive, parent: &RelPath, items: &[ItemMeta]) -> Result<()> {
         let pdir = self.path_of(drive, parent);
         std::fs::create_dir_all(&pdir)?;

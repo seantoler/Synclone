@@ -115,11 +115,13 @@ enum DriveCmd {
     },
     /// Pick up remotes added to the rclone config since the last start.
     Import,
-    /// Disconnect: remove the folder from this computer. Nothing is deleted in the cloud.
+    /// Disconnect: stop syncing. Files with content stay in the drive's
+    /// folder as ordinary files, cloud-only placeholders go, and connecting
+    /// the drive again resumes. Nothing is deleted in the cloud.
     Remove {
         drive: String,
-        /// If some files have changes not uploaded yet, keep them in a local Recovered folder.
-        #[arg(long)]
+        /// No longer needed (nothing is removed); accepted for old scripts.
+        #[arg(long, hide = true)]
         recover: bool,
         /// Also forget the drive (it is not imported again).
         #[arg(long)]

@@ -52,7 +52,21 @@ pub fn is_placeholder(path: &Path) -> Result<bool> {
     Ok(state.map(|i| i.is_some()).unwrap_or(false))
 }
 
-fn walk(dir: &Path, report: &mut ReleaseReport) {
+/// Release one drive's folder (Disconnect, item 12 of the alpha.1 trial
+/// list): the same as uninstalling does to it, but the folder itself stays,
+/// with its name, as an ordinary folder.
+pub fn release_folder(dir: &Path) -> ReleaseReport {
+    let mut report = ReleaseReport::default();
+    if dir.is_dir() {
+        walk(dir, &mut report);
+        if let Err(e) = win::revert_if_placeholder(dir) {
+            report.left_alone.push((dir.to_path_buf(), format!("{e:#}")));
+        }
+    }
+    report
+}
+
+pub(crate) fn walk(dir: &Path, report: &mut ReleaseReport) {
     let entries = match std::fs::read_dir(dir) {
         Ok(rd) => rd.flatten().map(|e| e.path()).collect::<Vec<_>>(),
         Err(e) => {

@@ -20,6 +20,8 @@ struct AppState {
     quitting: AtomicBool,
     /// The last menu shown, to rebuild it only when something changed.
     menu_key: std::sync::Mutex<String>,
+    /// The newest trash entry already told about (None: not read yet).
+    trash_seen: std::sync::Mutex<Option<i64>>,
 }
 
 const TRAY: &str = "main";
@@ -33,6 +35,7 @@ pub fn run() {
         client: Client::from_env(),
         quitting: AtomicBool::new(false),
         menu_key: Default::default(),
+        trash_seen: Default::default(),
     });
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -45,6 +48,7 @@ pub fn run() {
             Some(vec!["--background"]),
         ))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
             rpc,
@@ -262,6 +266,9 @@ async fn refresh_menu(app: &AppHandle, st: &AppState) {
         }
         Err(_) => (format!("{APP_NAME} — not running"), 0, 0, false),
     };
+    if let Ok(s) = &status {
+        notify_new_trash(app, st, s["trash_latest"].as_i64().unwrap_or(0));
+    }
     let key = format!("{headline}|{trash}|{conflicts}|{all_paused}|{drives}");
     {
         let mut last = st.menu_key.lock().unwrap();
@@ -278,6 +285,25 @@ async fn refresh_menu(app: &AppHandle, st: &AppState) {
             }
         }
         Err(e) => tracing::warn!("tray menu: {e}"),
+    }
+}
+
+/// After a file is deleted here (item 16): say where it went. Once per
+/// new trash entry; nothing for those that were there when the app started.
+fn notify_new_trash(app: &AppHandle, st: &AppState, latest: i64) {
+    use tauri_plugin_notification::NotificationExt;
+    let mut seen = st.trash_seen.lock().unwrap();
+    let next = latest.max(seen.unwrap_or(0));
+    let before = seen.replace(next);
+    if let Some(b) = before {
+        if latest > b {
+            let _ = app
+                .notification()
+                .builder()
+                .title(APP_NAME)
+                .body("Moved to Synclone Trash. Nothing has been deleted from the cloud.")
+                .show();
+        }
     }
 }
 

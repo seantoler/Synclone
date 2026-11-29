@@ -502,6 +502,32 @@ impl Provider for WindowsProvider {
         r
     }
 
+    fn release_drive(&self, drive: &Drive) -> Result<()> {
+        let dir = self.path_of(drive, &RelPath::root());
+        if paths::place(&self.inner.root, &dir) != Place::TopLevel(drive.display_name.clone()) {
+            bail!("refusing to change {} outside the Synclone folder", dir.display());
+        }
+        // Callbacks for this drive are answered without events meanwhile;
+        // nothing here can reach rclone.
+        self.inner.unregistering.lock().unwrap().insert(drive.id);
+        let report = crate::uninstall::release_folder(&dir);
+        self.inner.unregistering.lock().unwrap().remove(&drive.id);
+        for (p, why) in &report.left_alone {
+            tracing::warn!(
+                "disconnecting {}: left {} as it was: {why}",
+                drive.display_name,
+                p.display()
+            );
+        }
+        tracing::info!(
+            "disconnected {}: kept {} file(s), removed {} cloud-only placeholder(s)",
+            drive.display_name,
+            report.kept.len(),
+            report.placeholders_removed
+        );
+        Ok(())
+    }
+
     fn upsert_placeholders(&self, drive: &Drive, parent: &RelPath, items: &[ItemMeta]) -> Result<()> {
         self.inner.ensure_dir(drive, parent)?;
         let pdir = self.path_of(drive, parent);

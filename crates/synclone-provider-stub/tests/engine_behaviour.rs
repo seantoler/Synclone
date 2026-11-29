@@ -380,11 +380,16 @@ async fn unsyncable_names_are_listed_not_synced() {
 
 // ---------------------------------------------------------------- drives
 
+/// Disconnect keeps what is on this computer, in place (the owner's rule
+/// of 29 Nov, item 12; D-037): downloaded files and unsynced edits stay as
+/// ordinary files in the drive's folder, cloud-only placeholders go, and
+/// nothing at all is sent to the cloud.
 #[tokio::test]
-async fn disconnect_issues_zero_remote_write_calls() {
+async fn disconnect_issues_zero_remote_calls_and_keeps_local_files() {
     let h = harness().await;
     h.put("a.txt", b"1");
     h.put("d/b.txt", b"2");
+    h.put("d/c.txt", b"3");
     h.sync().await;
     h.open("a.txt").await;
     std::fs::remove_file(h.local("d/b.txt.sclstub")).unwrap();
@@ -398,35 +403,132 @@ async fn disconnect_issues_zero_remote_write_calls() {
         "no remote calls at all: {:?}",
         h.mock.calls()
     );
-    assert!(!h.stub.drive_dir(&h.d).exists(), "local folder removed");
+    assert!(h.stub.drive_dir(&h.d).exists(), "the folder stays");
+    assert_eq!(
+        h.read_local("a.txt").as_deref(),
+        Some(&b"1"[..]),
+        "downloaded file kept"
+    );
+    assert!(!h.local("d/c.txt.sclstub").exists(), "cloud-only placeholder removed");
     assert_eq!(h.remote("a.txt").unwrap(), b"1");
     assert_eq!(h.remote("d/b.txt").unwrap(), b"2", "trash queue was not emptied");
-    let d = h.eng.drive(h.d.id).unwrap();
-    assert_eq!(d.state, DriveState::Disconnected);
-    // Sign-in kept: reconnecting works in one step.
+    assert_eq!(h.eng.drive(h.d.id).unwrap().state, DriveState::Disconnected);
+    // Its trash entry waits for the drive to come back.
+    assert!(h.eng.trash_list().unwrap().is_empty());
+    // Reconnect: everything as it was, no copies, nothing uploaded again.
+    h.mock.clear_calls();
     let d = h.eng.connect_remote("r", None).await.unwrap();
-    assert_eq!(d.state, DriveState::Connected);
+    assert_eq!(d.id, h.d.id);
     h.sync().await;
-    assert!(h.is_placeholder("a.txt"));
+    assert_eq!(h.mock.count("operations/copyfile"), 0, "{:?}", h.mock.calls());
+    assert!(h.is_placeholder("d/c.txt"));
+    assert_eq!(h.read_local("a.txt").as_deref(), Some(&b"1"[..]));
+    assert_eq!(h.eng.trash_list().unwrap().len(), 1);
+    assert!(h.conflict_copies("").is_empty());
 }
 
+/// Item 12: while disconnected, changes on both sides pile up; reconnecting
+/// the same cloud and folder applies the usual three-way rules.
 #[tokio::test]
-async fn disconnect_with_unsynced_edits_blocks_or_recovers() {
+async fn reconnecting_resumes_with_the_three_way_rules() {
     let h = harness().await;
-    h.put("a.txt", b"1");
+    for p in [
+        "local-edit.txt",
+        "cloud-edit.txt",
+        "both.txt",
+        "same.txt",
+        "deleted-here.txt",
+    ] {
+        h.put(p, p.as_bytes());
+    }
+    h.put("ph.txt", b"placeholder");
     h.sync().await;
-    h.open("a.txt").await;
-    h.write_local("a.txt", b"not uploaded yet");
-    h.write_local("new.txt", b"also new");
+    for p in [
+        "local-edit.txt",
+        "cloud-edit.txt",
+        "both.txt",
+        "same.txt",
+        "deleted-here.txt",
+    ] {
+        h.open(p).await;
+    }
+    h.write_local("unsynced.txt", b"saved before disconnecting");
+    h.eng.disconnect(h.d.id, false).await.unwrap();
+    assert_eq!(
+        h.read_local("unsynced.txt").as_deref(),
+        Some(&b"saved before disconnecting"[..])
+    );
+    // Meanwhile:
+    h.write_local("local-edit.txt", b"edited here");
+    h.put("cloud-edit.txt", b"edited in the cloud");
+    h.write_local("both.txt", b"both: here");
+    h.put("both.txt", b"both: in the cloud");
+    h.write_local("added-here.txt", b"new while disconnected");
+    std::fs::remove_file(h.local("deleted-here.txt")).unwrap();
+    // Back.
+    h.eng.reconnect(h.d.id).await.unwrap();
+    h.sync().await;
+    h.sync().await;
+    assert_eq!(
+        h.remote("local-edit.txt").unwrap(),
+        b"edited here",
+        "changed only here: uploaded"
+    );
+    assert_eq!(
+        h.read_local("cloud-edit.txt").unwrap(),
+        b"edited in the cloud",
+        "changed only there: downloaded"
+    );
+    assert_eq!(h.read_local("both.txt").unwrap(), b"both: in the cloud");
+    assert_eq!(h.conflict_copies("").len(), 1, "changed on both: a conflict copy");
+    assert_eq!(h.remote("added-here.txt").unwrap(), b"new while disconnected");
+    assert_eq!(h.remote("unsynced.txt").unwrap(), b"saved before disconnecting");
+    let trash = h.eng.trash_list().unwrap();
+    assert_eq!(trash.len(), 1, "{trash:?}");
+    assert_eq!(trash[0].path, rp("deleted-here.txt"));
+    assert!(h.remote("deleted-here.txt").is_some(), "only in Synclone's trash");
+    assert!(h.is_placeholder("ph.txt"), "placeholders come back");
+    assert_eq!(h.read_local("same.txt").unwrap(), b"same.txt");
+    let remote_names: Vec<String> = h.mock.store(FS).files.keys().cloned().collect();
+    assert_eq!(h.remote_conflict_copies().len(), 1, "no other copies: {remote_names:?}");
+}
+
+/// Item 12: a real offline period (the network down, the drive still
+/// connected) syncs by the same rules once the network is back.
+#[tokio::test]
+async fn edits_made_offline_sync_by_the_same_rules_when_back() {
+    let h = harness().await;
+    for p in ["local-edit.txt", "cloud-edit.txt", "both.txt"] {
+        h.put(p, p.as_bytes());
+    }
+    h.sync().await;
+    for p in ["local-edit.txt", "cloud-edit.txt", "both.txt"] {
+        h.open(p).await;
+    }
+    h.mock.set_offline(true);
+    h.write_local("local-edit.txt", b"edited offline");
+    h.write_local("both.txt", b"both: offline here");
+    h.write_local("new.txt", b"new offline");
     h.eng.scan_drive(h.d.id).unwrap();
-    let err = h.eng.disconnect(h.d.id, false).await.unwrap_err().to_string();
-    assert!(err.contains("a.txt") && err.contains("new.txt"), "{err}");
-    assert!(h.stub.drive_dir(&h.d).exists(), "nothing removed");
-    h.mock.clear_calls();
-    let dir = h.eng.disconnect(h.d.id, true).await.unwrap().unwrap();
-    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"not uploaded yet");
-    assert_eq!(std::fs::read(dir.join("new.txt")).unwrap(), b"also new");
-    assert_eq!(h.mock.remote_write_calls(), 0);
+    let _ = h.eng.run_until_idle(true, 20).await;
+    // The cloud changes too, by other means.
+    h.mock.set_offline(false);
+    h.put("cloud-edit.txt", b"edited in the cloud");
+    h.put("both.txt", b"both: in the cloud");
+    h.mock.set_offline(true);
+    let _ = h.eng.poll_drive(h.d.id).await;
+    let _ = h.eng.run_until_idle(true, 20).await;
+    assert!(h.eng.db.conflicts(false).unwrap().is_empty());
+    h.mock.set_offline(false);
+    h.eng.db.retry_failed(None).unwrap();
+    h.sync().await;
+    h.sync().await;
+    assert_eq!(h.remote("local-edit.txt").unwrap(), b"edited offline");
+    assert_eq!(h.read_local("cloud-edit.txt").unwrap(), b"edited in the cloud");
+    assert_eq!(h.remote("new.txt").unwrap(), b"new offline");
+    assert_eq!(h.read_local("both.txt").unwrap(), b"both: in the cloud");
+    assert_eq!(h.conflict_copies("").len(), 1);
+    assert_eq!(h.remote_conflict_copies().len(), 1);
 }
 
 #[tokio::test]

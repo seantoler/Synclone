@@ -57,6 +57,8 @@ struct Inner {
     fail_after: HashMap<String, VecDeque<RcloneError>>,
     /// Extra latency for listings of one remote (`fs` → ms).
     list_latency: HashMap<String, u64>,
+    /// Every cloud call fails as a network error (no network).
+    offline: bool,
 }
 
 /// One location a call named: which call, which fs, which path in it.
@@ -411,6 +413,11 @@ impl MockRclone {
         self.inner.lock().unwrap().latency_ms = ms;
     }
 
+    /// No network: every cloud call fails until this is set back.
+    pub fn set_offline(&self, on: bool) {
+        self.inner.lock().unwrap().offline = on;
+    }
+
     /// Make every listing of `fs` take `ms` (a slow or very large cloud).
     pub fn set_list_latency(&self, fs: &str, ms: u64) {
         self.inner.lock().unwrap().list_latency.insert(fs.to_string(), ms);
@@ -426,6 +433,14 @@ impl MockRclone {
     fn enter(&self, method: &str) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         g.calls.push(method.to_string());
+        if g.offline && !method.starts_with("config/") && method != "core/version" {
+            return Err(RcloneError {
+                kind: ErrorKind::Network,
+                path: method.into(),
+                status: None,
+                message: "dial tcp: lookup api: no such host (offline)".into(),
+            });
+        }
         if let Some(q) = g.faults.get_mut(method) {
             if let Some(e) = q.pop_front() {
                 return Err(e);

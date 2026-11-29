@@ -123,6 +123,8 @@ async fn trash_restore_and_empty_from_the_ui_layer() {
     assert!(d.cloud().join("old.txt").exists());
     let st = c.ui_call("status", json!({})).await.unwrap();
     assert_eq!(st["trash"]["count"], 1);
+    // The tray notifies once per new entry (item 16).
+    assert_eq!(st["trash_latest"], list[0]["id"]);
 
     // Restore selected.
     let id = list[0]["id"].as_i64().unwrap();

@@ -9,15 +9,9 @@
 <main>
   <h1 id="title">Disconnect</h1>
   <p id="text" class="lead"></p>
-  <div id="pending" class="confirm hidden">
-    <p>Some files have changes that are not uploaded yet:</p>
-    <pre id="pending-list" class="muted"></pre>
-    <p>Wait for them to upload, or keep them in a "Recovered" folder on this computer and disconnect now.</p>
-  </div>
   <div id="error" class="error hidden"></div>
   <div class="actions">
     <button id="cancel" class="left">Cancel</button>
-    <button id="recover" class="hidden">Keep them and disconnect</button>
     <button id="go" class="danger">Disconnect</button>
   </div>
   <div class="note rclone-terms" id="details"></div>
@@ -35,41 +29,29 @@ async function load() {
     return;
   }
   $('title').textContent = `Disconnect ${drive.name}?`;
+  // The owner's wording (29 Nov, item 12).
   $('text').textContent =
-    `This removes the ${drive.name} folder from this computer. Nothing is deleted from ${drive.service}. ` +
-    'You can connect it again later.';
-  if (drive.attention) {
-    // Its folder is gone from the cloud: what is here may be the only copy.
-    $('text').textContent += ' Files you downloaded are kept in a "Recovered" folder on this computer.';
-  }
+    `${drive.name} stops syncing. The downloaded files stay in this folder, and if the cloud is reconnected later, ` +
+    `changes made in the meantime will sync. Files that are only in the cloud are removed from this computer. ` +
+    `Nothing is deleted from ${drive.service}.`;
   // Shown in the details note, where rclone terms are allowed (PLAN.md §6.4).
   $('details').textContent = `Details: rclone remote "${drive.remote}" (${drive.type}), path ${drive.location}, stays in your rclone configuration.`; /* rclone-terms */
 }
-async function disconnect(recover) {
+async function disconnect() {
   show('error', false);
+  $('go').disabled = true;
   try {
-    const r = await rpc('drive.remove', { drive_id: id, recover });
-    $('text').textContent = r.recovered
-      ? `${drive.name} is disconnected. Files that were only on this computer are in ${r.recovered}.`
-      : `${drive.name} is disconnected.`;
-    for (const b of ['go', 'recover']) show(b, false);
-    show('pending', false);
+    await rpc('drive.remove', { drive_id: id });
+    $('text').textContent = `${drive.name} is disconnected. Its files on this computer are still in its folder.`;
+    show('go', false);
     $('cancel').textContent = 'Close';
   } catch (e) {
-    const msg = errorText(e);
-    const m = msg.match(/not uploaded yet: (.*?)\. Wait/);
-    if (m && !recover) {
-      $('pending-list').textContent = m[1].split(', ').join('\n');
-      show('pending', true);
-      show('recover', true);
-    } else {
-      $('error').textContent = msg;
-      show('error', true);
-    }
+    $('go').disabled = false;
+    $('error').textContent = errorText(e);
+    show('error', true);
   }
 }
-$('go').onclick = () => disconnect(false);
-$('recover').onclick = () => disconnect(true);
+$('go').onclick = () => disconnect();
 $('cancel').onclick = () => invoke('close_self');
 load().catch((e) => { $('error').textContent = errorText(e); show('error', true); });
 </script>

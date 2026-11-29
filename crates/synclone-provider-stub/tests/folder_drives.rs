@@ -495,7 +495,7 @@ async fn a_reconcile_that_finds_nothing_checks_the_folder_first() {
 }
 
 #[tokio::test]
-async fn disconnecting_a_held_drive_keeps_downloaded_files_in_recovered() {
+async fn disconnecting_a_held_drive_keeps_downloaded_files_in_place() {
     let mock = cloud();
     let f = engine(&mock);
     let d = f.eng.connect_folder("r", "Work/Projects", None).await.unwrap();
@@ -506,12 +506,9 @@ async fn disconnecting_a_held_drive_keeps_downloaded_files_in_recovered() {
     f.eng.sync_drive_now(d.id).await.unwrap();
     assert!(f.eng.drive(d.id).unwrap().attention.is_some());
     mock.clear_calls();
-    let recovered = f
-        .eng
-        .disconnect(d.id, false)
-        .await
-        .unwrap()
-        .expect("a Recovered folder");
-    assert_eq!(std::fs::read(recovered.join("a.txt")).unwrap(), b"a");
+    f.eng.disconnect(d.id, false).await.unwrap();
+    // Item 12: what is here stays here, as ordinary files.
+    let local = f.stub.path_of(&d, &rp("a.txt"));
+    assert_eq!(std::fs::read(local).unwrap(), b"a");
     assert_eq!(mock.remote_write_calls(), 0);
 }

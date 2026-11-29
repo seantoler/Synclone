@@ -503,6 +503,9 @@ impl Daemon {
                     "failed": failed,
                     "drives": drives.len(),
                     "trash": e.trash_summary()?,
+                    // The newest trash entry: the tray tells the user once per
+                    // new delete (item 16 of the alpha.1 trial list).
+                    "trash_latest": e.trash_list()?.iter().map(|t| t.id).max().unwrap_or(0),
                     "conflicts": conflicts,
                     "unsyncable": unsyncable,
                     "drives_needing_attention": held,

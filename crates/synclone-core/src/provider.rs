@@ -123,6 +123,11 @@ pub trait Provider: Send + Sync {
     fn register_drive(&self, drive: &Drive) -> ProviderResult<()>;
     /// Remove the drive's local folder. Never touches remote data.
     fn unregister_drive(&self, drive: &Drive) -> ProviderResult<()>;
+    /// Disconnect without removing anything that has content (the owner's
+    /// rule, item 12): files with content stay where they are as ordinary
+    /// files, cloud-only placeholders go, the folder keeps its name and
+    /// place. Never touches remote data.
+    fn release_drive(&self, drive: &Drive) -> ProviderResult<()>;
     /// Create or update placeholders for `items` (children of `parent`).
     /// Existing downloaded files are left as they are.
     fn upsert_placeholders(&self, drive: &Drive, parent: &RelPath, items: &[ItemMeta]) -> ProviderResult<()>;

@@ -551,6 +551,12 @@ impl Db {
     }
 
     /// Forget everything Synclone knew about a drive's files (on disconnect).
+    /// Drop a drive's queued work (it is re-derived when it reconnects).
+    pub fn clear_ops(&self, id: DriveId) -> DbResult<()> {
+        self.lock().execute("DELETE FROM ops WHERE drive_id = ?1", [id])?;
+        Ok(())
+    }
+
     pub fn clear_drive_state(&self, id: DriveId) -> DbResult<()> {
         let mut c = self.lock();
         let tx = c.transaction()?;
