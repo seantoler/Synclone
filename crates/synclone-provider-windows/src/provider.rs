@@ -366,6 +366,17 @@ impl WindowsProvider {
         Ok(())
     }
 
+    /// Stop serving the folder without unregistering it (as when the
+    /// service quits).
+    pub fn disconnect(&self) {
+        self.conn.lock().unwrap().take();
+    }
+
+    /// Whether sync root `account` is registered for this user.
+    pub fn is_registered(account: &str) -> Result<bool> {
+        Ok(root_id(account)?.is_registered()?)
+    }
+
     /// Remove a sync root registration left behind (tests, uninstall).
     pub fn unregister_account(account: &str) -> Result<()> {
         let id = root_id(account)?;

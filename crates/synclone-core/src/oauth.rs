@@ -51,6 +51,21 @@ pub fn apply_google_client(kind: &str, params: &mut Map<String, Value>, client: 
     params.insert("client_secret".into(), Value::String(c.client_secret.clone()));
 }
 
+/// Shown when Google Drive cannot be added: a distribution build made
+/// without Synclone's Google client (D-036).
+pub const GOOGLE_UNAVAILABLE: &str = "Google Drive is not available in this copy of Synclone: it was built without \
+Synclone's Google sign-in. Download Synclone from its GitHub Releases page, or enter your own Google client ID and \
+secret under Advanced.";
+
+/// Whether the user gave their own Google client (`client_id`).
+pub fn has_own_client(params: &Map<String, Value>) -> bool {
+    params
+        .get("client_id")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
 /// Replace every occurrence of a client secret in `text` (error messages
 /// shown to the user or written to a log).
 pub fn redact(text: &str, client: Option<&OAuthClient>) -> String {

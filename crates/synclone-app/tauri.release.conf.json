@@ -1,0 +1,29 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "Synclone contributors",
+    "copyright": "Synclone contributors. MIT OR Apache-2.0.",
+    "homepage": "https://github.com/seantoler/Synclone",
+    "shortDescription": "Your cloud storage as folders, with files that download when you open them",
+    "longDescription": "Synclone puts your cloud storage (Google Drive, OneDrive, Drime and more) in one folder in Explorer. Built on rclone; not affiliated with the rclone project.",
+    "resources": {
+      "../../vendor/rclone/windows-amd64/rclone.exe": "rclone.exe",
+      "../../licenses/rclone-COPYING.txt": "licenses/rclone-COPYING.txt",
+      "../../licenses/OpenCfDrive-LICENSE.txt": "licenses/OpenCfDrive-LICENSE.txt",
+      "../../LICENSE-MIT": "licenses/LICENSE-MIT.txt",
+      "../../LICENSE-APACHE": "licenses/LICENSE-APACHE.txt",
+      "../../THIRD-PARTY-NOTICES.md": "licenses/THIRD-PARTY-NOTICES.md",
+      "../../target/licenses/THIRD-PARTY-LICENSES.txt": "licenses/THIRD-PARTY-LICENSES.txt"
+    },
+    "windows": {
+      "webviewInstallMode": { "type": "embedBootstrapper", "silent": true },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "windows/installer-hooks.nsh",
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

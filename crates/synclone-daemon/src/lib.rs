@@ -45,41 +45,43 @@ pub struct Config {
     /// Windows) or `stub` (plain folders; the default elsewhere until the
     /// macOS provider exists, and what the CLI tests use).
     pub provider: ProviderKind,
+    /// `SYNCLONE_SYNC_ROOT_ACCOUNT` (Windows): which sync root registration
+    /// to use. Tests and trials register their own and never touch the
+    /// user's, [`DEFAULT_SYNC_ROOT_ACCOUNT`].
+    pub sync_root_account: String,
     pub settings: EngineSettings,
 }
 
+/// The sync root account of the real app (Windows, D-022).
+pub const DEFAULT_SYNC_ROOT_ACCOUNT: &str = "default";
+
 impl Config {
     pub fn from_env() -> Self {
-        let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        // Overrides for tests and trials; a distribution build ignores them.
+        let env = |k: &str| synclone_core::dev_env_os(k).map(PathBuf::from);
         let state_dir = env("SYNCLONE_STATE_DIR")
             .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join(APP_NAME));
         let sync_root =
             env("SYNCLONE_ROOT").unwrap_or_else(|| dirs::home_dir().unwrap_or_else(std::env::temp_dir).join(APP_NAME));
-        let socket = std::env::var("SYNCLONE_SOCKET")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| default_socket(&state_dir));
-        let provider = match std::env::var("SYNCLONE_PROVIDER").as_deref() {
-            Ok("stub") => ProviderKind::Stub,
-            Ok("native") => ProviderKind::Native,
+        let socket = synclone_core::dev_env("SYNCLONE_SOCKET").unwrap_or_else(|| default_socket(&state_dir));
+        let provider = match synclone_core::dev_env("SYNCLONE_PROVIDER").as_deref() {
+            Some("stub") => ProviderKind::Stub,
+            Some("native") => ProviderKind::Native,
             _ if cfg!(windows) => ProviderKind::Native,
             _ => ProviderKind::Stub,
         };
         let mut settings = EngineSettings::default();
-        if let Some(ms) = std::env::var("SYNCLONE_DEBOUNCE_MS").ok().and_then(|s| s.parse().ok()) {
+        if let Some(ms) = synclone_core::dev_env("SYNCLONE_DEBOUNCE_MS").and_then(|s| s.parse().ok()) {
             settings.debounce_ms = ms;
         }
         // `SYNCLONE_HOT_POLL_SECS`: seconds between checks of open and
         // recently used folders; 0 turns them off (D-031).
-        if let Some(s) = std::env::var("SYNCLONE_HOT_POLL_SECS")
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-        {
+        if let Some(s) = synclone_core::dev_env("SYNCLONE_HOT_POLL_SECS").and_then(|s| s.trim().parse().ok()) {
             settings.hot_poll_secs = Some(s);
         }
         // `SYNCLONE_ONLY_REMOTES`: comma-separated rclone remotes; only these
         // become drives on import (a trial against test aliases, D-030).
-        settings.only_remotes = std::env::var("SYNCLONE_ONLY_REMOTES").ok().and_then(|v| {
+        settings.only_remotes = synclone_core::dev_env("SYNCLONE_ONLY_REMOTES").and_then(|v| {
             let list: Vec<String> = v
                 .split(',')
                 .map(|r| r.trim().trim_end_matches(':').to_string())
@@ -88,14 +90,19 @@ impl Config {
             (!list.is_empty()).then_some(list)
         });
         Self {
-            rclone_config: env("SYNCLONE_RCLONE_CONFIG").or_else(|| env("RCLONE_CONFIG")),
+            // RCLONE_CONFIG is rclone's own setting: honoured in every
+            // build, so Synclone and the rclone CLI see the same config.
+            rclone_config: env("SYNCLONE_RCLONE_CONFIG").or_else(|| {
+                std::env::var_os("RCLONE_CONFIG")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            }),
             rclone: env("SYNCLONE_RCLONE"),
-            rclone_args: std::env::var("SYNCLONE_RCLONE_ARGS")
+            rclone_args: synclone_core::dev_env("SYNCLONE_RCLONE_ARGS")
                 .map(|s| s.split_whitespace().map(str::to_string).collect())
                 .unwrap_or_default(),
             scan_interval: Duration::from_secs(
-                std::env::var("SYNCLONE_SCAN_SECS")
-                    .ok()
+                synclone_core::dev_env("SYNCLONE_SCAN_SECS")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(if provider == ProviderKind::Native { 60 } else { 5 }),
             ),
@@ -103,6 +110,8 @@ impl Config {
             state_dir,
             sync_root,
             socket,
+            sync_root_account: synclone_core::dev_env("SYNCLONE_SYNC_ROOT_ACCOUNT")
+                .unwrap_or_else(|| DEFAULT_SYNC_ROOT_ACCOUNT.to_string()),
             settings,
         }
     }
@@ -143,7 +152,14 @@ impl Daemon {
         let rclone_bin = config
             .rclone
             .clone()
-            .or_else(synclone_rclone::locate::find_rclone)
+            .or_else(|| {
+                if synclone_core::DISTRIBUTION {
+                    // The installed copy uses only the rclone it ships with.
+                    synclone_rclone::locate::next_to_exe()
+                } else {
+                    synclone_rclone::locate::find_rclone()
+                }
+            })
             .ok_or_else(|| anyhow!("rclone was not found (set SYNCLONE_RCLONE or run scripts/fetch-rclone)"))?;
         let mut rc = DaemonConfig::new(rclone_bin);
         rc.config_file = config.rclone_config.clone();
@@ -174,13 +190,9 @@ impl Daemon {
                 synclone_provider_windows::WindowsProvider::start(
                     {
                         let mut c = synclone_provider_windows::WindowsProviderConfig::new(&config.sync_root);
-                        // `SYNCLONE_SYNC_ROOT_ACCOUNT`: tests register their own sync
-                        // root and never touch the user's ("default").
-                        if let Ok(a) = std::env::var("SYNCLONE_SYNC_ROOT_ACCOUNT") {
-                            if !a.is_empty() {
-                                c.display_name = format!("{APP_NAME} ({a})");
-                                c.account = a;
-                            }
+                        if config.sync_root_account != DEFAULT_SYNC_ROOT_ACCOUNT {
+                            c.display_name = format!("{APP_NAME} ({})", config.sync_root_account);
+                            c.account = config.sync_root_account.clone();
                         }
                         c
                     },
@@ -758,7 +770,11 @@ impl Daemon {
                     .into_iter()
                     .find(|x| x.name == kind)
                     .ok_or_else(|| anyhow!("unknown kind of cloud storage {kind:?}"))?;
-                service_form(&prov)
+                let mut form = service_form(&prov);
+                if kind == "drive" && !e.google_available() {
+                    form["unavailable"] = json!(synclone_core::oauth::GOOGLE_UNAVAILABLE);
+                }
+                form
             }
             "drive.suggest_name" => {
                 let kind = p.get("type").and_then(Value::as_str).unwrap_or("");

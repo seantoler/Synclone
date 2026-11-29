@@ -1,12 +1,78 @@
 # Synclone
 
-Multi-cloud sync client with native placeholder files for Windows and macOS, built on rclone.
+Your cloud storage as folders on your computer, with files that download when you open them. Built on rclone.
 
 Synclone puts one folder on your computer with a subfolder for each cloud storage you connect (Google Drive, OneDrive, Drime, and anything else rclone supports). Every file shows up without using disk space; open one and it downloads. Downloads stay until you remove them from the device. Changes you make upload automatically, and deleting a file locally never deletes it from the cloud until you empty Synclone's trash.
 
-> **Status:** early development, not yet released. The sync engine, the command-line tool, the Windows integration (Explorer placeholders through the Cloud Files API) and the Windows tray app are built and tested; macOS comes next. See [`PLAN.md`](PLAN.md) for the full design and [`PROGRESS.md`](PROGRESS.md) for where things stand.
-
 ![Explorer showing Synclone's status icons](docs/evidence/windows-explorer-status.png)
+
+> **Status: early alpha, Windows only.** The first test version for Windows 10 (22H2) and Windows 11 is on the [Releases page](https://github.com/seantoler/Synclone/releases). It works, but it is new: **start with one test folder**, not your whole cloud, and keep other copies of files that matter. macOS comes later. [`PROGRESS.md`](PROGRESS.md) says where things stand.
+
+## Install (Windows)
+
+You need Windows 10 version 22H2 or Windows 11. Nothing else needs to be installed first: rclone comes inside the installer.
+
+1. On the [Releases page](https://github.com/seantoler/Synclone/releases), download `Synclone-<version>-windows-x64-setup.exe`.
+   To check the download (optional), open PowerShell in your Downloads folder and run `Get-FileHash .\Synclone-<version>-windows-x64-setup.exe`. The value must match the `.sha256` file next to the installer on the Releases page.
+2. Run the installer. It is not signed yet, so Windows SmartScreen may say **"Windows protected your PC"**. Click **More info**, then **Run anyway**.
+3. The installer is for your Windows user only and does not ask for administrator rights. It puts Synclone in `%LOCALAPPDATA%\Synclone`. If Microsoft Edge WebView2 is missing (rare on Windows 10, built into Windows 11), the installer downloads it.
+4. Synclone starts. Its icon (a white cloud on blue) is in the system tray, at the bottom right of the screen; it may be hidden under the **^** arrow. The **Add cloud storage** window opens.
+
+## First steps: connect one test folder
+
+1. In **Add cloud storage**, pick your service (Google Drive, OneDrive, Drime, or **Other services**) and sign in:
+   - Google Drive and OneDrive open your web browser. Sign in there and allow access, then come back.
+   - Drime asks for an access token. Create one in Drime's web settings and paste it.
+2. **What should Synclone sync?** Choose **Just one folder**, then open the folder you want (or type its path, such as `Work/Test`). Start with a folder that holds a few test files. Nothing outside that folder is shown, downloaded, uploaded or deleted.
+3. Keep or change the name, then **Finish**. The folder opens in Explorer, under **Synclone** in the navigation pane (`%USERPROFILE%\Synclone`).
+
+If you already use rclone, the remotes in your rclone configuration appear as cloud drives by themselves, each showing its whole cloud (as placeholders; nothing downloads until you open it). Disconnect any you do not want (tray menu, the drive, then **Disconnect…**). The same happens after uninstalling and installing again, because uninstalling keeps your sign-ins.
+
+To connect another folder of the same account later, run **Add cloud storage** again and pick the same service: "The account used by …" connects it without signing in again. Two cloud drives can never show the same files: Synclone refuses a folder that is inside an already connected one, or that contains one.
+
+### Google says "Google hasn't verified this app"
+
+Google is still reviewing Synclone. Until that is done, signing in to Google Drive shows **"Google hasn't verified this app"**. Click **Advanced**, then **Go to Synclone (unsafe)**, then allow access. Synclone only talks to Google from your computer; there is no Synclone server. During the review, Synclone's Google sign-in is limited to 100 people in total.
+
+## How it works
+
+- **Files show up without using space.** A cloud icon means the file is only in the cloud.
+- **Open a file to download it.** It stays on your computer (green check) until you remove it.
+- **Right-click a file or folder:**
+  - **Always keep on this device** downloads it. On a folder, it downloads everything inside.
+  - **Free up space** removes the local copy. The cloud copy stays, and files with changes not uploaded yet are kept.
+- **Changes upload by themselves**, a few seconds after you save. Changes made elsewhere show up within minutes; opening a folder checks it sooner. **Refresh** in the tray menu checks now.
+- **When a file changed in two places**, Synclone keeps both copies. One of them is called `name (conflict - <computer> <date>)`. The tray menu lists them under **Conflicts**.
+- **Disconnecting** a cloud drive (tray menu, then the drive, then **Disconnect…**) removes its folder from this computer. Nothing is deleted in the cloud, and **Connect again** brings it back.
+- **If the folder you connected is renamed or deleted in the cloud**, the tray says **Attention needed**. That drive stops syncing, and nothing on your computer is removed. The drive's **Details…** window explains what to do.
+
+## Deleting files, and Synclone's Trash
+
+Deleting a file or folder in the Synclone folder **does not delete it from the cloud**. It goes to **Synclone's Trash** (tray menu, then **Trash (N)…**) and waits there:
+
+- **Restore** brings it back.
+- **Empty trash and delete from cloud** deletes it from the cloud, after asking you to confirm. It uses the service's own trash where it has one (Google Drive and OneDrive do), so you can still get it back from the service's website for a while.
+- If the file changed in the cloud after you deleted it here, emptying the trash keeps it and restores it instead.
+
+Files deleted in the cloud are removed here too. If you had downloaded them, the local copy goes to the Windows Recycle Bin.
+
+## Uninstall
+
+Open **Settings** (Windows), then **Apps**, then **Installed apps**, find **Synclone**, then **Uninstall**. Or use **Add or remove programs**. Uninstalling:
+
+- **never deletes anything in the cloud**: it does not even start rclone;
+- **keeps every file that is on this computer**: files you downloaded, and files you saved there that were not uploaded yet. They stay in `%USERPROFILE%\Synclone` as ordinary files that no longer sync. A note there explains this. Copy what you need, then delete the folder yourself;
+- removes the cloud-only placeholders (their content is in the cloud) and the **Synclone** entry in Explorer's navigation pane;
+- keeps your sign-ins: your rclone configuration file (`%APPDATA%\rclone\rclone.conf`) is not touched, so a later install, or the rclone command line, can use them. To revoke Synclone's access, use your account's security page (for Google: <https://myaccount.google.com/permissions>; for Microsoft: <https://account.live.com/consent/Manage>), or, before uninstalling, run `& "$env:LOCALAPPDATA\Synclone\rclone.exe" config delete <name>` in PowerShell (`listremotes` instead of `config delete <name>` shows the names);
+- keeps `%LOCALAPPDATA%\Synclone\Recovered`, if Synclone saved files there, and deletes the rest of Synclone's own data.
+
+Items still in Synclone's Trash were never deleted from the cloud, so they are still there after uninstalling.
+
+## Reporting problems
+
+Please open an issue at <https://github.com/seantoler/Synclone/issues>. Say what you did, what you expected and what happened, and include your Windows version (Settings, then System, then About) and Synclone's version (Settings in the tray menu).
+
+Logs are in `%LOCALAPPDATA%\Synclone\logs` (`daemon.log` and `rclone.log`). They stay on your computer: Synclone sends no telemetry. They contain file and folder names, so look through them before attaching them.
 
 ## Building from source
 

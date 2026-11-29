@@ -327,3 +327,92 @@ async fn wizard_connects_one_folder_and_reuses_the_account() {
     let conf = std::fs::read_to_string(d.tmp.path().join("rclone.conf")).unwrap();
     assert_eq!(conf.matches("type = alias").count(), 1, "{conf}");
 }
+
+/// `Synclone --uninstall` (what the Windows uninstaller runs, D-036): it
+/// stops the service, keeps every file with content and the Recovered
+/// folder, deletes Synclone's own state, leaves the rclone config and the
+/// cloud exactly as they were, and works without rclone at all.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uninstall_mode_stops_the_service_and_keeps_files_and_sign_ins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cloud = tmp.path().join("cloud");
+    std::fs::create_dir_all(cloud.join("docs")).unwrap();
+    std::fs::write(cloud.join("docs/a.txt"), b"downloaded").unwrap();
+    std::fs::write(cloud.join("b.txt"), b"cloud only").unwrap();
+    std::fs::write(tmp.path().join("rclone.conf"), "").unwrap();
+    let socket = format!(r"\\.\pipe\synclone-app-uninstall-{}", std::process::id());
+    let state = tmp.path().join("state");
+    let root = tmp.path().join("root");
+    let env = |cmd: &mut std::process::Command| {
+        cmd.env("SYNCLONE_SOCKET", &socket)
+            .env("SYNCLONE_STATE_DIR", &state)
+            .env("SYNCLONE_ROOT", &root)
+            .env("SYNCLONE_RCLONE_CONFIG", tmp.path().join("rclone.conf"))
+            .env("RCLONE_CONFIG", tmp.path().join("rclone.conf"))
+            .env("SYNCLONE_PROVIDER", "stub")
+            .env(
+                "SYNCLONE_SYNC_ROOT_ACCOUNT",
+                format!("test-uninstall-{}", std::process::id()),
+            );
+    };
+    let mut svc = std::process::Command::new(env!("CARGO_BIN_EXE_Synclone"));
+    svc.arg("--service")
+        .env("SYNCLONE_RCLONE", synclone_rclone::locate::find_rclone().unwrap());
+    env(&mut svc);
+    let c = synclone_app::Client::new(socket.clone());
+    if let Err(e) = synclone_app::daemon::ensure_running_with(&c, svc, &state.join("logs")).await {
+        panic!(
+            "{e:#}
+{}",
+            std::fs::read_to_string(state.join("logs/daemon.log")).unwrap_or_default()
+        );
+    }
+    let added = c
+        .add_drive(
+            json!({"type": "alias", "name": "Cloud", "params": {"remote": cloud.display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let folder = std::path::PathBuf::from(added["folder"].as_str().unwrap());
+    c.call("sync", json!({})).await.unwrap();
+    c.call("open", json!({"drive": "Cloud", "path": "docs/a.txt"}))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(folder.join("docs/a.txt")).unwrap(), b"downloaded");
+    std::fs::create_dir_all(state.join("Recovered")).unwrap();
+    std::fs::write(state.join("Recovered/kept.txt"), b"recovered").unwrap();
+    let conf_before = std::fs::read(tmp.path().join("rclone.conf")).unwrap();
+    assert!(!conf_before.is_empty());
+
+    let mut un = std::process::Command::new(env!("CARGO_BIN_EXE_Synclone"));
+    un.arg("--uninstall")
+        // No rclone needed: uninstalling never talks to a cloud.
+        .env("SYNCLONE_RCLONE", tmp.path().join("no-rclone.exe"));
+    env(&mut un);
+    let out = un.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let log = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(log.contains("service_stopped: true"), "{log}");
+    assert!(!synclone_app::daemon::is_running(&c).await);
+    assert!(!state.join("state.db").exists(), "Synclone's state is gone: {log}");
+    assert_eq!(std::fs::read(state.join("Recovered/kept.txt")).unwrap(), b"recovered");
+    assert_eq!(
+        std::fs::read(folder.join("docs/a.txt")).unwrap(),
+        b"downloaded",
+        "downloaded file kept"
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("rclone.conf")).unwrap(),
+        conf_before,
+        "sign-ins kept"
+    );
+    assert_eq!(std::fs::read(cloud.join("b.txt")).unwrap(), b"cloud only");
+    assert_eq!(std::fs::read(cloud.join("docs/a.txt")).unwrap(), b"downloaded");
+    assert_eq!(
+        std::fs::read_dir(&cloud).unwrap().count(),
+        2,
+        "nothing added in the cloud"
+    );
+}

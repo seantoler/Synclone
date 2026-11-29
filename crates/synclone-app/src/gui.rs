@@ -368,7 +368,7 @@ async fn sign_in(
     state: State<'_, Arc<AppState>>,
     params: Value,
 ) -> Result<Value, String> {
-    let no_browser = std::env::var_os("SYNCLONE_NO_BROWSER").is_some();
+    let no_browser = synclone_core::dev_env_os("SYNCLONE_NO_BROWSER").is_some();
     let mut on_browser = move |url: String| {
         let _ = window.emit("signin-url", url.clone());
         if !no_browser {
@@ -385,7 +385,7 @@ async fn sign_in(
 #[tauri::command]
 fn open_path(app: AppHandle, path: String) -> Result<(), String> {
     // Tests drive the windows without Explorer popping up.
-    if std::env::var_os("SYNCLONE_NO_OPEN").is_some() {
+    if synclone_core::dev_env_os("SYNCLONE_NO_OPEN").is_some() {
         return Ok(());
     }
     app.opener().open_path(path, None::<&str>).map_err(|e| e.to_string())
@@ -430,5 +430,5 @@ fn close_self(window: WebviewWindow) {
 /// union...) in the wizard: the start of advanced mode (§6.4).
 #[tauri::command]
 fn advanced_mode() -> bool {
-    std::env::var("SYNCLONE_ADVANCED").as_deref() == Ok("1")
+    synclone_core::dev_env("SYNCLONE_ADVANCED").as_deref() == Some("1")
 }

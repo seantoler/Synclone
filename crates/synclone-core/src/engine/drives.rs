@@ -305,6 +305,9 @@ impl Engine {
         ask: &mut (dyn FnMut(&ConfigQuestion) -> Answer + Send),
         events: &mut (dyn FnMut(FlowEvent) + Send),
     ) -> Result<String> {
+        if kind == "drive" && !self.google_available() && !crate::oauth::has_own_client(&parameters) {
+            bail!("{}", crate::oauth::GOOGLE_UNAVAILABLE);
+        }
         let remote = self.unique_remote_name(name_hint).await?;
         let mut parameters = parameters;
         let client = self.settings.google_client.as_ref();
@@ -323,6 +326,11 @@ impl Engine {
         .with_context(|| format!("could not set up {}", service_name(kind)))?;
         self.keep_from_import(&remote)?;
         Ok(remote)
+    }
+
+    /// Google Drive can be added without the user's own client.
+    pub fn google_available(&self) -> bool {
+        self.settings.google_client.is_some() || !self.settings.google_needs_own_client
     }
 
     fn keep_from_import(&self, remote: &str) -> Result<()> {

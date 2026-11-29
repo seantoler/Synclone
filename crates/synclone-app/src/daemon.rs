@@ -13,7 +13,7 @@ use crate::Client;
 /// How to start the service: `SYNCLONE_DAEMON` (a daemon executable) if
 /// set, else this app itself with `--service`.
 pub fn service_command() -> Result<std::process::Command> {
-    if let Some(p) = std::env::var_os("SYNCLONE_DAEMON").filter(|p| !p.is_empty()) {
+    if let Some(p) = synclone_core::dev_env_os("SYNCLONE_DAEMON") {
         return Ok(std::process::Command::new(PathBuf::from(p)));
     }
     let mut c = std::process::Command::new(std::env::current_exe()?);

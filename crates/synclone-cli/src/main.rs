@@ -404,7 +404,7 @@ async fn main() -> Result<()> {
     let mut on_event = |ev: &Value| {
         if let Some(url) = ev.get("open_browser").and_then(Value::as_str) {
             eprintln!("Sign in with your browser: {url}");
-            if std::env::var_os("SYNCLONE_NO_BROWSER").is_none() {
+            if synclone_core::dev_env_os("SYNCLONE_NO_BROWSER").is_none() {
                 open_in_browser(url);
             }
         }

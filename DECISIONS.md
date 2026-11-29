@@ -279,3 +279,49 @@ Details:
   - Disconnecting a held drive first copies every downloaded file to the Recovered folder, not just unsynced edits, because the cloud copy may be gone.
 - **Signing out** of an account that other drives also use is refused, since it would break them.
 - **Vocabulary:** the wizard says "cloud" and "folder". `remote:Folder/Subfolder` appears only in the "What does this do?" note, the Details window's note, the disconnect details, logs and the CLI (`tests/ui_text.rs` passes).
+
+## D-035 Per-user install: the Cloud Files API needs no administrator rights
+
+Checked on the Windows 11 PC (2026-11-28) from a shell at Medium integrity (not elevated). Two things show it:
+
+- The layer 3 suite registers and unregisters real sync roots from that shell; `StorageProviderSyncRootManager` writes its HKLM keys through a system broker.
+- An installed copy did the same. It was installed per-user by the NSIS installer, without a UAC prompt, into a folder under the user's profile; it registered a sync root, served placeholders, and the uninstaller unregistered it.
+
+So the installer is per-user (`installMode: currentUser`), with no admin rights and no UAC prompt. The app registers its sync root at run time as the user, as before (D-022). A per-machine install would add a UAC prompt and gain nothing: the sync root is per user anyway.
+
+## D-036 Windows pre-release: NSIS installer, distribution builds, and a safe uninstall
+
+The owner moved an early Windows alpha ahead of the redesign and Phase 6 (28 Nov; a new user asked for an installer in issue #5). Version `0.1.0-alpha.1`, current interface.
+
+- **Installer:** Tauri's NSIS bundle, per-user (D-035), x64. `tauri.release.conf.json` holds the bundle settings, and `cargo tauri build --config` merges it in. The base `tauri.conf.json` keeps `bundle.active: false`, so `cargo build` and CI never need the bundle's resources.
+  - It installs to `%LOCALAPPDATA%\Synclone`, which is also Synclone's state folder. That is safe because Tauri's uninstaller deletes only the files it installed and removes the folder only if it is empty. Moving either folder would need a custom NSIS template or would strand the state of existing users.
+  - The installer bundles the pinned rclone (`rclone.exe` next to `Synclone.exe`, where `locate::next_to_exe` finds it) and its MIT notice. It also bundles Synclone's licenses, `THIRD-PARTY-NOTICES.md`, and `THIRD-PARTY-LICENSES.txt`. `scripts/third-party-licenses.py` generates that last file from `cargo metadata`: all 307 Rust crates in `Synclone.exe` for the Windows target, each with the license files it ships. The script fails if a crate declares no license at all.
+  - WebView2: `embedBootstrapper` (silent). Windows 11 always has the runtime, and most Windows 10 22H2 PCs do; where it is missing, the installer installs it (this needs internet).
+- **Distribution builds:** the release workflow sets `SYNCLONE_DISTRIBUTION=1`, and `synclone_core::DISTRIBUTION` is then true.
+  - Every developer, test or trial override in the environment is ignored (`dev_env`): `SYNCLONE_STATE_DIR`, `SYNCLONE_ROOT`, `SYNCLONE_SOCKET`, `SYNCLONE_RCLONE*`, `SYNCLONE_ONLY_REMOTES`, `SYNCLONE_SYNC_ROOT_ACCOUNT`, `SYNCLONE_PROVIDER`, `SYNCLONE_ADVANCED`, `SYNCLONE_DAEMON` and the test switches. So an installed copy can never run on the trial setup (`scripts/trial.ps1`), and only the rclone next to the executable is used.
+  - The live-test aliases are never imported (D-034). `RCLONE_CONFIG`, rclone's own setting, is still honoured, so Synclone and the rclone CLI agree.
+- **Google client:** the workflow passes `SYNCLONE_GOOGLE_CLIENT_ID` and `SYNCLONE_GOOGLE_CLIENT_SECRET` from repository secrets to the build step only. They are never printed, and GitHub masks them. A distribution build without them still succeeds. In that build Google Drive is clearly unavailable: the wizard's tile says "Not available in this copy", the sign-in page explains why, and the engine refuses before creating anything. The user's own client under Advanced still works. Developer builds keep rclone's shared client (D-030).
+- **Uninstall:** a `NSIS_HOOK_PREUNINSTALL` hook runs `Synclone.exe --uninstall` (not on updates). The helper does three things:
+  1. It stops the service.
+  2. It releases the Synclone folder, retrying for up to 30 s while the stopped service still holds it. Every file with content (downloaded, or saved and not uploaded) is turned back into an ordinary file and stays. Cloud-only placeholders hold no data and are removed, as are folders left empty. The sync root is then unregistered, which removes the Explorer entry. If anything is kept, a "Read me - Synclone was removed.txt" note goes into the folder.
+  3. It deletes Synclone's state (database, staging, logs) but keeps `Recovered`.
+
+  It never starts rclone, so it makes zero remote calls of any kind. It never touches the rclone config file, and it writes `%TEMP%\Synclone uninstall.log`. Tauri's uninstaller already removes the autostart entry.
+
+  Why keep downloaded files instead of deleting the folder? Downloaded files may hold the user's only up-to-date copy (unsynced edits). Deleting them silently would break the plan's first principle (§5). Leaving dead placeholders behind would leave files that cannot be opened once no provider serves them. Pending trash entries are simply forgotten: nothing was ever deleted from the cloud for them.
+
+  Windows hides the cloud-files reparse attribute from ordinary processes. So the release tells placeholders apart by asking `CfRevertPlaceholder` (`ERROR_NOT_A_CLOUD_FILE` means an ordinary file), not by attributes. The layer 3 test caught this.
+- **Release workflow** (`.github/workflows/release.yml`):
+  - A `v*` tag builds on `windows-latest` and checks that the tag matches the app version. It attaches `Synclone-<version>-windows-x64-setup.exe` and its `.sha256`, and creates the release as a **draft pre-release**; a person publishes it.
+  - Pull requests that touch packaging, and manual runs, build the installer as an artifact only.
+- **Tested:**
+  - Layer 3, real sync root: `uninstalling_keeps_files_with_content_and_removes_the_registration`.
+  - End to end of the binary: `uninstall_mode_stops_the_service_and_keeps_files_and_sign_ins` (without rclone present).
+  - First run with no rclone config folder and no data: `first_run_without_an_rclone_config_or_synclone_data`.
+  - Google availability: `without_a_google_client_a_distribution_build_refuses_google_drive_plainly`.
+  - A recorded local run of the real installer, in a folder under `target\tmp` and against a test sync root, config and cloud folder. It covered:
+    - a per-user install with no UAC prompt, and the files in place;
+    - the installed service running the bundled rclone and registering its sync root, with a download working;
+    - a silent uninstall that stopped the service, removed the program and its entry, and unregistered the sync root;
+    - the downloaded file, Recovered and the rclone config kept, and the cloud unchanged.
+

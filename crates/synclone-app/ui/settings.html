@@ -30,6 +30,9 @@
   <h2>Where your cloud drives are</h2>
   <p id="root" class="muted"></p>
 
+  <h2>About</h2>
+  <p id="version" class="muted"></p>
+
   <div id="error" class="error hidden"></div>
   <div id="saved" class="ok hidden">Saved.</div>
   <div class="actions">
@@ -71,6 +74,11 @@ $('save').onclick = async () => {
     show('error', true);
   }
 };
+rpc('status')
+  .then((st) => {
+    $('version').textContent = `${st.app} ${st.version}` + (st.version.includes('-') ? ' (early test version)' : '');
+  })
+  .catch(() => {});
 $('open-root').onclick = () => invoke('open_path', { path: current.sync_root });
 load();
 </script>
