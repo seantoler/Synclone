@@ -11,7 +11,9 @@ The owner tested the alpha.1 installer (built by a manual run of the "Windows re
 - [x] `docs/MANUAL_CHECKLIST.md`: both item 10s rewritten (Conflicts; Start at login, which had a Save button no longer there), and items 17–21 added (reconnect keeps the folder, no console window, drag and drop, delete notice, attention).
 - [ ] Rebuild with the "Windows release" workflow and the owner's retest (HUMAN_TODO 6).
 
-New tests from this session (all pass in the recorded local run below):
+Recorded local run (2026-11-29): `cargo fmt`, `cargo clippy --workspace --all-targets -D warnings` clean; `cargo test --workspace` all pass except one intermittent failure (below); WebDriver (`SYNCLONE_WEBDRIVER=1`, both tests) pass; the live Drime/OneDrive metadata probe passes.
+
+New tests from this session:
 
 | Where | Tests |
 |---|---|
@@ -115,6 +117,7 @@ The Windows kill-and-restart test was also checked the other way round: with the
 3. Phase 6 on the MacBook (not before the owner says so): spikes (App Group socket from a sandboxed extension; `.appex` in the Tauri bundle), then the File Provider shim. The tray app's code is cross-platform Tauri already. The daemon picks the stub provider on macOS until the native one exists (`SYNCLONE_PROVIDER`).
 
 ## Known gaps / failures
+- **Intermittent, open:** `renames_and_moves_apply_in_the_cloud` (layer 3) failed once in the full local run of 29 Nov, while a WebDriver build ran alongside: the Trash was not empty after the in-drive moves. Its message was not kept, and 17 reruns (alone, with the whole suite in parallel, and under CPU load) all passed. Not fixed, since the cause is not known; if CI or a later run catches it, the panic message lists the trash and activity.
 - Moving something from a cloud drive to **another disk** is a copy plus a delete to Windows, so its delete goes to Synclone's Trash (nothing is deleted from the cloud; Restore brings it back). Moves on the same disk keep the cloud original as the owner asked (D-037).
 - Bug 6a (dropping onto an unopened cloud folder) could not be reproduced; checklist item 19 covers it.
 - Bug 7: the starvation of open-folder checks by long full polls is fixed and tested; without the trial's logs it is not proven to be the only cause.
