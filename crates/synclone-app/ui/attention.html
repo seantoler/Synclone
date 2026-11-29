@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>What needs attention</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1>What needs attention</h1>
+  <p class="lead">Synclone needs you to look at these. Nothing has been deleted from the cloud.</p>
+  <div id="items"></div>
+  <div id="empty" class="empty hidden">Nothing needs attention right now.</div>
+  <div id="error" class="error hidden"></div>
+  <div class="actions">
+    <button id="retry-all" class="left hidden">Try all again</button>
+    <button id="close" class="primary">Close</button>
+  </div>
+</main>
+<script src="common.js"></script>
+<script>
+async function retry(id) {
+  try {
+    await rpc('attention.retry', id === undefined ? {} : { id });
+  } catch (e) {
+    $('error').textContent = errorText(e);
+    show('error', true);
+  }
+  load();
+}
+function item(a) {
+  const buttons = [];
+  if (a.kind === 'failed') buttons.push(el('button', { onclick: () => retry(a.id), text: 'Try again' }));
+  if (a.kind === 'conflicts') buttons.push(el('button', { onclick: () => invoke('open_window', { page: 'conflicts' }), text: 'Open Conflicts' }));
+  const parts = [el('h2', { text: a.title }), el('p', { text: a.text || '' })];
+  if (a.details) {
+    parts.push(el('details', {}, el('summary', { text: 'Details' }), el('p', { class: 'muted', text: a.details })));
+  }
+  if (buttons.length) parts.push(el('div', { class: 'actions' }, ...buttons));
+  return el('section', { 'data-kind': a.kind }, ...parts);
+}
+async function load() {
+  let r;
+  try {
+    r = await rpc('attention');
+  } catch (e) {
+    $('error').textContent = errorText(e);
+    show('error', true);
+    return;
+  }
+  show('error', false);
+  $('items').replaceChildren(...r.items.map(item));
+  show('empty', r.items.length === 0);
+  show('retry-all', r.items.filter((a) => a.kind === 'failed').length > 1);
+}
+$('retry-all').onclick = () => retry();
+$('close').onclick = () => invoke('close_self');
+load();
+setInterval(load, 5000);
+</script>
+</body>
+</html>

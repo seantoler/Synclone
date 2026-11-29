@@ -9,6 +9,7 @@ pub mod cloud;
 pub mod drives;
 pub mod hot;
 pub mod index;
+pub mod moves;
 pub mod ops;
 pub mod sync;
 pub mod trash;

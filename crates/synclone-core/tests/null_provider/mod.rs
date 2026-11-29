@@ -17,6 +17,9 @@ impl Provider for NullProvider {
     fn unregister_drive(&self, _: &Drive) -> ProviderResult<()> {
         Ok(())
     }
+    fn release_drive(&self, _drive: &Drive) -> ProviderResult<()> {
+        Ok(())
+    }
     fn upsert_placeholders(&self, _: &Drive, _: &RelPath, _: &[ItemMeta]) -> ProviderResult<()> {
         Ok(())
     }

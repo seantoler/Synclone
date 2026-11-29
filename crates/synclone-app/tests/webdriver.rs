@@ -330,6 +330,9 @@ async fn wizard_and_trash_windows_through_webdriver() {
         .await
         .unwrap();
     assert!(confirm.contains("1 item"), "{confirm}");
+    // A click right as the question appears counts as a double click on
+    // "Empty trash" and is ignored (bug 8); a person reads it first.
+    tokio::time::sleep(Duration::from_millis(700)).await;
     click(&c, "#confirm-yes").await;
     wait_for("deleted from the cloud", 20, || async {
         !d.cloud().join("old.txt").exists()
@@ -337,5 +340,93 @@ async fn wizard_and_trash_windows_through_webdriver() {
     .await;
     assert!(d.cloud().join("hello.txt").exists());
     wait_visible(&c, "#empty", 15).await;
+    c.close().await.unwrap();
+}
+
+/// Bug 8 of the alpha.1 trial: "the Trash window's delete button seemed to
+/// need two presses". Run alone (tauri-driver serves one port):
+/// `cargo test -p synclone-app --test webdriver trash_empty -- --test-threads 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trash_empty_asks_once_and_shows_what_it_does() {
+    if !enabled() || std::env::var("SYNCLONE_WEBDRIVER_TRASH").as_deref() != Ok("1") {
+        return;
+    }
+    let d = daemon().await;
+    for i in 0..14 {
+        std::fs::write(d.cloud().join(format!("photo{i:02}.jpg")), b"photo").unwrap();
+    }
+    let added = d
+        .client
+        .add_drive(
+            json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let folder = PathBuf::from(added["folder"].as_str().unwrap());
+    d.client.ui_call("sync", json!({})).await.unwrap();
+    for i in 0..14 {
+        std::fs::remove_file(folder.join(format!("photo{i:02}.jpg.sclstub"))).unwrap();
+    }
+    wait_for("trash entries", 30, || async {
+        d.client
+            .ui_call("trash.list", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+            == 14
+    })
+    .await;
+    let _driver = start_driver(&d);
+    let c = session("trash").await;
+    wait_visible(&c, "#rows tr", 15).await;
+    // Where things are on screen: the user scrolled down to reach the button.
+    let view = |css: &'static str| {
+        let c = c.clone();
+        async move {
+            let v = c
+                .execute(
+                    &format!("const r = document.querySelector('{css}').getBoundingClientRect(); return [r.x, r.y, r.width, r.height, window.innerHeight];"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            let a: Vec<f64> = serde_json::from_value(v).unwrap();
+            ((a[0], a[1], a[2], a[3]), a[4])
+        }
+    };
+    c.execute("window.scrollTo(0, document.body.scrollHeight)", vec![])
+        .await
+        .unwrap();
+    let (before, height) = view("#empty-trash").await;
+    click(&c, "#empty-trash").await;
+    wait_visible(&c, "#confirm", 5).await;
+    let (yes, _) = view("#confirm-yes").await;
+    let (text, _) = view("#confirm-text").await;
+    shot(&c, "trash-confirm").await;
+    eprintln!("window height {height}; empty-trash at {before:?}, confirm text at {text:?}, confirm-yes at {yes:?}");
+    assert!(
+        text.1 >= 0.0 && text.1 + text.3 <= height && yes.1 + yes.3 <= height,
+        "the question is not on screen: text {text:?}, button {yes:?}, window height {height}"
+    );
+    let overlap = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| {
+        a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+    };
+    assert!(
+        !overlap(before, yes),
+        "the confirm button opened right under the pointer: {before:?} / {yes:?}"
+    );
+    // A double click is not a yes; a deliberate click deletes, with progress.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    click(&c, "#confirm-yes").await;
+    wait_for("deleted from the cloud", 30, || async {
+        std::fs::read_dir(d.cloud()).unwrap().count() == 0
+    })
+    .await;
+    wait_visible(&c, "#done", 5).await;
+    let (done, _) = view("#done").await;
+    assert!(done.1 + done.3 <= height, "the result is on screen: {done:?}");
     c.close().await.unwrap();
 }

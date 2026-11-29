@@ -172,6 +172,7 @@ fn every_window_page_exists() {
         "settings",
         "disconnect",
         "drive",
+        "attention",
     ] {
         let src = std::fs::read_to_string(ui_dir().join(format!("{page}.html"))).unwrap();
         assert!(src.contains("common.js") && src.contains("style.css"), "{page}");

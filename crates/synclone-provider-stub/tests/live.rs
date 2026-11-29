@@ -392,3 +392,133 @@ async fn local_alias_round_trip() {
     assert_eq!(std::fs::read(other.join("precious.txt")).unwrap(), b"never touched");
     run.daemon.shutdown().await;
 }
+
+/// What a service reports about a file right after uploading it, and over
+/// the next minutes (bugs 2–4 of the alpha.1 trial). Prints a table and
+/// fails if size, hash or time move without anyone writing.
+async fn metadata_probe(run: &Run, alias: &str) -> Result<Vec<String>> {
+    check_alias(&run.rc, alias).await?;
+    let stamp = format!(
+        "probe-{}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs(),
+        std::process::id()
+    );
+    let mut params = Map::new();
+    params.insert("remote".into(), json!(format!("{alias}:{stamp}")));
+    let _ = run.rc.config_delete(RUN_REMOTE).await;
+    run.rc
+        .config_create(RUN_REMOTE, "alias", params, &ConfigOpts::default())
+        .await?;
+    let api: Arc<dyn RcloneApi> = Arc::new(TestRoot::new(
+        run.rc.clone() as Arc<dyn RcloneApi>,
+        RUN_REMOTE,
+        vec![run.tmp.path().to_path_buf()],
+    ));
+    let fs = format!("{RUN_REMOTE}:");
+    api.mkdir(&fs, "").await?;
+    let result = async {
+        let info = api.fsinfo(&fs).await?;
+        let mut out = vec![format!(
+            "{alias}: hashes {:?}, precision {} ns, SlowModTime {}",
+            info.hashes,
+            info.precision_ns,
+            info.feature("SlowModTime")
+        )];
+        let src = run.tmp.path().join("probe-src");
+        std::fs::create_dir_all(&src)?;
+        // Random content that looks like the files of the trial: a JPEG
+        // and an MP3 header, and a text file.
+        let mut files = Vec::new();
+        for (name, head) in [
+            ("photo.jpg", &b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00"[..]),
+            ("song.mp3", &b"ID3\x04\x00\x00\x00\x00\x00\x00"[..]),
+            ("notes.txt", &b"plain text "[..]),
+        ] {
+            let mut data = head.to_vec();
+            for i in 0..200_000u32 {
+                data.push((i.wrapping_mul(2_654_435_761) >> 13) as u8);
+            }
+            std::fs::write(src.join(name), &data)?;
+            let local = std::fs::metadata(src.join(name))?;
+            let lt: chrono::DateTime<chrono::Utc> = local.modified()?.into();
+            out.push(format!("  {name}: local size {} mtime {lt}", data.len()));
+            files.push(name);
+        }
+        let opts = ListOpts {
+            hash_types: info.hashes.clone(),
+            ..Default::default()
+        };
+        let mut first = std::collections::HashMap::new();
+        let mut moved = Vec::new();
+        for name in &files {
+            api.copyfile(&src.display().to_string(), name, &fs, name).await?;
+            let e = api.stat(&fs, name, &opts).await?.context("stat after upload")?;
+            out.push(format!(
+                "  {name} after upload: size {} time {:?} id {:?} hashes {:?}",
+                e.size, e.mod_time, e.id, e.hashes
+            ));
+            first.insert(name.to_string(), e);
+        }
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(150) {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let listed = api.list(&fs, "", &opts).await?;
+            for name in &files {
+                let s = api.stat(&fs, name, &opts).await?.context("stat")?;
+                let l = listed.iter().find(|e| &e.name == name).context("listed")?;
+                let f = &first[*name];
+                for (how, e) in [("stat", &s), ("list", l)] {
+                    if e.size != f.size || e.mod_time != f.mod_time || e.hashes != f.hashes || e.id != f.id {
+                        moved.push(format!(
+                            "  {name} at {:>3}s ({how}): size {} time {:?} id {:?} hashes {:?}",
+                            t.elapsed().as_secs(),
+                            e.size,
+                            e.mod_time,
+                            e.id,
+                            e.hashes
+                        ));
+                    }
+                }
+            }
+        }
+        out.extend(moved.iter().cloned());
+        if moved.is_empty() {
+            out.push("  nothing changed in 150 s".into());
+        }
+        Ok::<_, anyhow::Error>((out, moved.is_empty()))
+    }
+    .await;
+    let cleanup = api.purge(&fs, "").await;
+    let _ = run.rc.config_delete(RUN_REMOTE).await;
+    let (out, stable) = result?;
+    cleanup.context("removing the probe folder")?;
+    for l in &out {
+        eprintln!("{l}");
+    }
+    ensure!(stable, "metadata changed after the upload:\n{}", out.join("\n"));
+    Ok(out)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_metadata_after_upload() {
+    let Some(names) = std::env::var("SYNCLONE_LIVE_TEST_REMOTES")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        eprintln!("SKIPPED: set SYNCLONE_LIVE_TEST_REMOTES (and SYNCLONE_LIVE_TEST_CONFIG)");
+        return;
+    };
+    let conf = std::env::var_os("SYNCLONE_LIVE_TEST_CONFIG").expect("SYNCLONE_LIVE_TEST_CONFIG");
+    let text = std::fs::read_to_string(&conf).expect("reading the live-test config");
+    let mut failed = Vec::new();
+    for alias in names.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let run = Run::start(&text).await.unwrap();
+        if let Err(e) = metadata_probe(&run, alias).await {
+            failed.push(format!("{alias}: {e:#}"));
+        }
+        run.daemon.shutdown().await;
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}

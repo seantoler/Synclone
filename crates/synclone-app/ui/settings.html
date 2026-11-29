@@ -37,7 +37,6 @@
   <div id="saved" class="ok hidden">Saved.</div>
   <div class="actions">
     <button id="open-root" class="left">Open the Synclone folder</button>
-    <button id="save" class="primary">Save</button>
   </div>
 </main>
 <script src="common.js"></script>
@@ -57,23 +56,31 @@ async function load() {
     show('error', true);
   }
 }
-$('save').onclick = async () => {
+// Each setting saves as soon as it changes (the owner's decision, 29 Nov).
+let savedTimer = null;
+async function save(what, fn) {
   show('error', false);
-  show('saved', false);
   try {
-    await rpc('settings.set', {
-      poll_minutes: Number($('poll').value) || 5,
-      bandwidth_limit: $('bw').value.trim(),
-      ignore: $('ignore').value.split('\n'),
-    });
-    await invoke('autostart_set', { on: $('autostart').checked });
+    await fn();
     show('saved', true);
-    await load();
+    clearTimeout(savedTimer);
+    savedTimer = setTimeout(() => show('saved', false), 2500);
   } catch (e) {
-    $('error').textContent = errorText(e);
+    show('saved', false);
+    $('error').textContent = `${what}: ${errorText(e)}`;
     show('error', true);
   }
-};
+}
+$('autostart').onchange = () =>
+  save('Start when I sign in', async () => {
+    $('autostart').checked = await invoke('autostart_set', { on: $('autostart').checked });
+  });
+$('poll').onchange = () =>
+  save('Checking for changes', () => rpc('settings.set', { poll_minutes: Number($('poll').value) || 5 }));
+$('bw').onchange = () =>
+  save('Bandwidth limit', () => rpc('settings.set', { bandwidth_limit: $('bw').value.trim() }));
+$('ignore').onchange = () =>
+  save('Files that never upload', () => rpc('settings.set', { ignore: $('ignore').value.split(String.fromCharCode(10)) }));
 rpc('status')
   .then((st) => {
     $('version').textContent = `${st.app} ${st.version}` + (st.version.includes('-') ? ' (early test version)' : '');

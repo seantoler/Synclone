@@ -135,6 +135,23 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE drives_new RENAME TO drives;
     CREATE INDEX drives_remote ON drives(remote_name, root_path);
     "#,
+    // 3: which local version a conflict copy was made of (D-037). A retry
+    // with the same local version never makes another copy, even if the
+    // user deleted the first one (bug 4 of the alpha.1 trial).
+    r#"
+    ALTER TABLE conflicts ADD COLUMN local_size INTEGER;
+    ALTER TABLE conflicts ADD COLUMN local_mtime INTEGER;
+    "#,
+    // 4: files the user freed ("Free up space") inside a folder kept with
+    // "Always keep on this device": the folder's setting does not download
+    // them again (the owner's rule, item 15; D-037).
+    r#"
+    CREATE TABLE freed (
+        drive_id INTEGER NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        PRIMARY KEY (drive_id, path)
+    );
+    "#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -534,6 +551,12 @@ impl Db {
     }
 
     /// Forget everything Synclone knew about a drive's files (on disconnect).
+    /// Drop a drive's queued work (it is re-derived when it reconnects).
+    pub fn clear_ops(&self, id: DriveId) -> DbResult<()> {
+        self.lock().execute("DELETE FROM ops WHERE drive_id = ?1", [id])?;
+        Ok(())
+    }
+
     pub fn clear_drive_state(&self, id: DriveId) -> DbResult<()> {
         let mut c = self.lock();
         let tx = c.transaction()?;
@@ -894,6 +917,14 @@ impl Db {
         Ok(())
     }
 
+    /// Failed ops (one, or all) run again from scratch. Returns how many.
+    pub fn retry_failed(&self, id: Option<i64>) -> DbResult<usize> {
+        self.lock().execute(
+            "UPDATE ops SET state = 'pending', attempts = 0, not_before = 0, updated_at = ?2 WHERE state = 'failed' AND (?1 IS NULL OR id = ?1)",
+            params![id, now_ms()],
+        )
+    }
+
     pub fn fail_op(&self, id: i64, error: &str) -> DbResult<()> {
         self.lock().execute(
             "UPDATE ops SET state = 'failed', last_error = ?2, updated_at = ?3 WHERE id = ?1",
@@ -915,6 +946,38 @@ impl Db {
         )
     }
 
+    // ---------------- freed inside kept folders ----------------
+
+    pub fn set_freed(&self, drive: DriveId, path: &RelPath) -> DbResult<()> {
+        self.lock().execute(
+            "INSERT OR IGNORE INTO freed (drive_id, path) VALUES (?1, ?2)",
+            params![drive, path.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_freed(&self, drive: DriveId, path: &RelPath) -> DbResult<bool> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT 1 FROM freed WHERE drive_id = ?1 AND path = ?2",
+                params![drive, path.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Forget "freed" for `path` and everything beneath it.
+    pub fn clear_freed(&self, drive: DriveId, path: &RelPath) -> DbResult<()> {
+        let c = self.lock();
+        c.execute(
+            &format!("DELETE FROM freed WHERE drive_id = ?1 AND {}", subtree_sql("path", 2)),
+            params![drive, path.as_str()],
+        )?;
+        Ok(())
+    }
+
     // ---------------- conflicts ----------------
 
     pub fn insert_conflict(&self, drive: DriveId, path: &RelPath, copy: &RelPath) -> DbResult<i64> {
@@ -924,6 +987,36 @@ impl Db {
             params![drive, path.as_str(), copy.as_str(), now_ms()],
         )?;
         Ok(c.last_insert_rowid())
+    }
+
+    /// Record which local version (`fp`) conflict `id` saved as its copy.
+    pub fn set_conflict_source(&self, id: i64, fp: LocalFingerprint) -> DbResult<()> {
+        self.lock().execute(
+            "UPDATE conflicts SET local_size = ?2, local_mtime = ?3 WHERE id = ?1",
+            params![id, fp.size, fp.mtime_ns],
+        )?;
+        Ok(())
+    }
+
+    /// The unresolved conflict at `path` that already saved the local
+    /// version `fp` as a copy, if any.
+    pub fn conflict_saving(&self, drive: DriveId, path: &RelPath, fp: LocalFingerprint) -> DbResult<Option<Conflict>> {
+        let c = self.lock();
+        let mut st = c.prepare(
+            "SELECT id, drive_id, path, conflict_copy_path, detected_at, resolved FROM conflicts \
+             WHERE drive_id = ?1 AND path = ?2 AND resolved = 0 AND local_size = ?3 AND local_mtime = ?4 ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = st.query_map(params![drive, path.as_str(), fp.size, fp.mtime_ns], |r| {
+            Ok(Conflict {
+                id: r.get(0)?,
+                drive_id: r.get(1)?,
+                path: RelPath::from_normalized(r.get(2)?),
+                conflict_copy_path: RelPath::from_normalized(r.get(3)?),
+                detected_at: r.get(4)?,
+                resolved: r.get(5)?,
+            })
+        })?;
+        rows.next().transpose()
     }
 
     pub fn conflicts(&self, include_resolved: bool) -> DbResult<Vec<Conflict>> {

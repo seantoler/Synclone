@@ -121,8 +121,22 @@ impl Engine {
         }
     }
 
+    /// Pending entries of connected drives. Those of a disconnected drive
+    /// wait for it to come back (item 12): it cannot be emptied meanwhile.
     pub fn trash_list(&self) -> Result<Vec<TrashEntry>> {
-        Ok(self.db.trash(Some("pending"))?)
+        let connected: std::collections::HashSet<DriveId> = self
+            .db
+            .drives()?
+            .into_iter()
+            .filter(|d| d.state == DriveState::Connected)
+            .map(|d| d.id)
+            .collect();
+        Ok(self
+            .db
+            .trash(Some("pending"))?
+            .into_iter()
+            .filter(|t| connected.contains(&t.drive_id))
+            .collect())
     }
 
     pub fn trash_summary(&self) -> Result<TrashSummary> {

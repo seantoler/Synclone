@@ -67,6 +67,14 @@ impl Cloud<'_> {
         Ok(self.api.copyfile(&self.d.fs(), &p, dir, name).await?)
     }
 
+    /// Copy `rel` of this drive to `to` of drive `dst`, cloud to cloud
+    /// (rclone streams it; nothing is stored here). Both paths pass their
+    /// own drive's guard.
+    pub async fn copy_to(&self, rel: &RelPath, dst: &Cloud<'_>, to: &RelPath) -> Result<(), CloudError> {
+        let (f, t) = (self.path(rel)?, dst.path(to)?);
+        Ok(self.api.copyfile(&self.d.fs(), &f, &dst.d.fs(), &t).await?)
+    }
+
     pub async fn movefile(&self, from: &RelPath, to: &RelPath) -> Result<(), CloudError> {
         let (f, t) = (self.path(from)?, self.path(to)?);
         Ok(self.api.movefile(&self.d.fs(), &f, &self.d.fs(), &t).await?)

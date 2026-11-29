@@ -171,6 +171,15 @@ impl RcloneDaemon {
         }
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         cmd.kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            // rclone is a console program. Started by the service, which has
+            // no console, Windows would give it a console window of its own
+            // (and a new one each time the supervisor restarted it after the
+            // user closed it). Bug 5 of the alpha.1 trial, D-037.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         #[cfg(target_os = "linux")]
         unsafe {
             // Die with the daemon even if it is killed with SIGKILL.

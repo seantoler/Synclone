@@ -78,6 +78,23 @@ pub enum ProviderEvent {
         drive: DriveId,
         path: RelPath,
     },
+    /// A file or folder left its drive: to another drive, to the Synclone
+    /// folder itself, or out of the Synclone folder. Moving out is copying
+    /// (the owner's rule, 29 Nov): the cloud original stays and shows here
+    /// again as a placeholder, and nothing goes to Synclone's trash.
+    LocalMovedOut {
+        drive: DriveId,
+        path: RelPath,
+    },
+    /// A file or folder arrived at `path` from `from` in another drive.
+    /// What has content here is uploaded; what was only in the other cloud
+    /// (placeholders, folders never opened) is copied cloud to cloud.
+    LocalMovedIn {
+        drive: DriveId,
+        path: RelPath,
+        from_drive: DriveId,
+        from: RelPath,
+    },
     /// The user browsed into a folder.
     FolderEnumerated {
         drive: DriveId,
@@ -106,6 +123,11 @@ pub trait Provider: Send + Sync {
     fn register_drive(&self, drive: &Drive) -> ProviderResult<()>;
     /// Remove the drive's local folder. Never touches remote data.
     fn unregister_drive(&self, drive: &Drive) -> ProviderResult<()>;
+    /// Disconnect without removing anything that has content (the owner's
+    /// rule, item 12): files with content stay where they are as ordinary
+    /// files, cloud-only placeholders go, the folder keeps its name and
+    /// place. Never touches remote data.
+    fn release_drive(&self, drive: &Drive) -> ProviderResult<()>;
     /// Create or update placeholders for `items` (children of `parent`).
     /// Existing downloaded files are left as they are.
     fn upsert_placeholders(&self, drive: &Drive, parent: &RelPath, items: &[ItemMeta]) -> ProviderResult<()>;
@@ -148,6 +170,22 @@ pub trait Provider: Send + Sync {
     fn name_rules(&self) -> NameRules;
     /// The OS event stream; taken once by the daemon.
     fn take_events(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<ProviderEvent>>;
+
+    /// The file `path` is in sync with the cloud (the engine checked): make
+    /// sure the OS shows it so, without changing anything else, pins
+    /// included. Windows clears a file's in-sync mark when it is renamed or
+    /// moved, and Explorer then shows sync arrows for good (bug 2 of the
+    /// alpha.1 trial).
+    fn refresh_in_sync(&self, _drive: &Drive, _path: &RelPath) -> ProviderResult<()> {
+        Ok(())
+    }
+
+    /// The folder `path` is in sync with the cloud: show it so (Windows:
+    /// make it a placeholder and mark it in sync, or Explorer keeps its
+    /// sync arrows; bug 2 of the alpha.1 trial).
+    fn mark_dir_synced(&self, _drive: &Drive, _path: &RelPath) -> ProviderResult<()> {
+        Ok(())
+    }
 
     /// Folders of this drive the user has open right now (Windows: open
     /// Explorer windows). The engine checks them for cloud changes more

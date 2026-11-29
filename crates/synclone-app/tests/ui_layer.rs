@@ -123,6 +123,8 @@ async fn trash_restore_and_empty_from_the_ui_layer() {
     assert!(d.cloud().join("old.txt").exists());
     let st = c.ui_call("status", json!({})).await.unwrap();
     assert_eq!(st["trash"]["count"], 1);
+    // The tray notifies once per new entry (item 16).
+    assert_eq!(st["trash_latest"], list[0]["id"]);
 
     // Restore selected.
     let id = list[0]["id"].as_i64().unwrap();
@@ -415,4 +417,162 @@ async fn uninstall_mode_stops_the_service_and_keeps_files_and_sign_ins() {
         2,
         "nothing added in the cloud"
     );
+}
+
+/// Bug 1 of the alpha.1 trial: a drive limited to one folder, disconnected
+/// and connected again from its tray entry, came back as the whole cloud.
+/// Its folder limit must survive, and must never widen silently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_again_keeps_the_drives_folder() {
+    let d = daemon().await;
+    let c = &d.client;
+    for (p, data) in [("_synclone-test/in.txt", "in"), ("outside.txt", "out")] {
+        let f = d.cloud().join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, data).unwrap();
+    }
+    let params = json!({"type": "alias", "params": {"remote": d.cloud().display().to_string()}});
+    let account = c.sign_in(params, &mut |_| {}).await.unwrap()["remote"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let added = c
+        .ui_call(
+            "drive.connect",
+            json!({"remote": account, "root_path": "_synclone-test", "name": "OneDrive_synclone-test"}),
+        )
+        .await
+        .unwrap();
+    let id = added["id"].as_i64().unwrap();
+    c.ui_call("drive.remove", json!({"drive_id": id})).await.unwrap();
+    // The tray's "Connect again".
+    synclone_app::tray::connect_again(c, id).await.unwrap();
+    let drives = c.ui_call("drive.list", json!({})).await.unwrap();
+    let drives = drives.as_array().unwrap();
+    assert_eq!(drives.len(), 1, "no second drive: {drives:?}");
+    assert_eq!(drives[0]["id"], id);
+    assert_eq!(drives[0]["state"], "connected");
+    assert_eq!(drives[0]["cloud_folder"], "_synclone-test");
+    // Again, after another disconnect: still the same drive and folder.
+    c.ui_call("drive.remove", json!({"drive_id": id})).await.unwrap();
+    synclone_app::tray::connect_again(c, id).await.unwrap();
+    let drives = c.ui_call("drive.list", json!({})).await.unwrap();
+    assert_eq!(drives.as_array().unwrap().len(), 1, "{drives}");
+    assert_eq!(drives[0]["cloud_folder"], "_synclone-test");
+    assert_eq!(drives[0]["state"], "connected");
+    c.ui_call("sync", json!({})).await.unwrap();
+    let folder = std::path::PathBuf::from(drives[0]["folder"].as_str().unwrap());
+    assert!(!folder
+        .join(format!("outside.txt{}", synclone_provider_stub_ext()))
+        .exists());
+}
+
+/// Bug 8 of the alpha.1 trial: the Trash window's delete button seemed to
+/// need two presses. One suspicion was that "Empty trash" answered before
+/// the work was done; it does not (the cause was the window, see
+/// webdriver.rs). This keeps it that way: when it answers, the trash is
+/// empty and the files are gone from the cloud.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn emptying_the_trash_is_done_when_it_answers() {
+    let d = daemon().await;
+    let c = &d.client;
+    for i in 0..8 {
+        std::fs::write(d.cloud().join(format!("old{i}.txt")), b"old").unwrap();
+    }
+    let added = c
+        .add_drive(
+            json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let folder = std::path::PathBuf::from(added["folder"].as_str().unwrap());
+    c.ui_call("sync", json!({})).await.unwrap();
+    for i in 0..8 {
+        std::fs::remove_file(folder.join(format!("old{i}.txt{}", synclone_provider_stub_ext()))).unwrap();
+    }
+    wait_for("trash entries", 60, || async {
+        c.ui_call("trash.list", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+            == 8
+    })
+    .await;
+    let r = c.ui_call("trash.empty", json!({"confirm": true})).await.unwrap();
+    assert_eq!(r["emptied"]["count"], 8);
+    let left = c.ui_call("trash.list", json!({})).await.unwrap();
+    assert_eq!(
+        left.as_array().unwrap().len(),
+        0,
+        "still listed when it answered: {left}\n{r}"
+    );
+    let in_cloud: Vec<_> = std::fs::read_dir(d.cloud())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(in_cloud.is_empty(), "still in the cloud: {in_cloud:?}");
+}
+
+/// Bug 9 of the alpha.1 trial: the tray said "Attention needed" and gave
+/// no way to find out why. The attention window lists each reason in
+/// plain words, and a failed step can be tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attention_needed_explains_itself() {
+    let d = daemon().await;
+    let c = &d.client;
+    std::fs::write(d.cloud().join("notes.txt"), b"v1").unwrap();
+    let added = c
+        .add_drive(
+            json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let id = added["id"].as_i64().unwrap();
+    c.ui_call("sync", json!({})).await.unwrap();
+    assert_eq!(c.ui_call("status", json!({})).await.unwrap()["state"], "Up to date");
+    assert!(c.ui_call("attention", json!({})).await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // A step that failed for good.
+    let db = &d.daemon.engine.db;
+    let op = db
+        .enqueue_op(
+            "hydrate",
+            id,
+            &synclone_core::RelPath::new("notes.txt").unwrap(),
+            &json!({}),
+            i64::MAX,
+        )
+        .unwrap();
+    db.fail_op(op, "the service said: 503 Service Unavailable").unwrap();
+    assert_eq!(
+        c.ui_call("status", json!({})).await.unwrap()["state"],
+        "Attention needed"
+    );
+    let a = c.ui_call("attention", json!({})).await.unwrap();
+    let items = a["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{a}");
+    assert_eq!(
+        items[0]["title"],
+        "Could not download \u{201c}notes.txt\u{201d} in Cloud"
+    );
+    assert!(items[0]["details"].as_str().unwrap().contains("503"));
+    // Try again: it runs, and nothing needs attention any more.
+    c.ui_call("attention.retry", json!({"id": items[0]["id"]}))
+        .await
+        .unwrap();
+    wait_for("retried", 20, || async {
+        c.ui_call("status", json!({})).await.unwrap()["state"] != "Attention needed"
+    })
+    .await;
+    assert!(c.ui_call("attention", json!({})).await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }

@@ -269,10 +269,14 @@ fn drive_list_add_remove_on_local_and_memory_backends() {
         ])
         .is_err());
 
-    // Disconnect: folder gone, sign-in kept, data untouched.
+    // Disconnect: the folder stays with what it holds, but no placeholders
+    // (item 12, D-037); sign-in kept, data untouched.
     write(&e.data().join("keep.txt"), b"precious");
     e.ctl(&["drive", "remove", "Local Files"]);
-    assert!(!e.root().join("Local Files").exists());
+    assert!(e.root().join("Local Files").is_dir());
+    assert!(walk_names(&e.root().join("Local Files"))
+        .iter()
+        .all(|n| !n.ends_with(".sclstub")));
     assert_eq!(std::fs::read(e.data().join("keep.txt")).unwrap(), b"precious");
     let list = e.ctl(&["drive", "list"]);
     assert_eq!(list[1]["state"], "disconnected");
@@ -404,9 +408,15 @@ fn every_user_action_through_the_cli() {
     assert_eq!(s["app"], "Synclone");
     assert!(!e.ctl(&["activity"]).as_array().unwrap().is_empty());
 
-    // Unmount, not delete.
+    // Unmount, not delete. What is on this computer stays in the folder
+    // (item 12, D-037); cloud-only placeholders go.
     e.ctl(&["drive", "remove", "Cloud"]);
-    assert!(!local.exists());
+    assert!(local.exists(), "the folder stays");
+    let stubs = walk_names(&local)
+        .into_iter()
+        .filter(|n| n.ends_with(".sclstub"))
+        .count();
+    assert_eq!(stubs, 0, "no placeholders left");
     assert_eq!(std::fs::read(d.join("music/album/track2.mp3")).unwrap(), b"bbbb");
     assert_eq!(std::fs::read(d.join("docs/report.txt")).unwrap(), b"remote v4!");
 }
@@ -716,4 +726,21 @@ fn first_run_without_an_rclone_config_or_synclone_data() {
     assert!(state.join("state.db").exists());
     e.ctl(&["sync"]);
     assert!(e.root().join("First/hello.txt.sclstub").exists());
+}
+
+/// Every file name under `dir`.
+fn walk_names(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    out
 }

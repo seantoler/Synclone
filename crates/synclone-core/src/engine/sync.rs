@@ -71,6 +71,11 @@ impl Engine {
         if self.db.item(d, p)?.map(|i| i.pinned).unwrap_or(false) {
             return Ok(true);
         }
+        // Freed by the user inside a kept folder: the folder's setting does
+        // not bring it back (item 15).
+        if self.db.is_freed(d, p)? {
+            return Ok(false);
+        }
         for a in p.ancestors() {
             if self.db.item(d, &a)?.map(|i| i.pinned).unwrap_or(false) {
                 return Ok(true);
@@ -244,6 +249,28 @@ impl Engine {
                     self.now() + deb,
                 )?;
             }
+            E::LocalMovedOut { drive, path } => {
+                self.touch_parent(drive, &path);
+                // After the OS finished the move (and before the watcher's
+                // own reconciles, which wait for this one).
+                self.db
+                    .enqueue_op("movedout", drive, &path, &serde_json::json!({}), self.now() + 1_000)?;
+            }
+            E::LocalMovedIn {
+                drive,
+                path,
+                from_drive,
+                from,
+            } => {
+                self.touch_parent(drive, &path);
+                self.db.enqueue_op(
+                    "copyin",
+                    drive,
+                    &path,
+                    &serde_json::json!({ "from_drive": from_drive, "from": from.as_str() }),
+                    self.now() + deb,
+                )?;
+            }
             E::FolderEnumerated { drive, path } => {
                 self.touch_folder(drive, &path);
                 let stale = match self.db.listed_at(drive, &path)? {
@@ -283,6 +310,7 @@ impl Engine {
             return self.enqueue_reconcile(drive, p, 0);
         }
         let mut it = item.expect("checked above");
+        self.db.clear_freed(drive, p)?;
         it.synced = it.remote.clone();
         it.local_base = Some(served);
         it.local_state = LocalState::Downloaded;
@@ -370,6 +398,11 @@ impl Engine {
         // A pending local rename covers this path: the move op handles it
         // (otherwise the old name would look deleted and the new one new).
         if self.pending_move_involving(d.id, p)? {
+            return Ok(Outcome::Done);
+        }
+        // It left the drive: the "moved out" op shows the cloud original
+        // again; its absence is not a delete (item 13, D-037).
+        if self.pending_move_out_covering(d.id, p)? {
             return Ok(Outcome::Done);
         }
         if self.ignore.is_ignored(p.name()) {
@@ -538,6 +571,11 @@ impl Engine {
                     if want == Want::Download || it.pinned || self.pinned(d.id, p)? {
                         return self.download(d, p, &it, on_disk, want).await;
                     }
+                    if on_disk == LocalStatus::Placeholder && !changed {
+                        // A placeholder of the current version: shown in sync
+                        // (a rename clears that mark too).
+                        self.provider.refresh_in_sync(d, p)?;
+                    }
                     Ok(Outcome::Done)
                 }
             },
@@ -590,6 +628,10 @@ impl Engine {
                             it.remote = Some(r);
                             self.db.upsert_item(&it)?;
                         }
+                        // In sync: make sure the OS shows it so. Windows clears
+                        // a file's in-sync mark when it is renamed or moved
+                        // (bug 2 of the alpha.1 trial).
+                        self.provider.refresh_in_sync(d, p)?;
                         Ok(Outcome::Done)
                     }
                     // Rule 5.
@@ -651,6 +693,7 @@ impl Engine {
                 it.synced = Some(r);
                 it.local_state = LocalState::Downloaded;
                 self.db.upsert_item(&it)?;
+                self.provider.mark_dir_synced(d, p)?;
                 // Files already inside were queued by their own events/scan.
                 Ok(Outcome::Done)
             }
@@ -662,6 +705,7 @@ impl Engine {
                 it.synced = Some(r);
                 it.local_state = LocalState::Downloaded;
                 self.db.upsert_item(&it)?;
+                self.provider.mark_dir_synced(d, p)?;
                 Ok(Outcome::Done)
             }
             (None, _, Some(r)) => {
@@ -728,6 +772,9 @@ impl Engine {
                     it.synced = Some(r);
                     self.db.upsert_item(&it)?;
                 }
+                if local == LocalStatus::Dir {
+                    self.provider.mark_dir_synced(d, p)?;
+                }
                 Ok(Outcome::Done)
             }
             (Some(_), LocalStatus::File(_), None) => Ok(Outcome::Done),
@@ -778,6 +825,7 @@ impl Engine {
         it.local_state = LocalState::Downloaded;
         it.dirty = false;
         self.db.upsert_item(&it)?;
+        self.provider.set_state(d, p, LocalState::Downloaded)?;
         Ok(Outcome::Done)
     }
 
@@ -795,10 +843,39 @@ impl Engine {
                 return Ok(lh.eq_ignore_ascii_case(rh));
             }
         }
-        Ok(match r.mtime_ns {
-            Some(t) if d.keeps_mod_times => (t - fp.mtime_ns).abs() < d.time_tolerance_ns,
-            _ => false,
-        })
+        if let Some(t) = r.mtime_ns {
+            if d.keeps_mod_times && (t - fp.mtime_ns).abs() < d.time_tolerance_ns {
+                return Ok(true);
+            }
+        }
+        if d.hash_type.is_some() && r.hash.is_some() {
+            return Ok(false);
+        }
+        // Nothing cheap to go on: a service with no hash that cannot keep
+        // times (Drime) would make every such question "different", and a
+        // conflict copy of an unchanged file (bug 4 of the alpha.1 trial).
+        // Compare the bytes instead.
+        self.same_bytes(d, p, r).await
+    }
+
+    /// Download the cloud copy of `p` to staging and compare it with the
+    /// local file, byte for byte.
+    async fn same_bytes(&self, d: &Drive, p: &RelPath, r: &RemoteMeta) -> Result<bool> {
+        let (stage_dir, stage_name) = self.stage_path(d)?;
+        let staged = stage_dir.join(&stage_name);
+        let result = async {
+            self.cloud(d)
+                .download(p, &stage_dir.display().to_string(), &stage_name)
+                .await
+                .with_context(|| format!("comparing {p} with the cloud"))?;
+            if r.size >= 0 && std::fs::metadata(&staged)?.len() as i64 != r.size {
+                return Ok(false);
+            }
+            Ok(files_equal_streaming(&self.provider.content_path(d, p), &staged))
+        }
+        .await;
+        let _ = std::fs::remove_file(&staged);
+        result
     }
 
     // ------------------------------------------------------------------
@@ -924,10 +1001,13 @@ impl Engine {
             let fp = match self.provider.commit_download(d, p, &staged, &it.meta(), expected) {
                 Ok(fp) => fp,
                 Err(e) => {
-                    tracing::info!("not replacing {p}: {e}");
+                    // Changed meanwhile, or a program holds it (Explorer reads
+                    // photos and audio for previews): look again shortly,
+                    // rather than at once and over and over.
+                    tracing::info!("not replacing {p}: {e:#}");
                     return Ok(Outcome::Defer {
-                        ms: 0,
-                        why: "local file changed".into(),
+                        ms: self.settings.open_retry_ms.min(2_000),
+                        why: "local file changed or in use".into(),
                     });
                 }
             };
@@ -961,8 +1041,13 @@ impl Engine {
         if self.provider.is_open(d, p)? {
             return Ok(self.defer("open"));
         }
-        // After a crash mid-way, reuse the copy already made.
-        let existing = self
+        // This local version may be saved as a copy already: an earlier try
+        // that had to wait (a program was reading the file), or a crash
+        // mid-way. Never copy it twice, even if the user deleted the copy
+        // meanwhile (bug 4 of the alpha.1 trial).
+        let saved = self.db.conflict_saving(d.id, p, fp)?;
+        let already_saved = saved.is_some();
+        let existing = saved.or(self
             .db
             .conflicts(false)?
             .into_iter()
@@ -972,9 +1057,12 @@ impl Engine {
                     &self.provider.content_path(d, p),
                     &self.provider.content_path(d, &c.conflict_copy_path),
                 )
-            });
+            }));
         let copy = match existing {
-            Some(c) => c.conflict_copy_path,
+            Some(c) => {
+                self.db.set_conflict_source(c.id, fp)?;
+                c.conflict_copy_path
+            }
             None => {
                 let copy = conflict_path(p, &self.device, chrono::Local::now(), &|cand| {
                     self.provider
@@ -983,8 +1071,9 @@ impl Engine {
                         .unwrap_or(true)
                         || self.db.item(d.id, cand).ok().flatten().is_some()
                 });
-                self.db.insert_conflict(d.id, p, &copy)?;
+                let id = self.db.insert_conflict(d.id, p, &copy)?;
                 self.provider.copy_local(d, p, &copy)?;
+                self.db.set_conflict_source(id, fp)?;
                 copy
             }
         };
@@ -998,15 +1087,16 @@ impl Engine {
         let mut item = it.unwrap_or_else(|| Item::new_remote(d.id, p.clone(), r.clone()));
         item.remote = Some(r);
         self.db.upsert_item(&item)?;
-        let out = self.download(d, p, &item, LocalStatus::File(fp), Want::Sync).await?;
-        self.db.log_activity(
-            Some(d.id),
-            Some(p),
-            "conflict",
-            &format!("{p} was changed here and in the cloud; your version was saved as {copy}"),
-            true,
-        );
-        Ok(out)
+        if !already_saved {
+            self.db.log_activity(
+                Some(d.id),
+                Some(p),
+                "conflict",
+                &format!("{p} was changed here and in the cloud; your version was saved as {copy}"),
+                true,
+            );
+        }
+        self.download(d, p, &item, LocalStatus::File(fp), Want::Sync).await
     }
 
     // ------------------------------------------------------------------
@@ -1030,6 +1120,7 @@ impl Engine {
         };
         it.pinned = true;
         self.db.upsert_item(&it)?;
+        self.db.clear_freed(d.id, p)?;
         if !it.is_dir {
             return self.reconcile(&d, p, Want::Download).await;
         }
@@ -1099,10 +1190,21 @@ impl Engine {
                 self.db.upsert_item(&t)?;
                 continue;
             }
-            self.provider.set_state(&d, &t.path, LocalState::Placeholder)?;
+            // One file that cannot be freed (open in a program, changed
+            // meanwhile) must not stop the rest (bug 3 of the alpha.1 trial).
+            if let Err(e) = self.provider.set_state(&d, &t.path, LocalState::Placeholder) {
+                tracing::info!("not freeing {}: {e:#}", t.path);
+                kept.push(t.path.clone());
+                self.db.upsert_item(&t)?;
+                continue;
+            }
             t.local_state = LocalState::Placeholder;
             t.local_base = None;
             self.db.upsert_item(&t)?;
+            if self.pinned(d.id, &t.path)? {
+                // Inside a folder kept on this device: this file stays free.
+                self.db.set_freed(d.id, &t.path)?;
+            }
         }
         self.db.log_activity(
             Some(d.id),
@@ -1323,6 +1425,41 @@ pub(crate) fn split_local(path: &Path) -> Result<(String, String)> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("{} has no usable name", path.display()))?;
     Ok((dir.display().to_string(), name.to_string()))
+}
+
+/// Whether two files hold the same bytes, read in chunks (audiobooks are
+/// several GB).
+fn files_equal_streaming(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut x), Ok(mut y)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let (mut bx, mut by) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let Ok(n) = read_full(&mut x, &mut bx) else {
+            return false;
+        };
+        let Ok(m) = read_full(&mut y, &mut by) else {
+            return false;
+        };
+        if n != m || bx[..n] != by[..m] {
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+    }
+    fn read_full(f: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut got = 0;
+        while got < buf.len() {
+            let n = f.read(&mut buf[got..])?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        Ok(got)
+    }
 }
 
 fn files_equal(a: &Path, b: &Path) -> bool {

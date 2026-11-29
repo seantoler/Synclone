@@ -27,6 +27,6 @@ mod win;
 #[cfg(windows)]
 pub use explorer::open_folders as open_explorer_folders;
 #[cfg(windows)]
-pub use provider::{WindowsProvider, WindowsProviderConfig};
+pub use provider::{in_sync, WindowsProvider, WindowsProviderConfig};
 #[cfg(windows)]
 pub use win::{attributes, is_dehydrated, is_pinned, Attr};

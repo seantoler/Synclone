@@ -20,6 +20,8 @@ struct AppState {
     quitting: AtomicBool,
     /// The last menu shown, to rebuild it only when something changed.
     menu_key: std::sync::Mutex<String>,
+    /// The newest trash entry already told about (None: not read yet).
+    trash_seen: std::sync::Mutex<Option<i64>>,
 }
 
 const TRAY: &str = "main";
@@ -33,6 +35,7 @@ pub fn run() {
         client: Client::from_env(),
         quitting: AtomicBool::new(false),
         menu_key: Default::default(),
+        trash_seen: Default::default(),
     });
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -45,6 +48,7 @@ pub fn run() {
             Some(vec!["--background"]),
         ))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
             rpc,
@@ -138,6 +142,7 @@ fn open_page(app: &AppHandle, page: &str, query: Option<&str>) {
         "conflicts" => ("Conflicts", 760.0, 480.0),
         "activity" => ("Recent activity", 760.0, 560.0),
         "settings" => ("Settings", 620.0, 600.0),
+        "attention" => ("What needs attention", 640.0, 520.0),
         "disconnect" => ("Disconnect", 520.0, 360.0),
         "drive" => ("Cloud drive", 560.0, 420.0),
         _ => return,
@@ -177,6 +182,8 @@ fn on_menu(app: &AppHandle, id: &str) {
         "conflicts" => open_page(app, "conflicts", None),
         "activity" => open_page(app, "activity", None),
         "settings" => open_page(app, "settings", None),
+        // The top line, when something needs attention (bug 9).
+        "status" => open_page(app, "attention", None),
         "quit" => {
             st.quitting.store(true, Ordering::SeqCst);
             tauri::async_runtime::spawn(async move {
@@ -222,16 +229,7 @@ async fn drive_action(app: &AppHandle, st: &AppState, id: &str) -> anyhow::Resul
         "refresh" => st.client.call("sync", p).await,
         "pause" => st.client.call("drive.pause", p).await,
         "resume" => st.client.call("drive.resume", p).await,
-        "connect" => {
-            let drives = st.client.call("drive.list", json!({})).await?;
-            let remote = drives
-                .as_array()
-                .and_then(|a| a.iter().find(|d| d["id"] == drive_id))
-                .and_then(|d| d["remote"].as_str())
-                .unwrap_or_default()
-                .to_string();
-            st.client.call("drive.connect", json!({ "remote": remote })).await
-        }
+        "connect" => synclone_app::tray::connect_again(&st.client, drive_id).await,
         "disconnect" => {
             open_page(app, "disconnect", Some(&format!("id={drive_id}")));
             Ok(Value::Null)
@@ -268,6 +266,9 @@ async fn refresh_menu(app: &AppHandle, st: &AppState) {
         }
         Err(_) => (format!("{APP_NAME} — not running"), 0, 0, false),
     };
+    if let Ok(s) = &status {
+        notify_new_trash(app, st, s["trash_latest"].as_i64().unwrap_or(0));
+    }
     let key = format!("{headline}|{trash}|{conflicts}|{all_paused}|{drives}");
     {
         let mut last = st.menu_key.lock().unwrap();
@@ -287,6 +288,25 @@ async fn refresh_menu(app: &AppHandle, st: &AppState) {
     }
 }
 
+/// After a file is deleted here (item 16): say where it went. Once per
+/// new trash entry; nothing for those that were there when the app started.
+fn notify_new_trash(app: &AppHandle, st: &AppState, latest: i64) {
+    use tauri_plugin_notification::NotificationExt;
+    let mut seen = st.trash_seen.lock().unwrap();
+    let next = latest.max(seen.unwrap_or(0));
+    let before = seen.replace(next);
+    if let Some(b) = before {
+        if latest > b {
+            let _ = app
+                .notification()
+                .builder()
+                .title(APP_NAME)
+                .body("Moved to Synclone Trash. Nothing has been deleted from the cloud.")
+                .show();
+        }
+    }
+}
+
 fn build_menu(
     app: &AppHandle,
     headline: &str,
@@ -295,8 +315,11 @@ fn build_menu(
     conflicts: i64,
     all_paused: bool,
 ) -> tauri::Result<Menu<tauri::Wry>> {
+    // The top line opens an explanation when something needs attention
+    // (bug 9 of the alpha.1 trial); otherwise it is just a status line.
+    let attention = headline.ends_with("Attention needed");
     let mut m = MenuBuilder::new(app)
-        .item(&MenuItem::with_id(app, "status", headline, false, None::<&str>)?)
+        .item(&MenuItem::with_id(app, "status", headline, attention, None::<&str>)?)
         .separator();
     for d in drives.as_array().into_iter().flatten() {
         let id = d["id"].as_i64().unwrap_or(0);
@@ -369,17 +392,29 @@ async fn sign_in(
     params: Value,
 ) -> Result<Value, String> {
     let no_browser = synclone_core::dev_env_os("SYNCLONE_NO_BROWSER").is_some();
+    let (app2, window2) = (app.clone(), window.clone());
     let mut on_browser = move |url: String| {
         let _ = window.emit("signin-url", url.clone());
         if !no_browser {
             let _ = app.opener().open_url(url, None::<&str>);
         }
     };
-    state
+    let r = state
         .client
         .sign_in(params, &mut on_browser)
         .await
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| format!("{e:#}"));
+    // Back from the browser: bring the wizard to the front (the owner's
+    // decision, 29 Nov). Windows lets a background app only flash its
+    // taskbar button, so it goes on top for a moment as well.
+    if let Some(w) = app2.get_webview_window(window2.label()) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_always_on_top(true);
+        let _ = w.set_focus();
+        let _ = w.set_always_on_top(false);
+    }
+    r
 }
 
 #[tauri::command]

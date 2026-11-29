@@ -7,6 +7,7 @@
 //!   on Quit.
 
 pub mod daemon;
+pub mod tray;
 pub mod uninstall;
 
 use anyhow::{bail, Result};
@@ -41,6 +42,8 @@ pub const UI_METHODS: &[&str] = &[
     "unsyncable",
     "settings.get",
     "settings.set",
+    "attention",
+    "attention.retry",
 ];
 
 /// A connection to the daemon (socket path or pipe name).
