@@ -291,7 +291,7 @@ So the installer is per-user (`installMode: currentUser`), with no admin rights 
 
 ## D-036 Windows pre-release: NSIS installer, distribution builds, and a safe uninstall
 
-The owner moved an early Windows alpha ahead of the redesign and Phase 6 (28 Nov; a stranger asked for an installer in issue #5). Version `0.1.0-alpha.1`, current interface.
+The owner moved an early Windows alpha ahead of the redesign and Phase 6 (28 Nov; a new user asked for an installer in issue #5). Version `0.1.0-alpha.1`, current interface.
 
 - **Installer:** Tauri's NSIS bundle, per-user (D-035), x64. `tauri.release.conf.json` holds the bundle settings, and `cargo tauri build --config` merges it in. The base `tauri.conf.json` keeps `bundle.active: false`, so `cargo build` and CI never need the bundle's resources.
   - It installs to `%LOCALAPPDATA%\Synclone`, which is also Synclone's state folder. That is safe because Tauri's uninstaller deletes only the files it installed and removes the folder only if it is empty. Moving either folder would need a custom NSIS template or would strand the state of existing users.

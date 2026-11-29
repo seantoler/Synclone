@@ -23,7 +23,7 @@ What automation cannot check (PLAN.md §7 layer 5). Run before each release, on 
 
 ## Windows: clean-machine install from the Releases page (Phase 7, D-036)
 
-Use a PC, virtual machine or **new Windows user account** that has never had Synclone, rclone, Rust or Node: no `%APPDATA%\rclone`, no `%LOCALAPPDATA%\Synclone`, no `%USERPROFILE%\Synclone`. Windows 10 22H2 and Windows 11 should each be done once per release where possible. Follow only the README, as a stranger would. Note the Windows build (`winver`) and tick each item.
+Use a PC, virtual machine or **new Windows user account** that has never had Synclone, rclone, Rust or Node: no `%APPDATA%\rclone`, no `%LOCALAPPDATA%\Synclone`, no `%USERPROFILE%\Synclone`. Windows 10 22H2 and Windows 11 should each be done once per release where possible. Follow only the README, as someone new would. Note the Windows build (`winver`) and tick each item.
 
 1. **Download.** From the draft release, download `Synclone-<version>-windows-x64-setup.exe` and its `.sha256`. `Get-FileHash` in PowerShell gives the same value as the `.sha256` file.
 2. **SmartScreen.** Running the installer shows "Windows protected your PC"; **More info**, then **Run anyway** works. There is **no** administrator (UAC) prompt.
