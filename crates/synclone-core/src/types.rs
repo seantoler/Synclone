@@ -162,6 +162,10 @@ pub struct Drive {
     /// Whether the remote can store modification times.
     pub keeps_mod_times: bool,
     pub poll_interval_secs: i64,
+    /// Why the drive needs the user (e.g. its folder is gone from the
+    /// cloud). While set, nothing on the drive syncs (D-034).
+    #[serde(default)]
+    pub attention: Option<String>,
 }
 
 impl Drive {
@@ -170,9 +174,22 @@ impl Drive {
         format!("{}:", self.remote_name)
     }
 
-    /// The path inside the remote for `rel`.
+    /// The path inside the remote for `rel`. `rel` cannot climb out
+    /// (`RelPath` has no `..`), so this is always inside `root_path`;
+    /// `scope::check` verifies it again before any call (D-034).
     pub fn remote_path(&self, rel: &RelPath) -> String {
         synclone_rclone::join_remote(&self.root_path, rel.as_str())
+    }
+
+    /// Shows one folder of the cloud rather than all of it.
+    pub fn is_folder_drive(&self) -> bool {
+        !self.root_path.trim_matches('/').is_empty()
+    }
+
+    /// rclone's name for what the drive shows: `remote:` or
+    /// `remote:Folder/Subfolder` (details panel, logs, CLI only).
+    pub fn location(&self) -> String {
+        crate::scope::location(&self.remote_name, &self.root_path)
     }
 }
 

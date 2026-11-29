@@ -56,6 +56,7 @@ async fn add_drive(mock: &MockRclone, eng: &Engine, params: Map<String, Value>) 
             "drive",
             Some("Google Drive"),
             params,
+            "",
             &mut |_| Answer::Cancel,
             &mut |_| {},
         )
@@ -125,7 +126,7 @@ async fn a_failed_setup_does_not_show_the_secret() {
         "invalid client: client_secret GOCSPX-fake-secret rejected",
     );
     let e = eng
-        .add_drive("drive", None, Map::new(), &mut |_| Answer::Cancel, &mut |_| {})
+        .add_drive("drive", None, Map::new(), "", &mut |_| Answer::Cancel, &mut |_| {})
         .await
         .unwrap_err();
     let text = format!("{e:#} {e:?}");

@@ -105,6 +105,36 @@ const MIGRATIONS: &[&str] = &[
         is_error INTEGER NOT NULL DEFAULT 0
     );
     "#,
+    // 2: one cloud account can back several drives, each showing its own
+    // folder (D-034): `remote_name` is no longer unique. A drive can need
+    // attention (its folder is gone from the cloud). SQLite cannot drop a
+    // constraint, so the table is rebuilt (foreign keys are off meanwhile,
+    // see `migrate`).
+    r#"
+    CREATE TABLE drives_new (
+        id INTEGER PRIMARY KEY,
+        remote_name TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        root_path TEXT NOT NULL DEFAULT '',
+        provider_type TEXT NOT NULL DEFAULT '',
+        added_at INTEGER NOT NULL,
+        paused INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'connected',
+        imported INTEGER NOT NULL DEFAULT 0,
+        hash_type TEXT,
+        time_tolerance_ns INTEGER NOT NULL DEFAULT 1000000000,
+        keeps_mod_times INTEGER NOT NULL DEFAULT 1,
+        poll_interval_secs INTEGER NOT NULL DEFAULT 300,
+        last_poll_at INTEGER,
+        extra_options_json TEXT NOT NULL DEFAULT '{}',
+        attention TEXT
+    );
+    INSERT INTO drives_new (id, remote_name, display_name, root_path, provider_type, added_at, paused, state, imported, hash_type, time_tolerance_ns, keeps_mod_times, poll_interval_secs, last_poll_at, extra_options_json)
+        SELECT id, remote_name, display_name, root_path, provider_type, added_at, paused, state, imported, hash_type, time_tolerance_ns, keeps_mod_times, poll_interval_secs, last_poll_at, extra_options_json FROM drives;
+    DROP TABLE drives;
+    ALTER TABLE drives_new RENAME TO drives;
+    CREATE INDEX drives_remote ON drives(remote_name, root_path);
+    "#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -264,7 +294,7 @@ fn item_from_row(r: &Row) -> DbResult<Item> {
     })
 }
 
-const DRIVE_COLS: &str = "id, remote_name, display_name, root_path, provider_type, added_at, paused, state, imported, hash_type, time_tolerance_ns, keeps_mod_times, poll_interval_secs";
+const DRIVE_COLS: &str = "id, remote_name, display_name, root_path, provider_type, added_at, paused, state, imported, hash_type, time_tolerance_ns, keeps_mod_times, poll_interval_secs, attention";
 
 fn drive_from_row(r: &Row) -> DbResult<Drive> {
     Ok(Drive {
@@ -281,6 +311,7 @@ fn drive_from_row(r: &Row) -> DbResult<Drive> {
         time_tolerance_ns: r.get(10)?,
         keeps_mod_times: r.get(11)?,
         poll_interval_secs: r.get(12)?,
+        attention: r.get(13)?,
     })
 }
 
@@ -345,13 +376,36 @@ impl Db {
     fn migrate(&self) -> DbResult<()> {
         let mut c = self.lock();
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        for (i, m) in MIGRATIONS.iter().enumerate().skip(v as usize) {
-            let tx = c.transaction()?;
-            tx.execute_batch(m)?;
-            tx.pragma_update(None, "user_version", (i + 1) as i64)?;
-            tx.commit()?;
+        if v as usize >= MIGRATIONS.len() {
+            return Ok(());
         }
-        Ok(())
+        // Rebuilding a table others refer to (migration 2) must not cascade
+        // its DROP into them. The pragma has no effect inside a transaction,
+        // so it is set around them, and the references are checked after.
+        c.pragma_update(None, "foreign_keys", "OFF")?;
+        let mut result = Ok(());
+        for (i, m) in MIGRATIONS.iter().enumerate().skip(v as usize) {
+            result = (|| {
+                let tx = c.transaction()?;
+                tx.execute_batch(m)?;
+                tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+                tx.commit()
+            })();
+            if result.is_err() {
+                break;
+            }
+        }
+        if result.is_ok() {
+            let broken: i64 = c.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+            if broken > 0 {
+                result = Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+                    Some(format!("{broken} broken references after migrating")),
+                ));
+            }
+        }
+        c.pragma_update(None, "foreign_keys", "ON")?;
+        result
     }
 
     pub fn schema_version(&self) -> i64 {
@@ -385,8 +439,8 @@ impl Db {
     pub fn insert_drive(&self, d: &Drive) -> DbResult<DriveId> {
         let c = self.lock();
         c.execute(
-            "INSERT INTO drives (remote_name, display_name, root_path, provider_type, added_at, paused, state, imported, hash_type, time_tolerance_ns, keeps_mod_times, poll_interval_secs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO drives (remote_name, display_name, root_path, provider_type, added_at, paused, state, imported, hash_type, time_tolerance_ns, keeps_mod_times, poll_interval_secs, attention)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 d.remote_name,
                 d.display_name,
@@ -399,7 +453,8 @@ impl Db {
                 d.hash_type,
                 d.time_tolerance_ns,
                 d.keeps_mod_times,
-                d.poll_interval_secs
+                d.poll_interval_secs,
+                d.attention
             ],
         )?;
         Ok(c.last_insert_rowid())
@@ -407,7 +462,7 @@ impl Db {
 
     pub fn update_drive(&self, d: &Drive) -> DbResult<()> {
         self.lock().execute(
-            "UPDATE drives SET display_name=?2, root_path=?3, provider_type=?4, paused=?5, state=?6, imported=?7, hash_type=?8, time_tolerance_ns=?9, keeps_mod_times=?10, poll_interval_secs=?11 WHERE id=?1",
+            "UPDATE drives SET display_name=?2, root_path=?3, provider_type=?4, paused=?5, state=?6, imported=?7, hash_type=?8, time_tolerance_ns=?9, keeps_mod_times=?10, poll_interval_secs=?11, attention=?12 WHERE id=?1",
             params![
                 d.id,
                 d.display_name,
@@ -419,9 +474,17 @@ impl Db {
                 d.hash_type,
                 d.time_tolerance_ns,
                 d.keeps_mod_times,
-                d.poll_interval_secs
+                d.poll_interval_secs,
+                d.attention
             ],
         )?;
+        Ok(())
+    }
+
+    /// Set or clear why a drive needs attention (D-034).
+    pub fn set_attention(&self, id: DriveId, why: Option<&str>) -> DbResult<()> {
+        self.lock()
+            .execute("UPDATE drives SET attention = ?2 WHERE id = ?1", params![id, why])?;
         Ok(())
     }
 
@@ -442,14 +505,27 @@ impl Db {
             .optional()
     }
 
+    /// The first drive on a remote (any folder of it).
     pub fn drive_by_remote(&self, remote: &str) -> DbResult<Option<Drive>> {
-        self.lock()
-            .query_row(
-                &format!("SELECT {DRIVE_COLS} FROM drives WHERE remote_name = ?1"),
-                [remote],
-                drive_from_row,
-            )
-            .optional()
+        Ok(self.drives_on_remote(remote)?.into_iter().next())
+    }
+
+    /// Every drive that uses one remote (one sign-in, several folders).
+    pub fn drives_on_remote(&self, remote: &str) -> DbResult<Vec<Drive>> {
+        let c = self.lock();
+        let mut st = c.prepare(&format!(
+            "SELECT {DRIVE_COLS} FROM drives WHERE remote_name = ?1 ORDER BY id"
+        ))?;
+        let rows = st.query_map([remote], drive_from_row)?;
+        rows.collect()
+    }
+
+    /// The drive showing exactly this folder of this remote.
+    pub fn drive_by_location(&self, remote: &str, root: &str) -> DbResult<Option<Drive>> {
+        Ok(self
+            .drives_on_remote(remote)?
+            .into_iter()
+            .find(|d| d.root_path.trim_matches('/') == root.trim_matches('/')))
     }
 
     pub fn delete_drive(&self, id: DriveId) -> DbResult<()> {
@@ -942,8 +1018,62 @@ mod tests {
             time_tolerance_ns: 1_000_000_000,
             keeps_mod_times: true,
             poll_interval_secs: 300,
+            attention: None,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn migration_2_keeps_everything_and_allows_one_remote_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.db");
+        {
+            // A database as the previous release left it (schema 1).
+            let c = Connection::open(&p).unwrap();
+            c.pragma_update(None, "foreign_keys", "ON").unwrap();
+            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+            c.execute(
+                "INSERT INTO drives (id, remote_name, display_name, added_at) VALUES (7, 'gdrive', 'Google Drive', 1)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO items (drive_id, path, parent_path, is_dir, local_state) VALUES (7, 'a.txt', '', 0, 'downloaded')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO trash (drive_id, path, is_dir, deleted_at, remote_snapshot_json) VALUES (7, 'b.txt', 0, 1, '{}')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.schema_version(), MIGRATIONS.len() as i64);
+        let d = db.drive(7).unwrap().unwrap();
+        assert_eq!(
+            (d.remote_name.as_str(), d.display_name.as_str()),
+            ("gdrive", "Google Drive")
+        );
+        assert_eq!(d.attention, None);
+        // Rebuilding `drives` did not cascade into the tables that refer to it.
+        let it = db.item(7, &RelPath::new("a.txt").unwrap()).unwrap().unwrap();
+        assert_eq!(it.local_state, LocalState::Downloaded);
+        assert_eq!(db.trash(None).unwrap().len(), 1);
+        // The same remote can now back a second drive, for another folder.
+        let mut second = d.clone();
+        second.root_path = "Work".into();
+        second.display_name = "Work".into();
+        let id2 = db.insert_drive(&second).unwrap();
+        assert_eq!(db.drives_on_remote("gdrive").unwrap().len(), 2);
+        assert_eq!(db.drive_by_location("gdrive", "Work").unwrap().unwrap().id, id2);
+        assert_eq!(db.drive_by_location("gdrive", "").unwrap().unwrap().id, 7);
+        db.set_attention(id2, Some("gone")).unwrap();
+        assert_eq!(db.drive(id2).unwrap().unwrap().attention.as_deref(), Some("gone"));
+        // Foreign keys are back on: deleting a drive still removes its rows.
+        db.delete_drive(7).unwrap();
+        assert!(db.item(7, &RelPath::new("a.txt").unwrap()).unwrap().is_none());
     }
 
     fn file(d: DriveId, p: &str) -> Item {

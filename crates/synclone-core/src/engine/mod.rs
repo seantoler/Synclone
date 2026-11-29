@@ -5,6 +5,7 @@
 //! - `trash`: the delete queue (§4.6);
 //! - `ops`: the durable op journal runner.
 
+pub mod cloud;
 pub mod drives;
 pub mod hot;
 pub mod index;

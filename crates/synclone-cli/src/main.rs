@@ -83,21 +83,35 @@ enum DriveCmd {
     Services,
     /// Add cloud storage: `synclonectl drive add drive` (Google Drive),
     /// `onedrive`, `drime --param access_token=...`, or any other type.
+    /// With `--folder Work/Projects` the drive shows only that folder.
     Add {
         /// Storage type (drive, onedrive, drime, ... see `drive services`).
         kind: String,
-        /// Folder name (default: the service name).
+        /// Drive folder name (default: the cloud folder's name, else the service name).
         #[arg(long)]
         name: Option<String>,
+        /// Connect only this folder of the cloud (any depth), not all of it.
+        #[arg(long, value_name = "PATH")]
+        folder: Option<String>,
         /// Settings as name=value (repeatable).
         #[arg(long = "param", value_name = "NAME=VALUE")]
         params: Vec<String>,
     },
-    /// Connect an existing rclone remote by its name.
+    /// Connect an existing rclone remote: `gdrive`, or one folder of it as
+    /// `gdrive:Work/Projects` (or `gdrive --folder Work/Projects`). The same
+    /// remote can be connected again for another folder, without signing in.
     Connect {
+        /// `remote` or `remote:Folder/Subfolder`.
         remote: String,
         #[arg(long)]
         name: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        folder: Option<String>,
+    },
+    /// List the folders inside a remote (or inside one of its folders).
+    Folders {
+        /// `remote` or `remote:Folder/Subfolder`.
+        remote: String,
     },
     /// Pick up remotes added to the rclone config since the last start.
     Import,
@@ -225,18 +239,41 @@ fn print(cmd: &str, v: &Value, raw: bool) {
                 if d["paused"] == true {
                     flags.push("paused");
                 }
+                if d["attention"].is_string() {
+                    flags.push("attention needed");
+                }
                 println!(
-                    "{}\t{}\t(rclone remote \"{}\"){}",
+                    "{}\t{}\t{}{}",
                     d["name"].as_str().unwrap_or(""),
                     d["service"].as_str().unwrap_or(""),
-                    d["remote"].as_str().unwrap_or(""),
+                    d["location"].as_str().unwrap_or(""),
                     if flags.is_empty() {
                         String::new()
                     } else {
                         format!("\t[{}]", flags.join(", "))
                     }
                 );
+                if let Some(why) = d["attention"].as_str() {
+                    println!("  {why}");
+                }
             }
+        }
+        "drive.folders" => {
+            let a = v["folders"].as_array().cloned().unwrap_or_default();
+            if a.is_empty() {
+                println!("(no folders)");
+            }
+            for f in a {
+                println!("{}/", f.as_str().unwrap_or(""));
+            }
+        }
+        "drive.add" | "drive.connect" => {
+            println!(
+                "Connected {} ({}) at {}",
+                v["name"].as_str().unwrap_or(""),
+                v["location"].as_str().unwrap_or(""),
+                v["folder"].as_str().unwrap_or("")
+            );
         }
         "ls" => {
             for i in v.as_array().cloned().unwrap_or_default() {
@@ -301,7 +338,12 @@ async fn main() -> Result<()> {
         Cmd::Drive(d) => match d {
             DriveCmd::List => ("drive.list", json!({})),
             DriveCmd::Services => ("drive.services", json!({"advanced": true})),
-            DriveCmd::Add { kind, name, params } => {
+            DriveCmd::Add {
+                kind,
+                name,
+                folder,
+                params,
+            } => {
                 let mut m = Map::new();
                 for kv in params {
                     let (k, v) = kv
@@ -309,9 +351,22 @@ async fn main() -> Result<()> {
                         .ok_or_else(|| anyhow!("--param needs NAME=VALUE, got {kv:?}"))?;
                     m.insert(k.to_string(), Value::String(v.to_string()));
                 }
-                ("drive.add", json!({"type": kind, "name": name, "params": m}))
+                (
+                    "drive.add",
+                    json!({"type": kind, "name": name, "params": m, "root_path": folder.clone().unwrap_or_default()}),
+                )
             }
-            DriveCmd::Connect { remote, name } => ("drive.connect", json!({"remote": remote, "name": name})),
+            DriveCmd::Connect { remote, name, folder } => {
+                let mut p = json!({"remote": remote, "name": name});
+                if let Some(f) = folder {
+                    p["root_path"] = json!(f);
+                }
+                ("drive.connect", p)
+            }
+            DriveCmd::Folders { remote } => {
+                let (r, path) = synclone_core::scope::parse_location(remote)?;
+                ("drive.folders", json!({"remote": r, "path": path}))
+            }
             DriveCmd::Import => ("drive.import", json!({})),
             DriveCmd::Remove {
                 drive,

@@ -48,7 +48,7 @@ pub fn run() {
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
             rpc,
-            add_drive,
+            sign_in,
             open_path,
             reveal_path,
             open_url,
@@ -139,6 +139,7 @@ fn open_page(app: &AppHandle, page: &str, query: Option<&str>) {
         "activity" => ("Recent activity", 760.0, 560.0),
         "settings" => ("Settings", 620.0, 600.0),
         "disconnect" => ("Disconnect", 520.0, 360.0),
+        "drive" => ("Cloud drive", 560.0, 420.0),
         _ => return,
     };
     let label = match query {
@@ -235,6 +236,10 @@ async fn drive_action(app: &AppHandle, st: &AppState, id: &str) -> anyhow::Resul
             open_page(app, "disconnect", Some(&format!("id={drive_id}")));
             Ok(Value::Null)
         }
+        "details" => {
+            open_page(app, "drive", Some(&format!("id={drive_id}")));
+            Ok(Value::Null)
+        }
         _ => Ok(Value::Null),
     }
 }
@@ -298,8 +303,10 @@ fn build_menu(
         let name = d["name"].as_str().unwrap_or("?");
         let connected = d["state"] == "connected";
         let paused = d["paused"].as_bool().unwrap_or(false);
+        let attention = d["attention"].is_string();
         let label = match (connected, paused) {
             (false, _) => format!("{name} (disconnected)"),
+            (true, _) if attention => format!("{name} (attention needed)"),
             (true, true) => format!("{name} (paused)"),
             _ => name.to_string(),
         };
@@ -313,7 +320,10 @@ fn build_menu(
             } else {
                 sub.text(format!("drive:{id}:pause"), "Pause")
             };
-            sub = sub.separator().text(format!("drive:{id}:disconnect"), "Disconnect…");
+            sub = sub
+                .separator()
+                .text(format!("drive:{id}:details"), "Details…")
+                .text(format!("drive:{id}:disconnect"), "Disconnect…");
         } else {
             sub = sub.text(format!("drive:{id}:connect"), "Connect again");
         }
@@ -348,10 +358,11 @@ async fn rpc(state: State<'_, Arc<AppState>>, method: String, params: Option<Val
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Add a drive; the sign-in page, if any, opens in the browser and is also
-/// sent to the window ("signin-url") so it can offer a link.
+/// Sign in to a service; the sign-in page, if any, opens in the browser and
+/// is also sent to the window ("signin-url") so it can offer a link. The
+/// window connects the drive afterwards (whole cloud or one folder).
 #[tauri::command]
-async fn add_drive(
+async fn sign_in(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
@@ -366,7 +377,7 @@ async fn add_drive(
     };
     state
         .client
-        .add_drive(params, &mut on_browser)
+        .sign_in(params, &mut on_browser)
         .await
         .map_err(|e| format!("{e:#}"))
 }

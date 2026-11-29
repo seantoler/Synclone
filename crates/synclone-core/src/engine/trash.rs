@@ -230,7 +230,7 @@ impl Engine {
                         .set_trash_status(id, "gone", Some("already gone from the cloud"))?;
                 }
                 Some(r) if rules.same(before, &r) => {
-                    match self.api.deletefile(&d.fs(), &d.remote_path(&t.path)).await {
+                    match self.cloud(&d).deletefile(&t.path).await {
                         Ok(()) => {}
                         Err(e) if e.is_not_found() => {}
                         Err(e) => return Err(e.into()),
@@ -248,10 +248,9 @@ impl Engine {
         }
         // A folder: compare everything under it with the snapshot.
         let listing = match self
-            .api
+            .cloud(&d)
             .list(
-                &d.fs(),
-                &d.remote_path(&t.path),
+                &t.path,
                 &ListOpts {
                     recurse: true,
                     hash_types: d.hash_type.iter().cloned().collect(),
@@ -289,7 +288,7 @@ impl Engine {
             }
         }
         if changed.is_empty() {
-            self.api.purge(&d.fs(), &d.remote_path(&t.path)).await?;
+            self.cloud(&d).purge(&t.path).await?;
             report.deleted.push(t.path.to_string());
             self.db.set_trash_status(id, "emptied", None)?;
             self.finish_trash_rows(&d, &t)?;
@@ -297,7 +296,7 @@ impl Engine {
         }
         // Delete only what is exactly as it was; keep the rest.
         for p in &unchanged {
-            match self.api.deletefile(&d.fs(), &d.remote_path(p)).await {
+            match self.cloud(&d).deletefile(p).await {
                 Ok(()) => {}
                 Err(e) if e.is_not_found() => {}
                 Err(e) => return Err(e.into()),

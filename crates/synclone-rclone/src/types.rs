@@ -4,6 +4,16 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+fn time_or_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DateTime<Utc>>, D::Error> {
+    let s: Option<String> = Option::deserialize(d)?;
+    match s.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(t) => DateTime::parse_from_rfc3339(t)
+            .map(|x| Some(x.with_timezone(&Utc)))
+            .map_err(serde::de::Error::custom),
+    }
+}
+
 /// One entry of `operations/list` / `operations/stat` (the lsjson format).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteEntry {
@@ -15,7 +25,8 @@ pub struct RemoteEntry {
     /// -1 for objects of unknown size (e.g. Google Docs).
     #[serde(rename = "Size", default)]
     pub size: i64,
-    #[serde(rename = "ModTime", default)]
+    /// Absent or `""` (rclone sends `""` with `noModTime`) is `None`.
+    #[serde(rename = "ModTime", default, deserialize_with = "time_or_empty")]
     pub mod_time: Option<DateTime<Utc>>,
     #[serde(rename = "IsDir", default)]
     pub is_dir: bool,
@@ -399,5 +410,16 @@ mod tests {
         .unwrap();
         assert_eq!(e.id.as_deref(), Some("abc"));
         assert_eq!(e.hash("md5"), Some("x"));
+        assert!(e.mod_time.is_some());
+    }
+
+    #[test]
+    fn parses_entry_without_a_time() {
+        // `noModTime` (the folder picker) sends an empty string.
+        let e: RemoteEntry =
+            serde_json::from_str(r#"{"Path":"Work","Name":"Work","Size":-1,"ModTime":"","IsDir":true}"#).unwrap();
+        assert_eq!(e.mod_time, None);
+        let e: RemoteEntry = serde_json::from_str(r#"{"Path":"W","Name":"W","IsDir":true}"#).unwrap();
+        assert_eq!(e.mod_time, None);
     }
 }

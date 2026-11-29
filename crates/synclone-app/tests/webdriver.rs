@@ -143,6 +143,109 @@ async fn wizard_and_trash_windows_through_webdriver() {
     let d = daemon().await;
     let _driver = start_driver(&d);
 
+    // ---- Wizard, "Just one folder" (D-034): sign in, open Work, then
+    // Projects in the folder list, and connect only that folder.
+    let cloud2 = d.tmp.path().join("cloud2");
+    for (p, data) in [
+        ("Work/Projects/inside.txt", "in"),
+        ("Work/Other/o.txt", "o"),
+        ("Work/secret.txt", "s"),
+    ] {
+        std::fs::create_dir_all(cloud2.join(p).parent().unwrap()).unwrap();
+        std::fs::write(cloud2.join(p), data).unwrap();
+    }
+    let c = session("wizard").await;
+    click(&c, "#other-tile").await;
+    type_into(&c, "#search", "alias").await;
+    click(&c, "button[data-type='alias']").await;
+    type_into(&c, "#opt-remote", &cloud2.display().to_string()).await;
+    click(&c, "#connect").await;
+    wait_visible(&c, "#step-what", 30).await;
+    assert!(
+        c.find(Locator::Css("#what-whole"))
+            .await
+            .unwrap()
+            .is_selected()
+            .await
+            .unwrap(),
+        "the whole cloud is the default"
+    );
+    assert!(!visible(&c, "#folder-box").await);
+    click(&c, "#what-folder").await;
+    click(&c, "#folders button[data-folder='Work']").await;
+    click(&c, "#folders button[data-folder='Projects']").await;
+    wait_visible(&c, "#crumbs a[data-path='Work/Projects']", 15).await;
+    let picked = c
+        .find(Locator::Css("#folder-path"))
+        .await
+        .unwrap()
+        .prop("value")
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(picked, "Work/Projects");
+    shot(&c, "4a-wizard-one-folder").await;
+    click(&c, "#what-next").await;
+    wait_visible(&c, "#step-name", 15).await;
+    let name = c
+        .find(Locator::Css("#name"))
+        .await
+        .unwrap()
+        .prop("value")
+        .await
+        .unwrap();
+    assert_eq!(name.as_deref(), Some("Projects"), "the default name is the folder's");
+    click(&c, "#finish").await;
+    wait_visible(&c, "#step-done", 20).await;
+    let done = c.find(Locator::Css("#done-text")).await.unwrap().text().await.unwrap();
+    assert!(done.contains("Work/Projects"), "{done}");
+
+    // Same account, another folder, typed; an overlapping one is refused.
+    click(&c, "#add-another").await;
+    click(&c, "#other-tile").await;
+    type_into(&c, "#search", "alias").await;
+    click(&c, "button[data-type='alias']").await;
+    wait_visible(&c, "#accounts-box", 15).await;
+    shot(&c, "4b-wizard-same-account").await;
+    click(&c, "#accounts button").await;
+    wait_visible(&c, "#step-what", 15).await;
+    click(&c, "#what-folder").await;
+    type_into(&c, "#folder-path", "Work").await;
+    click(&c, "#what-next").await;
+    wait_visible(&c, "#what-error", 15).await;
+    let err = c.find(Locator::Css("#what-error")).await.unwrap().text().await.unwrap();
+    assert!(err.contains("already syncs"), "{err}");
+    type_into(&c, "#folder-path", "Work/Other").await;
+    click(&c, "#what-next").await;
+    wait_visible(&c, "#step-name", 15).await;
+    click(&c, "#finish").await;
+    wait_visible(&c, "#step-done", 20).await;
+    c.close().await.unwrap();
+    let drives = d.client.ui_call("drive.list", json!({})).await.unwrap();
+    let shown: Vec<(String, String, String)> = drives
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            (
+                x["name"].as_str().unwrap().to_string(),
+                x["cloud_folder"].as_str().unwrap().to_string(),
+                x["remote"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_eq!(
+        (shown[0].0.as_str(), shown[0].1.as_str()),
+        ("Projects", "Work/Projects")
+    );
+    assert_eq!((shown[1].0.as_str(), shown[1].1.as_str()), ("Other", "Work/Other"));
+    assert_eq!(shown[0].2, shown[1].2, "one sign-in for both");
+    d.client.ui_call("sync", json!({})).await.unwrap();
+    let projects = PathBuf::from(drives[0]["folder"].as_str().unwrap());
+    assert!(projects.join("inside.txt.sclstub").exists());
+    assert!(!projects.join("secret.txt.sclstub").exists());
+
     // ---- Wizard: add a "local" cloud (an rclone alias onto a folder).
     std::fs::write(d.cloud().join("hello.txt"), b"hello").unwrap();
     std::fs::write(d.cloud().join("old.txt"), b"old").unwrap();
@@ -157,6 +260,8 @@ async fn wizard_and_trash_windows_through_webdriver() {
     shot(&c, "3-wizard-form").await;
     type_into(&c, "#opt-remote", &d.cloud().display().to_string()).await;
     click(&c, "#connect").await;
+    wait_visible(&c, "#step-what", 30).await;
+    click(&c, "#what-next").await;
     wait_visible(&c, "#step-name", 30).await;
     type_into(&c, "#name", "Test Local").await;
     shot(&c, "4-wizard-name").await;

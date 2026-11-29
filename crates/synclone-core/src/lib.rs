@@ -9,6 +9,7 @@ pub mod ignore;
 pub mod names;
 pub mod oauth;
 pub mod provider;
+pub mod scope;
 pub mod types;
 
 pub use engine::{Clock, Engine, EngineSettings, SystemClock, TestClock};

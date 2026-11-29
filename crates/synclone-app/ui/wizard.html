@@ -33,6 +33,12 @@
     <h1 id="signin-title">Sign in</h1>
     <p class="lead" id="signin-lead"></p>
 
+    <div id="accounts-box" class="hidden">
+      <p>You are already signed in to this service. To connect another folder, use the same account:</p>
+      <div class="list" id="accounts"></div>
+      <p class="muted">Or sign in again, for example with another account:</p>
+    </div>
+
     <div id="browser-box" class="hidden">
       <p>Your browser opens the sign-in page. Sign in there and allow access, then come back here.</p>
       <div id="waiting" class="hidden">
@@ -66,7 +72,32 @@
     </div>
   </section>
 
-  <!-- Step 3: name it -->
+  <!-- Step 3: the whole cloud, or just one folder of it -->
+  <section id="step-what" class="hidden">
+    <h1>What should Synclone sync?</h1>
+    <p class="lead">Connect the whole cloud, or just one folder of it.</p>
+    <label for="what-whole"><input type="radio" name="what" id="what-whole" checked> The whole cloud</label>
+    <div class="hint">Every file and folder in it.</div>
+    <label for="what-folder"><input type="radio" name="what" id="what-folder"> Just one folder</label>
+    <div class="hint">That folder becomes the cloud drive's folder. Nothing outside it is shown, downloaded,
+      uploaded or deleted. A good way to start: try Synclone on a test folder first.</div>
+
+    <div id="folder-box" class="hidden">
+      <p class="muted" id="crumbs"></p>
+      <div class="list" id="folders"><div class="empty">Loading…</div></div>
+      <label for="folder-path">Folder</label>
+      <input type="text" id="folder-path" autocomplete="off" spellcheck="false" placeholder="For example: Work/Projects">
+      <div class="hint">Open a folder above to choose it, or type its path. Separate subfolders with /.</div>
+    </div>
+
+    <div class="note rclone-terms" id="what-note">What does this do? "Just one folder" works like an rclone path
+      such as remote:Folder/Subfolder: that folder is the top of this cloud drive.</div>
+
+    <div id="what-error" class="error hidden"></div>
+    <div class="actions"><button id="what-next" class="primary">Next</button></div>
+  </section>
+
+  <!-- Step 4: name it -->
   <section id="step-name" class="hidden">
     <h1>Name this cloud drive</h1>
     <p class="lead">It appears as a folder with this name in your Synclone folder.</p>
@@ -76,7 +107,7 @@
     <div class="actions"><button id="finish" class="primary">Finish</button></div>
   </section>
 
-  <!-- Step 4: done -->
+  <!-- Step 5: done -->
   <section id="step-done" class="hidden">
     <h1>All set</h1>
     <p class="lead" id="done-text"></p>
