@@ -29,6 +29,13 @@ pub fn platform_dir() -> String {
     format!("{os}-{arch}")
 }
 
+/// rclone next to the running executable, where the installer puts it.
+pub fn next_to_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let p = exe.parent()?.join(exe_name());
+    p.is_file().then_some(p)
+}
+
 /// Where to find rclone, in order:
 /// 1. `SYNCLONE_RCLONE` (an explicit path),
 /// 2. next to the running executable (how installers bundle it),

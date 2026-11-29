@@ -163,3 +163,53 @@ async fn only_listed_remotes_are_imported() {
     let all = engine(&mock, &tmp2, EngineSettings::default());
     assert_eq!(all.import_remotes().await.unwrap().len(), 4);
 }
+
+/// A distribution build made without Synclone's Google client (D-036):
+/// Google Drive is clearly unavailable, never a broken half sign-in with
+/// rclone's retiring shared client. The user's own client still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_google_client_a_distribution_build_refuses_google_drive_plainly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = MockRclone::new();
+    let eng = engine(
+        &mock,
+        &tmp,
+        EngineSettings {
+            google_client: None,
+            google_needs_own_client: true,
+            ..Default::default()
+        },
+    );
+    assert!(!eng.google_available());
+    let err = eng
+        .add_drive("drive", None, Map::new(), "", &mut |_| Answer::Cancel, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Google Drive is not available in this copy"),
+        "{err:#}"
+    );
+    assert_eq!(mock.count("config/create"), 0, "nothing half made");
+    // Other services are unaffected.
+    let mut t = Map::new();
+    t.insert("access_token".into(), json!("x"));
+    eng.add_drive("drime", None, t, "", &mut |_| Answer::Cancel, &mut |_| {})
+        .await
+        .unwrap();
+    // With the user's own client, Google Drive works.
+    let own = json!({"client_id": "own.apps.googleusercontent.com", "client_secret": "own"});
+    let cfg = add_drive(&mock, &eng, own.as_object().unwrap().clone()).await;
+    assert_eq!(cfg["client_id"], "own.apps.googleusercontent.com");
+    // A developer build without a client keeps rclone's shared one (D-030).
+    let tmp2 = tempfile::tempdir().unwrap();
+    let dev = engine(
+        &mock,
+        &tmp2,
+        EngineSettings {
+            google_client: None,
+            google_needs_own_client: false,
+            ..Default::default()
+        },
+    );
+    assert!(dev.google_available());
+}

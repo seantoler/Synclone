@@ -79,6 +79,10 @@ pub struct EngineSettings {
     /// The Google client new Drive remotes use; the built-in one by
     /// default (D-030). `None`: rclone's shared client.
     pub google_client: Option<crate::oauth::OAuthClient>,
+    /// Without `google_client`, refuse new Google Drive sign-ins that would
+    /// fall back to rclone's shared client (it is being retired, D-007).
+    /// On in distribution builds (D-036).
+    pub google_needs_own_client: bool,
     /// Import only these rclone remotes as drives (`SYNCLONE_ONLY_REMOTES`);
     /// `None` imports every remote (PLAN.md §1.1).
     pub only_remotes: Option<Vec<String>>,
@@ -107,6 +111,7 @@ impl Default for EngineSettings {
             relist_on_open_ms: 30_000,
             extra_ignore: Vec::new(),
             google_client: crate::oauth::built_in_google(),
+            google_needs_own_client: crate::DISTRIBUTION,
             only_remotes: None,
             hot_poll_secs: None,
             hot_max_folders: None,

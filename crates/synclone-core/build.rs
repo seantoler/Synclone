@@ -5,7 +5,13 @@
 //! - `SYNCLONE_GOOGLE_CLIENT_ID`
 //! - `SYNCLONE_GOOGLE_CLIENT_SECRET`
 //!
-//! Without both, Drive sign-in uses rclone's shared client, as before.
+//! Without both, Drive sign-in uses rclone's shared client, as before,
+//! except in a distribution build (below), where Google Drive is then
+//! unavailable.
+//!
+//! `SYNCLONE_DISTRIBUTION=1` (set by the release workflow) marks a build
+//! for users: it ignores developer and test overrides from the environment
+//! (D-036).
 //! Values are trimmed (a pasted trailing space is common). Nothing is
 //! printed: build script output is not shown unless cargo runs with -vv,
 //! and even then only as `rustc-env` lines.
@@ -18,6 +24,9 @@ fn main() {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
+    if get("SYNCLONE_DISTRIBUTION").is_some_and(|v| v != "0") {
+        println!("cargo:rustc-env=SYNCLONE_BUILT_DISTRIBUTION=1");
+    }
     let id = get("SYNCLONE_GOOGLE_CLIENT_ID");
     let secret = get("SYNCLONE_GOOGLE_CLIENT_SECRET");
     match (id, secret) {

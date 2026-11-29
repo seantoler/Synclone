@@ -95,6 +95,9 @@ async function choose(type) {
   $('form-box').replaceChildren(...main.map(field));
   $('advanced').replaceChildren(...adv.map(field));
   show('advanced-box', adv.length > 0);
+  // A copy built without Synclone's Google sign-in (D-036): say so up front.
+  $('advanced-box').open = !!service.unavailable;
+  if (service.unavailable) fail('signin-error', service.unavailable);
   await loadAccounts(type);
   step('signin');
 }
@@ -285,3 +288,8 @@ $('add-another').onclick = () => {
   step('pick');
 };
 step('pick');
+rpc('drive.service_options', { type: 'drive' })
+  .then((f) => {
+    if (f.unavailable) document.querySelector(".tile[data-type='drive'] small").textContent = 'Not available in this copy';
+  })
+  .catch(() => {});

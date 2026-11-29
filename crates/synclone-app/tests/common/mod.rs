@@ -54,6 +54,7 @@ pub async fn daemon() -> D {
         rclone_args: Vec::new(),
         scan_interval: Duration::from_millis(500),
         provider: ProviderKind::Stub,
+        sync_root_account: "test-unused".into(),
         settings: EngineSettings {
             debounce_ms: 200,
             ..Default::default()
