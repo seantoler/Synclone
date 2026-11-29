@@ -608,6 +608,12 @@ impl Daemon {
                     Err(err) => return Err(err),
                 }
             }
+            "drive.connect" if p.get("drive_id").is_some() => {
+                // A disconnected drive, again: its own account and folder.
+                let d = self.drive_arg(&p)?;
+                let d = e.reconnect(d.id).await?;
+                self.drive_json(&d)
+            }
             "drive.connect" => {
                 let spec = p
                     .get("remote")

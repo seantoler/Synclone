@@ -358,21 +358,8 @@ impl Engine {
     /// reconnects its drive.
     pub async fn connect_folder(&self, remote: &str, root: &str, display_name: Option<&str>) -> Result<Drive> {
         let root = scope::normalize_root(root)?;
-        if let Some(mut d) = self.db.drive_by_location(remote, &root)? {
-            if d.state == DriveState::Disconnected {
-                if let Some(other) = self.overlapping_drive(remote, &root, Some(d.id)).await? {
-                    bail!("{}", overlap_message(&other, &root));
-                }
-                if d.is_folder_drive() && !self.root_present(&d).await? {
-                    bail!("There is no folder \u{201c}{root}\u{201d} in this cloud any more.");
-                }
-                d.state = DriveState::Connected;
-                d.attention = None;
-                self.db.update_drive(&d)?;
-                self.db.ensure_root(d.id)?;
-                self.provider.register_drive(&d)?;
-            }
-            return Ok(d);
+        if let Some(d) = self.db.drive_by_location(remote, &root)? {
+            return self.reconnect(d.id).await;
         }
         if !self.api.list_remotes().await?.iter().any(|r| r == remote) {
             bail!("rclone has no remote named \"{remote}\"");
@@ -391,6 +378,37 @@ impl Engine {
         if d.is_folder_drive() {
             tracing::info!("{} shows {}", d.display_name, d.location());
         }
+        Ok(d)
+    }
+
+    /// Connect a disconnected drive again: the same account and the same
+    /// cloud folder it had, never more (bug 1 of the alpha.1 trial: the
+    /// tray reconnected by account name and got the whole cloud). A
+    /// connected drive is returned as it is.
+    pub async fn reconnect(&self, id: DriveId) -> Result<Drive> {
+        let mut d = self.drive(id)?;
+        if d.state == DriveState::Connected {
+            return Ok(d);
+        }
+        let root = d.root_path.clone();
+        if let Some(other) = self.overlapping_drive(&d.remote_name, &root, Some(d.id)).await? {
+            bail!("{}", overlap_message(&other, &root));
+        }
+        if d.is_folder_drive() && !self.root_present(&d).await? {
+            bail!("There is no folder \u{201c}{root}\u{201d} in this cloud any more.");
+        }
+        d.state = DriveState::Connected;
+        d.attention = None;
+        self.db.update_drive(&d)?;
+        self.db.ensure_root(d.id)?;
+        self.provider.register_drive(&d)?;
+        self.db.log_activity(
+            Some(d.id),
+            None,
+            "drive",
+            &format!("Connected {} again", d.display_name),
+            false,
+        );
         Ok(d)
     }
 

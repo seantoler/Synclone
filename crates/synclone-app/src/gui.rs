@@ -222,16 +222,7 @@ async fn drive_action(app: &AppHandle, st: &AppState, id: &str) -> anyhow::Resul
         "refresh" => st.client.call("sync", p).await,
         "pause" => st.client.call("drive.pause", p).await,
         "resume" => st.client.call("drive.resume", p).await,
-        "connect" => {
-            let drives = st.client.call("drive.list", json!({})).await?;
-            let remote = drives
-                .as_array()
-                .and_then(|a| a.iter().find(|d| d["id"] == drive_id))
-                .and_then(|d| d["remote"].as_str())
-                .unwrap_or_default()
-                .to_string();
-            st.client.call("drive.connect", json!({ "remote": remote })).await
-        }
+        "connect" => synclone_app::tray::connect_again(&st.client, drive_id).await,
         "disconnect" => {
             open_page(app, "disconnect", Some(&format!("id={drive_id}")));
             Ok(Value::Null)
