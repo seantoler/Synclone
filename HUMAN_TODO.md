@@ -8,7 +8,7 @@ The client exists, is published, and is wired into builds through `SYNCLONE_GOOG
 
 1. In the Google Cloud console, OAuth consent screen: add the home page and privacy policy URLs (the GitHub Pages site in `docs/`), an app logo and a support email.
 2. Submit the app for verification. The Drive scope is restricted, so expect a security assessment; this can take weeks.
-3. When a release workflow is added (Phase 8), add the same two names as repository secrets (Settings, then Secrets and variables, then Actions).
+3. The release workflow now exists: see item 5 for the two repository secrets.
 
 ## 3. Sign in to the three priority services once (Phase 5 exit, needs a browser and your accounts)
 
@@ -34,3 +34,29 @@ Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRoot
 ```
 
 Only keys whose account starts with `test-` are touched; the real app uses the account `default`.
+
+## 5. Give the release workflow Synclone's Google client (before the first release build)
+
+The release workflow (`.github/workflows/release.yml`) reads the Google OAuth client from two repository secrets. Without them it still builds, but that installer shows Google Drive as "not available in this copy" (D-036). The values are the same two you already set on your PC as `SYNCLONE_GOOGLE_CLIENT_ID` and `SYNCLONE_GOOGLE_CLIENT_SECRET`.
+
+1. Open https://github.com/seantoler/Synclone/settings/secrets/actions (repository **Settings**, then **Secrets and variables**, then **Actions**).
+2. **New repository secret**. Name: `SYNCLONE_GOOGLE_CLIENT_ID`. Secret: the client ID (ends in `.apps.googleusercontent.com`). **Add secret**.
+3. **New repository secret** again. Name: `SYNCLONE_GOOGLE_CLIENT_SECRET`. Secret: the client secret (starts with `GOCSPX-`). **Add secret**.
+4. To copy them from your PC without showing them on screen, run each line in PowerShell; it puts the value on the clipboard:
+   `[Environment]::GetEnvironmentVariable('SYNCLONE_GOOGLE_CLIENT_ID','User') | Set-Clipboard`
+   `[Environment]::GetEnvironmentVariable('SYNCLONE_GOOGLE_CLIENT_SECRET','User') | Set-Clipboard`
+   (If you set them for the machine rather than your user, use `'Machine'`.)
+5. Check: **Actions**, then **Windows release**, then **Run workflow** on `main`. The run's summary says "Built with Synclone's Google client." (and not the warning). Its artifact is a test installer you can ignore.
+
+## 6. Publish the Windows pre-release 0.1.0-alpha.1 (in this order)
+
+1. Do item 5 (secrets).
+2. Create and push the tag from an up-to-date `main`:
+   `git checkout main; git pull; git tag v0.1.0-alpha.1; git push origin v0.1.0-alpha.1`
+3. Wait for **Actions**, then **Windows release** to finish (about 15–25 minutes). It creates a **draft** pre-release with `Synclone-0.1.0-alpha.1-windows-x64-setup.exe` and its `.sha256`. Its summary must say "Built with Synclone's Google client."
+4. Download the installer from the draft (https://github.com/seantoler/Synclone/releases) and run the clean-machine checklist (`docs/MANUAL_CHECKLIST.md`, "Windows: clean-machine install"), at least on Windows 11 and, if you can, on Windows 10 22H2. A new Windows user account on your PC counts as a clean machine for most items.
+5. If something is wrong: tell the agent. Delete the draft and the tag (`git push --delete origin v0.1.0-alpha.1; git tag -d v0.1.0-alpha.1`); the next build reuses the name after the fix.
+6. Read the release notes in the draft (from `.github/release-notes.md`) and edit them if you like. Keep **"Set as a pre-release"** ticked, then **Publish release**.
+7. Reply on issue #5 yourself (the agent did not comment on it).
+8. Remember the Google limit: until Google verifies the app (item 1), at most 100 people in total can sign in to Google Drive with Synclone's client.
+

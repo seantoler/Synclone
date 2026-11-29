@@ -1,13 +1,13 @@
 # Progress
 
-_Last updated: 2026-11-28 (Windows 11 PC session, branch `one-folder-drives`)._
+_Last updated: 2026-11-28 (Windows 11 PC session; task 1 merged as PR #6, task 2 on branch `windows-installer`)._
 
 ## Current work: a Windows alpha pre-release before Phase 6
 
 The owner decided on 28 Nov (GitHub issue #5 asked for an installer) to ship an early Windows pre-release before the interface redesign and before Phase 6 (macOS). Two tasks, each on its own branch and pull request:
 
-1. "One folder only" in the Add cloud storage wizard (D-034). Done on `one-folder-drives`, below.
-2. The Windows installer and release workflow (the Windows half of Phase 7). Next.
+1. "One folder only" in the Add cloud storage wizard (D-034). Done, merged (PR #6).
+2. The Windows installer and release workflow (the Windows half of Phase 7, D-035, D-036). Built and tested locally; see below. The release itself waits for the owner (HUMAN_TODO 5 and 6).
 
 Phases 4 and 5 are done locally, with human follow-ups pending.
 
@@ -83,9 +83,27 @@ The Windows kill-and-restart test was also checked the other way round: with the
 - [x] `synclonectl drive add <type> --folder P`, `drive connect remote:P`, `drive folders remote:P`.
 - [x] Tests: `scope` unit tests, schema 1→2 migration, 9 engine tests (`folder_drives.rs`), real rclone + local backend through the CLI (`one_folder_of_a_cloud_against_the_local_backend`), UI layer (`wizard_connects_one_folder_and_reuses_the_account`), WebDriver (picker two levels down, same account, overlap refused, typed path). Screens use the existing look; the tray gains "(attention needed)" and a Details… item.
 
+### Phase 7 (Windows half): installer and release workflow (D-035, D-036) — built; clean-machine run pending
+- [x] Version `0.1.0-alpha.1`, shown in Settings ("About").
+- [x] NSIS installer, per-user, no admin rights (VERIFY: the Cloud Files API needs none, D-035). It bundles the pinned rclone and its license, Synclone's licenses, `THIRD-PARTY-NOTICES.md` and a generated `THIRD-PARTY-LICENSES.txt` (307 crates, `scripts/third-party-licenses.py`). WebView2 is installed by the embedded bootstrapper if missing.
+- [x] Distribution builds (`SYNCLONE_DISTRIBUTION=1`) ignore every dev/test/trial override, use only the bundled rclone, never import the live-test aliases, and show Google Drive as unavailable when built without the client secrets (test `without_a_google_client_a_distribution_build_refuses_google_drive_plainly`).
+- [x] First run with no rclone config (not even its folder) and no Synclone data (`first_run_without_an_rclone_config_or_synclone_data`).
+- [x] Uninstall: `Synclone --uninstall` from an NSIS hook (not on updates). It stops the service, keeps every file with content as an ordinary file, removes cloud-only placeholders, unregisters the sync root, deletes state except Recovered, and keeps the rclone config. It never starts rclone. Layer 3 test on a real sync root, plus an end-to-end test of the binary without rclone.
+- [x] Release workflow: a `v*` tag builds on `windows-latest`, checks the tag against the version, attaches the installer and its SHA-256, and creates a **draft pre-release**. Pull requests touching packaging build the installer as an artifact. Google secrets are passed only to the build step.
+- [x] README for users (install, SmartScreen, Google's unverified-app screen, start with one test folder, deletes and Trash, uninstall, reporting problems); clean-machine checklist in `docs/MANUAL_CHECKLIST.md`; owner steps in HUMAN_TODO 5 and 6.
+- [x] Recorded local run (2026-11-28) of the real installer, against a test sync root, config and cloud under `target\tmp`:
+  - install without a UAC prompt, from a non-elevated shell, with the files in place and an HKCU uninstall entry for 0.1.0-alpha.1;
+  - the installed service started the bundled rclone, registered its sync root and downloaded a file;
+  - a silent uninstall stopped it, removed the program files and the entry, and unregistered the sync root;
+  - the downloaded file, Recovered and the rclone config were kept, and the cloud folder was unchanged.
+
+  The first run found a timing bug (the release ran while the stopped service still held the folder). It now retries, and the second run was clean.
+- [ ] Clean-machine install by a person, following only the README (HUMAN_TODO 6). Not possible from here: this PC has Rust, rclone and the owner's data.
+- [ ] Start at login from the installed copy is in the checklist; not automated (needs the tray window).
+
 ## Next
-1. Task 2: Windows installer, release workflow and README (Phase 7, Windows half).
-2. Human: run the live sign-ins (HUMAN_TODO 3).
+1. Human: secrets, tag, clean-machine checklist, publish (HUMAN_TODO 5, 6). Then the live sign-ins (HUMAN_TODO 3), which the checklist largely covers.
+2. Fix whatever the clean-machine run finds.
 3. Phase 6 on the MacBook (not before the owner says so): spikes (App Group socket from a sandboxed extension; `.appex` in the Tauri bundle), then the File Provider shim. The tray app's code is cross-platform Tauri already. The daemon picks the stub provider on macOS until the native one exists (`SYNCLONE_PROVIDER`).
 
 ## Known gaps / failures
