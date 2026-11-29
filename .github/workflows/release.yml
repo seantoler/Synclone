@@ -1,0 +1,114 @@
+name: Windows release
+
+# Builds the Windows installer (DECISIONS.md D-036).
+# - A version tag (v0.1.0-alpha.1): build, then create a DRAFT pre-release
+#   with the installer and its SHA-256. A person tests it and publishes it;
+#   nothing here publishes.
+# - A pull request touching packaging, or a manual run: build only, and keep
+#   the installer as a workflow artifact.
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/release-notes.md'
+      - 'crates/synclone-app/tauri*.json'
+      - 'crates/synclone-app/windows/**'
+      - 'scripts/third-party-licenses.py'
+      - 'scripts/rclone-*.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # A build for users: developer and test overrides are ignored, and Google
+  # Drive needs Synclone's own client (D-036).
+  SYNCLONE_DISTRIBUTION: '1'
+
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Fetch rclone (pinned, checksum-verified)
+        shell: bash
+        run: scripts/fetch-rclone
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          v=$(python -c "import json; print(json.load(open('crates/synclone-app/tauri.conf.json'))['version'])")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$v" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the app version $v"
+            exit 1
+          fi
+      - name: Install the Tauri CLI
+        shell: bash
+        run: cargo tauri --version 2>/dev/null || cargo install tauri-cli --version 2.13.0 --locked
+      - name: Third-party license notices
+        run: python scripts/third-party-licenses.py
+      - name: Build the installer
+        working-directory: crates/synclone-app
+        env:
+          # Synclone's Google OAuth client (D-030). Never printed: GitHub masks
+          # secrets in logs, and the build script only passes them to rustc.
+          SYNCLONE_GOOGLE_CLIENT_ID: ${{ secrets.SYNCLONE_GOOGLE_CLIENT_ID }}
+          SYNCLONE_GOOGLE_CLIENT_SECRET: ${{ secrets.SYNCLONE_GOOGLE_CLIENT_SECRET }}
+        run: cargo tauri build --ci --config tauri.release.conf.json
+      - name: Google sign-in in this build
+        shell: bash
+        env:
+          HAS_ID: ${{ secrets.SYNCLONE_GOOGLE_CLIENT_ID != '' }}
+          HAS_SECRET: ${{ secrets.SYNCLONE_GOOGLE_CLIENT_SECRET != '' }}
+        run: |
+          if [[ "$HAS_ID" == true && "$HAS_SECRET" == true ]]; then
+            echo "::notice::Built with Synclone's Google client."
+          else
+            echo "::warning::Built WITHOUT Synclone's Google client: Google Drive shows as not available in this installer."
+          fi
+      - name: Name the installer and write its checksum
+        id: dist
+        shell: pwsh
+        run: |
+          $v = '${{ steps.version.outputs.version }}'
+          $src = @(Get-ChildItem target/release/bundle/nsis/*-setup.exe)
+          if ($src.Count -ne 1) { throw "expected one installer, found $($src.Count)" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $name = "Synclone-$v-windows-x64-setup.exe"
+          Copy-Item $src[0].FullName "dist/$name"
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD/dist/$name.sha256", "$hash  $name`n")
+          Get-Content "dist/$name.sha256"
+          "name=$name" >> $env:GITHUB_OUTPUT
+      - name: Check the installer's contents
+        shell: pwsh
+        run: |
+          # The files the installer bundles must be where the app looks.
+          foreach ($f in 'rclone.exe', 'licenses/rclone-COPYING.txt', 'licenses/THIRD-PARTY-LICENSES.txt') {
+            if (-not (Test-Path "target/release/$f")) { throw "missing next to the app: $f" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synclone-windows-installer
+          path: dist/*
+          if-no-files-found: error
+      - name: Create a DRAFT pre-release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --draft --prerelease \
+            --title "Synclone ${{ steps.version.outputs.version }} (early alpha, Windows)" \
+            --notes-file .github/release-notes.md
