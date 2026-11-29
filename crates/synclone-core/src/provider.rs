@@ -149,6 +149,22 @@ pub trait Provider: Send + Sync {
     /// The OS event stream; taken once by the daemon.
     fn take_events(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<ProviderEvent>>;
 
+    /// The file `path` is in sync with the cloud (the engine checked): make
+    /// sure the OS shows it so, without changing anything else, pins
+    /// included. Windows clears a file's in-sync mark when it is renamed or
+    /// moved, and Explorer then shows sync arrows for good (bug 2 of the
+    /// alpha.1 trial).
+    fn refresh_in_sync(&self, _drive: &Drive, _path: &RelPath) -> ProviderResult<()> {
+        Ok(())
+    }
+
+    /// The folder `path` is in sync with the cloud: show it so (Windows:
+    /// make it a placeholder and mark it in sync, or Explorer keeps its
+    /// sync arrows; bug 2 of the alpha.1 trial).
+    fn mark_dir_synced(&self, _drive: &Drive, _path: &RelPath) -> ProviderResult<()> {
+        Ok(())
+    }
+
     /// Folders of this drive the user has open right now (Windows: open
     /// Explorer windows). The engine checks them for cloud changes more
     /// often (D-031).

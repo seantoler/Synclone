@@ -138,6 +138,7 @@ fn open_page(app: &AppHandle, page: &str, query: Option<&str>) {
         "conflicts" => ("Conflicts", 760.0, 480.0),
         "activity" => ("Recent activity", 760.0, 560.0),
         "settings" => ("Settings", 620.0, 600.0),
+        "attention" => ("What needs attention", 640.0, 520.0),
         "disconnect" => ("Disconnect", 520.0, 360.0),
         "drive" => ("Cloud drive", 560.0, 420.0),
         _ => return,
@@ -177,6 +178,8 @@ fn on_menu(app: &AppHandle, id: &str) {
         "conflicts" => open_page(app, "conflicts", None),
         "activity" => open_page(app, "activity", None),
         "settings" => open_page(app, "settings", None),
+        // The top line, when something needs attention (bug 9).
+        "status" => open_page(app, "attention", None),
         "quit" => {
             st.quitting.store(true, Ordering::SeqCst);
             tauri::async_runtime::spawn(async move {
@@ -286,8 +289,11 @@ fn build_menu(
     conflicts: i64,
     all_paused: bool,
 ) -> tauri::Result<Menu<tauri::Wry>> {
+    // The top line opens an explanation when something needs attention
+    // (bug 9 of the alpha.1 trial); otherwise it is just a status line.
+    let attention = headline.ends_with("Attention needed");
     let mut m = MenuBuilder::new(app)
-        .item(&MenuItem::with_id(app, "status", headline, false, None::<&str>)?)
+        .item(&MenuItem::with_id(app, "status", headline, attention, None::<&str>)?)
         .separator();
     for d in drives.as_array().into_iter().flatten() {
         let id = d["id"].as_i64().unwrap_or(0);
@@ -360,17 +366,29 @@ async fn sign_in(
     params: Value,
 ) -> Result<Value, String> {
     let no_browser = synclone_core::dev_env_os("SYNCLONE_NO_BROWSER").is_some();
+    let (app2, window2) = (app.clone(), window.clone());
     let mut on_browser = move |url: String| {
         let _ = window.emit("signin-url", url.clone());
         if !no_browser {
             let _ = app.opener().open_url(url, None::<&str>);
         }
     };
-    state
+    let r = state
         .client
         .sign_in(params, &mut on_browser)
         .await
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| format!("{e:#}"));
+    // Back from the browser: bring the wizard to the front (the owner's
+    // decision, 29 Nov). Windows lets a background app only flash its
+    // taskbar button, so it goes on top for a moment as well.
+    if let Some(w) = app2.get_webview_window(window2.label()) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_always_on_top(true);
+        let _ = w.set_focus();
+        let _ = w.set_always_on_top(false);
+    }
+    r
 }
 
 #[tauri::command]

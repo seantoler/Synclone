@@ -464,3 +464,113 @@ async fn connect_again_keeps_the_drives_folder() {
         .join(format!("outside.txt{}", synclone_provider_stub_ext()))
         .exists());
 }
+
+/// Bug 8 of the alpha.1 trial: the Trash window's delete button seemed to
+/// need two presses. When "Empty trash" answers, the trash is empty and
+/// the files are gone from the cloud, even when the cloud is slow and the
+/// service's own background work picked up part of the job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn emptying_the_trash_is_done_when_it_answers() {
+    // One rclone call per second: as slow as a real cloud, or slower.
+    let d = daemon_with(|c| c.rclone_args = vec!["--tpslimit".into(), "4".into()]).await;
+    let c = &d.client;
+    for i in 0..8 {
+        std::fs::write(d.cloud().join(format!("old{i}.txt")), b"old").unwrap();
+    }
+    let added = c
+        .add_drive(
+            json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let folder = std::path::PathBuf::from(added["folder"].as_str().unwrap());
+    c.ui_call("sync", json!({})).await.unwrap();
+    for i in 0..8 {
+        std::fs::remove_file(folder.join(format!("old{i}.txt{}", synclone_provider_stub_ext()))).unwrap();
+    }
+    wait_for("trash entries", 60, || async {
+        c.ui_call("trash.list", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+            == 8
+    })
+    .await;
+    let r = c.ui_call("trash.empty", json!({"confirm": true})).await.unwrap();
+    assert_eq!(r["emptied"]["count"], 8);
+    let left = c.ui_call("trash.list", json!({})).await.unwrap();
+    assert_eq!(
+        left.as_array().unwrap().len(),
+        0,
+        "still listed when it answered: {left}\n{r}"
+    );
+    let in_cloud: Vec<_> = std::fs::read_dir(d.cloud())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(in_cloud.is_empty(), "still in the cloud: {in_cloud:?}");
+}
+
+/// Bug 9 of the alpha.1 trial: the tray said "Attention needed" and gave
+/// no way to find out why. The attention window lists each reason in
+/// plain words, and a failed step can be tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attention_needed_explains_itself() {
+    let d = daemon().await;
+    let c = &d.client;
+    std::fs::write(d.cloud().join("notes.txt"), b"v1").unwrap();
+    let added = c
+        .add_drive(
+            json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let id = added["id"].as_i64().unwrap();
+    c.ui_call("sync", json!({})).await.unwrap();
+    assert_eq!(c.ui_call("status", json!({})).await.unwrap()["state"], "Up to date");
+    assert!(c.ui_call("attention", json!({})).await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // A step that failed for good.
+    let db = &d.daemon.engine.db;
+    let op = db
+        .enqueue_op(
+            "hydrate",
+            id,
+            &synclone_core::RelPath::new("notes.txt").unwrap(),
+            &json!({}),
+            i64::MAX,
+        )
+        .unwrap();
+    db.fail_op(op, "the service said: 503 Service Unavailable").unwrap();
+    assert_eq!(
+        c.ui_call("status", json!({})).await.unwrap()["state"],
+        "Attention needed"
+    );
+    let a = c.ui_call("attention", json!({})).await.unwrap();
+    let items = a["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{a}");
+    assert_eq!(
+        items[0]["title"],
+        "Could not download \u{201c}notes.txt\u{201d} in Cloud"
+    );
+    assert!(items[0]["details"].as_str().unwrap().contains("503"));
+    // Try again: it runs, and nothing needs attention any more.
+    c.ui_call("attention.retry", json!({"id": items[0]["id"]}))
+        .await
+        .unwrap();
+    wait_for("retried", 20, || async {
+        c.ui_call("status", json!({})).await.unwrap()["state"] != "Attention needed"
+    })
+    .await;
+    assert!(c.ui_call("attention", json!({})).await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}

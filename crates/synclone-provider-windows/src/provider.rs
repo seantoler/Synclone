@@ -20,6 +20,7 @@ use synclone_core::provider::{DeletedCopy, LocalEntry, NameRules, Provider, Prov
 use synclone_core::*;
 use synclone_rclone::{Endpoint, RcClient};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use windows::Win32::Foundation::ERROR_CLOUD_FILE_DEHYDRATION_DISALLOWED;
 
 use crate::filter::Filter;
 use crate::paths::{self, Blob, Place};
@@ -417,6 +418,61 @@ impl WindowsProvider {
     }
 }
 
+impl WindowsProvider {
+    /// Put the downloaded version `staged` into the downloaded file at
+    /// `full`, keeping the file itself (its identity), when Windows will not
+    /// dehydrate it because it was edited here. The engine has already
+    /// saved the edited version as a conflict copy, and `expected` is that
+    /// version: anything newer is left alone. (Found while fixing bug 4 of
+    /// the alpha.1 trial: a real conflict on Windows could never finish.)
+    fn replace_in_place(
+        &self,
+        drive: &Drive,
+        path: &RelPath,
+        full: &Path,
+        staged: &Path,
+        mtime_ns: i64,
+        expected: LocalStatus,
+    ) -> Result<LocalFingerprint> {
+        use std::io::{Seek, Write};
+        use std::os::windows::fs::OpenOptionsExt;
+        win::revert_if_placeholder(full).with_context(|| format!("replacing {path}"))?;
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(full)
+                .with_context(|| format!("opening {path}"))?;
+            let now = paths::fingerprint(&f.metadata()?);
+            if expected != LocalStatus::File(now) {
+                bail!("{path} changed locally before it could be replaced");
+            }
+            let mut src = std::fs::File::open(staged)?;
+            f.set_len(0)?;
+            f.seek(std::io::SeekFrom::Start(0))?;
+            std::io::copy(&mut src, &mut f)?;
+            f.flush()?;
+            let t = std::time::UNIX_EPOCH + Duration::from_nanos(mtime_ns.max(0) as u64);
+            f.set_modified(t)?;
+            f.sync_all()?;
+        }
+        let m = std::fs::symlink_metadata(full)?;
+        let fp = paths::fingerprint(&m);
+        let mut ph = win32_placeholder(full, false)?;
+        ph.convert_to_placeholder(
+            ConvertOptions::default()
+                .mark_in_sync()
+                .blob(self.inner.blob(drive, fp.size, fp.mtime_ns)),
+            None,
+        )
+        .with_context(|| format!("marking {path} as synced"))?;
+        drop(ph);
+        self.inner.set_pin(full, PinState::Pinned)?;
+        Ok(fp)
+    }
+}
+
 impl Drop for WindowsProvider {
     fn drop(&mut self) {
         self.conn.lock().unwrap().take();
@@ -505,11 +561,25 @@ impl Provider for WindowsProvider {
                     .with_context(|| format!("freeing {path}"))?;
                     return Ok(());
                 }
+                // Only content the engine recorded as synced is dropped. The
+                // check runs under an exclusive handle, so nothing can write
+                // between the check and the dehydrate. Windows' own in-sync
+                // mark is not the test: a rename clears it although the
+                // content is unchanged, and freeing then failed for good
+                // (bug 3 of the alpha.1 trial).
                 self.inner.set_pin(&full, PinState::Unspecified)?;
-                let mut ph = Placeholder::options().write_access().exclusive().open(&full)?;
-                // Only content Windows also considers in sync is dropped: a
-                // second barrier behind the engine's own dirty check.
-                ph.update(UpdateOptions::default().update_if_in_sync().dehydrate(), None)
+                let mut ph = win32_placeholder(&full, true).with_context(|| format!("freeing {path}"))?;
+                let now = std::fs::symlink_metadata(&full).map(|m| paths::fingerprint(&m)).ok();
+                let recorded = self
+                    .inner
+                    .db
+                    .item(drive.id, path)?
+                    .filter(|i| i.synced.is_some())
+                    .and_then(|i| i.local_base);
+                if now.is_none() || now != recorded {
+                    bail!("not freeing {path}: it has changes that are not uploaded yet");
+                }
+                ph.update(UpdateOptions::default().mark_in_sync().dehydrate(), None)
                     .with_context(|| format!("freeing {path}"))?;
                 Ok(())
             }
@@ -655,18 +725,31 @@ impl Provider for WindowsProvider {
                 // Exclusive: fails, rather than dropping content, while any
                 // other program has the file open.
                 let mut ph = win32_placeholder(&full, true)?;
-                if !a.reparse() {
-                    ph.convert_to_placeholder(ConvertOptions::default().mark_in_sync().dehydrate(), None)?;
+                let dropped = if !a.reparse() {
+                    ph.convert_to_placeholder(ConvertOptions::default().mark_in_sync().dehydrate(), None)
+                        .map(|_| ())
+                } else {
+                    ph.update(
+                        UpdateOptions::default()
+                            .metadata(md)
+                            .blob(&blob)
+                            .mark_in_sync()
+                            .dehydrate(),
+                        None,
+                    )
+                    .map(|_| ())
+                };
+                match dropped {
+                    Ok(()) => {}
+                    Err(e) if e.code() == ERROR_CLOUD_FILE_DEHYDRATION_DISALLOWED.to_hresult() => {
+                        // An edited copy (the engine saved it as a conflict
+                        // copy first): Windows will not drop edited content.
+                        // Write the new version into the same file instead.
+                        drop(ph);
+                        return self.replace_in_place(drive, path, &full, staged, mtime, expected);
+                    }
+                    Err(e) => return Err(anyhow!(e).context(format!("replacing {path}"))),
                 }
-                ph.update(
-                    UpdateOptions::default()
-                        .metadata(md)
-                        .blob(&blob)
-                        .mark_in_sync()
-                        .dehydrate(),
-                    None,
-                )
-                .with_context(|| format!("replacing {path}"))?;
             }
         }
 
@@ -753,6 +836,69 @@ impl Provider for WindowsProvider {
 
     fn take_events(&self) -> Option<UnboundedReceiver<ProviderEvent>> {
         self.rx.lock().unwrap().take()
+    }
+
+    fn refresh_in_sync(&self, drive: &Drive, path: &RelPath) -> Result<()> {
+        let full = self.path_of(drive, path);
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            return Ok(());
+        };
+        if meta.is_dir() || in_sync(&full) != Some(false) {
+            // Already shown in sync, or not a placeholder: a file with content
+            // that is not one yet becomes one through set_state(Downloaded).
+            return Ok(());
+        }
+        let attr = win::Attr(std::os::windows::fs::MetadataExt::file_attributes(&meta));
+        if !attr.dehydrated() {
+            // Content on disk: only the version the engine recorded counts.
+            let fp = paths::fingerprint(&meta);
+            let clean = self
+                .inner
+                .db
+                .item(drive.id, path)?
+                .map(|i| i.local_base == Some(fp) && i.synced.is_some())
+                .unwrap_or(false);
+            if !clean {
+                return Ok(());
+            }
+        }
+        let mut ph = win32_placeholder(&full, false)?;
+        match ph.update(UpdateOptions::default().mark_in_sync(), None) {
+            Ok(_) => Ok(()),
+            // Busy in another program: the next look at it tries again.
+            Err(e) if e.code() == windows::Win32::Foundation::ERROR_SHARING_VIOLATION.to_hresult() => Ok(()),
+            Err(e) => Err(anyhow!(e).context(format!("marking {path} as synced"))),
+        }
+    }
+
+    fn mark_dir_synced(&self, drive: &Drive, path: &RelPath) -> Result<()> {
+        let full = self.path_of(drive, path);
+        if !full.is_dir() {
+            return Ok(());
+        }
+        match in_sync(&full) {
+            Some(true) => Ok(()),
+            Some(false) => {
+                let mut ph = win32_placeholder(&full, false)?;
+                ph.update(UpdateOptions::default().mark_in_sync(), None)
+                    .with_context(|| format!("marking the folder {path} as synced"))?;
+                Ok(())
+            }
+            None => {
+                // A folder made here: an ordinary folder until now. Its
+                // children are all on disk, so it is a full (not on-demand)
+                // placeholder folder.
+                let mut ph = win32_placeholder(&full, false)?;
+                ph.convert_to_placeholder(
+                    ConvertOptions::default()
+                        .mark_in_sync()
+                        .blob(self.inner.blob(drive, 0, 0)),
+                    None,
+                )
+                .with_context(|| format!("marking the folder {path} as synced"))?;
+                Ok(())
+            }
+        }
     }
 
     fn open_folders(&self, drive: &Drive) -> Vec<RelPath> {
@@ -896,6 +1042,14 @@ fn update_dehydrated(inner: &Inner, d: &Drive, path: &Path, it: &ItemMeta) -> Re
     ph.update(UpdateOptions::default().metadata(md).blob(&blob).mark_in_sync(), None)
         .with_context(|| format!("updating the placeholder for {}", it.path))?;
     Ok(())
+}
+
+/// Whether Windows considers `path` (file or folder) in sync: what decides
+/// between Explorer's green tick or cloud and its sync arrows. `None` for
+/// something that is not a placeholder.
+pub fn in_sync(path: &Path) -> Option<bool> {
+    let ph = win32_placeholder(path, false).ok()?;
+    ph.info().ok().flatten().map(|i| i.is_in_sync())
 }
 
 /// Shared with the callbacks.

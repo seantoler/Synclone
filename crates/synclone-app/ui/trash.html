@@ -33,6 +33,7 @@
 <script src="common.js"></script>
 <script>
 let items = [];
+const isShown = (id) => !$(id).classList.contains('hidden');
 function selected() {
   return [...document.querySelectorAll('#rows input:checked')].map((c) => Number(c.dataset.id));
 }
@@ -91,11 +92,34 @@ $('empty-trash').onclick = () => {
     `Delete ${items.length} item${items.length === 1 ? '' : 's'} (${size(total) || '0 bytes'}) from the cloud? ` +
     'Where the service has its own trash they go there; otherwise they are gone for good.';
   show('confirm', true);
+  // The question must be on screen: in a long list it opened below the
+  // bottom of the window, so the button seemed to do nothing (bug 8).
+  confirmShownAt = Date.now();
+  $('confirm').scrollIntoView({ block: 'center' });
+  $('confirm-no').focus();
 };
+let confirmShownAt = 0;
 $('confirm-no').onclick = () => show('confirm', false);
-$('confirm-yes').onclick = () => {
+$('confirm-yes').onclick = async () => {
+  // A double click on "Empty trash" is not a yes.
+  if (Date.now() - confirmShownAt < 600) return;
   show('confirm', false);
-  act(() => rpc('trash.empty', { confirm: true }), 'The trash was emptied.');
+  const n = items.length;
+  for (const b of ['restore', 'restore-all', 'empty-trash']) $(b).disabled = true;
+  $('done').textContent = `Deleting ${n} item${n === 1 ? '' : 's'} from the cloud…`;
+  show('done', true);
+  $('done').scrollIntoView({ block: 'nearest' });
+  show('error', false);
+  try {
+    await rpc('trash.empty', { confirm: true });
+    $('done').textContent = 'The trash was emptied.';
+  } catch (e) {
+    show('done', false);
+    $('error').textContent = errorText(e);
+    show('error', true);
+  }
+  await load();
+  $(isShown('error') ? 'error' : 'done').scrollIntoView({ block: 'nearest' });
 };
 load();
 setInterval(() => { if (!selected().length) load(); }, 5000);

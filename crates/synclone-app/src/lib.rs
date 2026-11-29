@@ -42,6 +42,8 @@ pub const UI_METHODS: &[&str] = &[
     "unsyncable",
     "settings.get",
     "settings.set",
+    "attention",
+    "attention.retry",
 ];
 
 /// A connection to the daemon (socket path or pipe name).

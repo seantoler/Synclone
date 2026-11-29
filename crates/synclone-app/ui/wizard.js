@@ -247,8 +247,10 @@ async function finish() {
   $('done-text').textContent = chosen.root_path
     ? `${created.name} is connected. It shows the folder “${chosen.root_path}” of ${service.name}.`
     : `${created.name} is connected. Its folder is ready.`;
+  // The folder no longer opens by itself: it covered the wizard. "Open
+  // folder" on this page does it (the owner's decision, 29 Nov).
   step('done');
-  invoke('open_path', { path: created.folder }).catch(() => {});
+  $('done-folder').focus();
 }
 
 window.__TAURI__.event.listen('signin-url', (ev) => {

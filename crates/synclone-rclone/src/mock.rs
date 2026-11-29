@@ -52,6 +52,9 @@ struct Inner {
     bwlimit: String,
     clock_offset_secs: i64,
     latency_ms: u64,
+    /// Calls that do their work and then report an error anyway (a
+    /// connection lost after the server finished).
+    fail_after: HashMap<String, VecDeque<RcloneError>>,
 }
 
 /// One location a call named: which call, which fs, which path in it.
@@ -71,6 +74,10 @@ pub struct MockRclone {
     /// Whether listings report provider IDs (like Drive / OneDrive).
     pub with_ids: bool,
     pub version: String,
+    /// Behave like Drime as measured on 2026-11-29 (D-037): no hashes, no
+    /// kept modification times (each upload is stamped with the server's
+    /// time, to the second).
+    pub like_drime: bool,
 }
 
 impl Default for MockRclone {
@@ -115,7 +122,28 @@ impl MockRclone {
             })),
             with_ids: true,
             version: "v1.76.0".into(),
+            like_drime: false,
         }
+    }
+
+    /// See [`MockRclone::like_drime`].
+    pub fn like_drime(mut self) -> Self {
+        self.like_drime = true;
+        self
+    }
+
+    /// Make the next call to `method` do its work, then fail with `kind`.
+    pub fn fail_after_next(&self, method: &str, kind: ErrorKind) {
+        let mut g = self.inner.lock().unwrap();
+        g.faults_after_push(method, kind);
+    }
+
+    fn take_fail_after(&self, method: &str) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = g.fail_after.get_mut(method).and_then(|q| q.pop_front()) {
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn without_ids(mut self) -> Self {
@@ -431,7 +459,7 @@ impl MockRclone {
                 mod_time: if opts.no_mod_time { None } else { Some(o.mod_time) },
                 is_dir: false,
                 id: self.with_ids.then(|| o.id.clone()),
-                hashes: opts.hash_types.iter().any(|h| h == "md5").then(|| {
+                hashes: (!self.like_drime && opts.hash_types.iter().any(|h| h == "md5")).then(|| {
                     let mut m = BTreeMap::new();
                     m.insert("md5".to_string(), md5_hex(&o.data));
                     m
@@ -506,6 +534,20 @@ impl MockRclone {
             Self::put_locked(&mut g, fs, remote, data, t);
             Ok(())
         }
+    }
+}
+
+impl Inner {
+    fn faults_after_push(&mut self, method: &str, kind: ErrorKind) {
+        self.fail_after
+            .entry(method.to_string())
+            .or_default()
+            .push_back(RcloneError {
+                kind,
+                path: method.into(),
+                status: None,
+                message: format!("injected failure after {method} finished"),
+            });
     }
 }
 
@@ -859,6 +901,14 @@ impl RcloneApi for MockRclone {
         features.insert("Move".to_string(), true);
         features.insert("DirMove".to_string(), true);
         features.insert("Purge".to_string(), true);
+        if self.like_drime {
+            return Ok(FsInfo {
+                name: fs.trim_end_matches(':').to_string(),
+                hashes: vec![],
+                precision_ns: crate::types::MODTIME_NOT_SUPPORTED,
+                features,
+            });
+        }
         Ok(FsInfo {
             name: fs.trim_end_matches(':').to_string(),
             hashes: vec!["md5".into()],
@@ -895,7 +945,15 @@ impl RcloneApi for MockRclone {
         self.enter("operations/copyfile")?;
         self.pause().await;
         let (data, t) = self.read_any(src_fs, src_remote, "operations/copyfile")?;
-        self.write_any(dst_fs, dst_remote, &data, t, "operations/copyfile")
+        let t = if self.like_drime && !is_local(dst_fs) {
+            // The server stamps its own time, to the second.
+            let now = Utc::now() + chrono::Duration::seconds(self.inner.lock().unwrap().clock_offset_secs);
+            DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now)
+        } else {
+            t
+        };
+        self.write_any(dst_fs, dst_remote, &data, t, "operations/copyfile")?;
+        self.take_fail_after("operations/copyfile")
     }
 
     async fn movefile(&self, src_fs: &str, src_remote: &str, dst_fs: &str, dst_remote: &str) -> Result<()> {

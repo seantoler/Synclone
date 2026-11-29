@@ -885,6 +885,70 @@ impl Daemon {
                 }
                 Value::Array(out)
             }
+            // What "Attention needed" is about, in plain words (bug 9 of
+            // the alpha.1 trial: the tray said so and nothing more).
+            "attention" => {
+                let names = self.drive_names()?;
+                let name = |id: DriveId| names.get(&id).cloned().unwrap_or_else(|| "a cloud drive".into());
+                let mut items = Vec::new();
+                for d in e.drives()? {
+                    if d.state == DriveState::Connected {
+                        if let Some(why) = &d.attention {
+                            items.push(json!({
+                                "kind": "drive",
+                                "drive_id": d.id,
+                                "title": format!("{} is not syncing", d.display_name),
+                                "text": why,
+                            }));
+                        }
+                    }
+                }
+                for op in e.db.ops(Some("failed"))? {
+                    let what = match op.kind.as_str() {
+                        "reconcile" => "sync",
+                        "hydrate" | "recover" => "download",
+                        "pin" => "save to this device",
+                        "move" => "rename or move",
+                        "empty_trash" => "delete from the cloud",
+                        "list" => "list",
+                        _ => "sync",
+                    };
+                    let shown = if op.path.is_root() {
+                        name(op.drive_id)
+                    } else {
+                        op.path.to_string()
+                    };
+                    items.push(json!({
+                        "kind": "failed",
+                        "id": op.id,
+                        "title": format!("Could not {what} \u{201c}{shown}\u{201d} in {}", name(op.drive_id)),
+                        "text": "Synclone tried several times and stopped. Nothing was deleted. Try again, for example once you are back online.",
+                        "details": op.last_error,
+                    }));
+                }
+                let conflicts = e.db.conflicts(false)?.len();
+                if conflicts > 0 {
+                    items.push(json!({
+                        "kind": "conflicts",
+                        "title": format!("{conflicts} file{} changed in two places", if conflicts == 1 { "" } else { "s" }),
+                        "text": "These files changed on this computer and in the cloud at the same time. Synclone kept both versions. Open Conflicts to see them, and mark each one done when you have checked it.",
+                    }));
+                }
+                for d in e.drives()? {
+                    for i in e.db.unsyncable_items(d.id)? {
+                        items.push(json!({
+                            "kind": "unsyncable",
+                            "title": format!("\u{201c}{}\u{201d} in {} is not synced", i.path, d.display_name),
+                            "text": i.unsyncable,
+                        }));
+                    }
+                }
+                json!({ "items": items })
+            }
+            "attention.retry" => {
+                let id = p.get("id").and_then(Value::as_i64);
+                json!({ "retried": e.db.retry_failed(id)? })
+            }
             "ops" => serde_json::to_value(e.db.ops(None)?)?,
             "shutdown" => {
                 self.shutdown();

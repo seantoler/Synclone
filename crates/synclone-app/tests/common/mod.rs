@@ -34,6 +34,11 @@ impl Drop for D {
 }
 
 pub async fn daemon() -> D {
+    daemon_with(|_| {}).await
+}
+
+/// [`daemon`] with changes to its config (e.g. rclone flags).
+pub async fn daemon_with(change: impl FnOnce(&mut Config)) -> D {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = tempfile::tempdir().unwrap();
@@ -60,6 +65,8 @@ pub async fn daemon() -> D {
             ..Default::default()
         },
     };
+    let mut config = config;
+    change(&mut config);
     let daemon = Daemon::start(config.clone()).await.expect("daemon starts");
     tokio::spawn(daemon.clone().run());
     let client = Client::new(socket);

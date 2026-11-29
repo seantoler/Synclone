@@ -294,6 +294,40 @@ impl H {
         self.prov.disconnect();
     }
 
+    /// A second cloud drive, `name`, on its own fake cloud folder
+    /// (`base/cloud-<name>`). Returns the drive and that folder.
+    pub async fn add_drive(&self, name: &str) -> (Drive, PathBuf) {
+        let cloud = self.base.join(format!("cloud-{name}"));
+        std::fs::create_dir_all(&cloud).unwrap();
+        let remote = format!("cloud{}", name.to_lowercase());
+        let mut p = Map::new();
+        p.insert("remote".into(), Value::String(cloud.display().to_string()));
+        self.rclone
+            .client()
+            .config_create(
+                &remote,
+                "alias",
+                p,
+                &ConfigOpts {
+                    non_interactive: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let d = self.eng.connect_remote(&remote, Some(name)).await.unwrap();
+        (d, cloud)
+    }
+
+    /// Path of `p` inside drive `d`'s folder.
+    pub fn local_in(&self, d: &Drive, p: &str) -> PathBuf {
+        let mut x = self.root.join(&d.display_name);
+        for s in p.split('/').filter(|s| !s.is_empty()) {
+            x.push(s);
+        }
+        x
+    }
+
     /// Path of `p` inside the drive folder.
     pub fn local(&self, p: &str) -> PathBuf {
         let mut x = self.root.join(&self.d.display_name);
