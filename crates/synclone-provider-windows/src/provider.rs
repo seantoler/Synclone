@@ -12,8 +12,8 @@ use cloud_filter::placeholder::{ConvertOptions, UpdateOptions};
 use cloud_filter::placeholder::{PinOptions, PinState, Placeholder};
 use cloud_filter::placeholder_create_info::PlaceholderCreateInfo;
 use cloud_filter::root::{
-    Connection, HydrationType, PopulationType, ProtectionMode, SecurityId, Session, SyncRootId, SyncRootIdBuilder,
-    SyncRootInfo,
+    Connection, HydrationPolicy, HydrationType, PopulationType, ProtectionMode, SecurityId, Session, SyncRootId,
+    SyncRootIdBuilder, SyncRootInfo,
 };
 use synclone_core::db::Db;
 use synclone_core::provider::{DeletedCopy, LocalEntry, NameRules, Provider, ProviderEvent};
@@ -64,11 +64,14 @@ pub(crate) enum PinMark {
     None,
     Pinned,
     Unpinned,
+    Excluded,
 }
 
 impl PinMark {
     pub fn of(a: win::Attr) -> Self {
-        if a.pinned() {
+        if a.excluded() {
+            PinMark::Excluded
+        } else if a.pinned() {
             PinMark::Pinned
         } else if a.unpinned() {
             PinMark::Unpinned
@@ -246,6 +249,7 @@ impl Inner {
         let mark = match state {
             PinState::Pinned => PinMark::Pinned,
             PinState::Unpinned => PinMark::Unpinned,
+            PinState::Excluded => PinMark::Excluded,
             _ => PinMark::None,
         };
         self.pins.lock().unwrap().insert(paths::key(path), mark);
@@ -253,6 +257,84 @@ impl Inner {
         ph.mark_pin(state, PinOptions::default())
             .with_context(|| format!("setting the pin state of {}", path.display()))?;
         Ok(())
+    }
+
+    /// Show `path` (and everything in it) as not synced: a placeholder in
+    /// the excluded state, for which Explorer draws no status icon. An
+    /// ordinary file or folder inside a sync root shows sync arrows for good
+    /// (retest bug 3). Content stays as it is; what cannot be changed now
+    /// (a file open elsewhere) is left and tried again on the next look.
+    pub fn exclude_tree(&self, path: &Path) {
+        let Some(a) = win::attributes(path) else { return };
+        if !a.excluded() {
+            let r = (|| -> Result<()> {
+                if !a.reparse() {
+                    let mut ph = win32_placeholder(path, false)?;
+                    ph.convert_to_placeholder(ConvertOptions::default(), None)?;
+                }
+                self.set_pin(path, PinState::Excluded)
+            })();
+            if let Err(e) = r {
+                tracing::debug!("not marking {} as not synced: {e:#}", path.display());
+            }
+        }
+        if path.is_dir() {
+            for e in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                self.exclude_tree(&e.path());
+            }
+        }
+    }
+
+    /// Undo [`Self::exclude_tree`] for a folder that is a drive again:
+    /// excluded items become ordinary files and folders, which the engine
+    /// then treats as on any reconnect (D-037 item 12).
+    pub fn unexclude_tree(&self, path: &Path) {
+        if path.is_dir() {
+            for e in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                self.unexclude_tree(&e.path());
+            }
+        }
+        if win::attributes(path).map(win::Attr::excluded).unwrap_or(false) {
+            // The pin bits are ordinary file attributes: reverting alone
+            // would keep them, and the next conversion would be excluded
+            // again. Clear the state first.
+            let r = self
+                .set_pin(path, PinState::Unspecified)
+                .and_then(|_| win::revert_if_placeholder(path).map(|_| ()));
+            if let Err(e) = r {
+                tracing::warn!("{e:#}");
+            }
+        }
+    }
+
+    /// Something at the top of the Synclone folder, or inside it, that is
+    /// not in a connected drive (a folder made or dropped there, or a
+    /// disconnected drive's kept files) shows no sync status. Checked a
+    /// moment later, so a drive being added or renamed is not caught.
+    pub fn check_stray_later(self: &Arc<Self>, path: PathBuf) {
+        let inner = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            let top = match paths::place(&inner.root, &path) {
+                Place::TopLevel(f) => f,
+                Place::Inside { folder, .. } => folder,
+                _ => return,
+            };
+            if inner.drive_by_folder(&top).is_none() && path.exists() {
+                inner.exclude_tree(&path);
+            }
+        });
+    }
+
+    /// Everything at the top of the Synclone folder that is not a
+    /// connected drive's folder.
+    pub fn exclude_strays(&self) {
+        for e in std::fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if self.drive_by_folder(&name).is_none() {
+                self.exclude_tree(&e.path());
+            }
+        }
     }
 
     pub fn is_populated_path(&self, path: &Path) -> bool {
@@ -310,6 +392,9 @@ impl WindowsProvider {
                 .with_icon(&cfg.icon)
                 .with_version(VERSION)
                 .with_hydration_type(HydrationType::Full)
+                // No automatic freeing by Windows (Storage Sense): downloads
+                // stay until the user frees them (PLAN.md §1.1, D-038).
+                .with_hydration_policy(flagset::FlagSet::<HydrationPolicy>::default())
                 .with_population_type(PopulationType::Full)
                 .with_protection_mode(ProtectionMode::Personal)
                 .with_allow_pinning(true)
@@ -347,6 +432,7 @@ impl WindowsProvider {
         let conn = Session::new()
             .connect(&root, Filter { inner: inner.clone() })
             .context("connecting to the Synclone folder")?;
+        inner.exclude_strays();
         Ok(Self {
             inner,
             rx: Mutex::new(Some(rx)),
@@ -371,6 +457,15 @@ impl WindowsProvider {
     /// service quits).
     pub fn disconnect(&self) {
         self.conn.lock().unwrap().take();
+    }
+
+    /// Whether the registration lets Windows free files by itself
+    /// (Storage Sense). Synclone never asks for that (D-038).
+    pub fn auto_dehydration_allowed(account: &str) -> Result<bool> {
+        let info = root_id(account)?.info()?;
+        Ok(info
+            .hydration_policy()
+            .contains(HydrationPolicy::AutoDehydrationAllowed))
     }
 
     /// Whether sync root `account` is registered for this user.
@@ -468,7 +563,6 @@ impl WindowsProvider {
         )
         .with_context(|| format!("marking {path} as synced"))?;
         drop(ph);
-        self.inner.set_pin(full, PinState::Pinned)?;
         Ok(fp)
     }
 }
@@ -482,6 +576,11 @@ impl Drop for WindowsProvider {
 impl Provider for WindowsProvider {
     fn register_drive(&self, drive: &Drive) -> Result<()> {
         self.inner.unregistering.lock().unwrap().remove(&drive.id);
+        // A disconnected drive's kept files were shown as not synced.
+        let dir = self.path_of(drive, &RelPath::root());
+        if dir.is_dir() {
+            self.inner.unexclude_tree(&dir);
+        }
         self.inner.ensure_drive_folder(drive)
     }
 
@@ -511,6 +610,11 @@ impl Provider for WindowsProvider {
         // nothing here can reach rclone.
         self.inner.unregistering.lock().unwrap().insert(drive.id);
         let report = crate::uninstall::release_folder(&dir);
+        // Kept files are no longer synced: no sync arrows on them (retest
+        // bug 3). Connecting again undoes this.
+        if dir.is_dir() {
+            self.inner.exclude_tree(&dir);
+        }
         self.inner.unregistering.lock().unwrap().remove(&drive.id);
         for (p, why) in &report.left_alone {
             tracing::warn!(
@@ -614,11 +718,12 @@ impl Provider for WindowsProvider {
                 Ok(())
             }
             LocalState::Downloaded => {
-                // Downloads stay until the user frees them (§1.1, §3.1).
-                // Pinning needs no write access, so it works while the
-                // program that opened the file still has it.
-                if attr.reparse() && !attr.pinned() {
-                    self.inner.set_pin(&full, PinState::Pinned)?;
+                // An ordinary download, not "Always keep on this device":
+                // only the user pins (retest item 5). Opening a file the user
+                // had freed makes it an ordinary download again. Downloads
+                // still stay: Windows may not free them by itself (D-038).
+                if attr.reparse() && attr.unpinned() {
+                    self.inner.set_pin(&full, PinState::Unspecified)?;
                 }
                 // Mark in sync only if the file is still the version the
                 // engine recorded (a write during an upload stays pending).
@@ -727,6 +832,9 @@ impl Provider for WindowsProvider {
         let parent = path.parent().unwrap_or_default();
         self.inner.ensure_dir(drive, &parent)?;
 
+        // An explicit "Always keep" survives a new version; nothing else
+        // pins a download (retest item 5).
+        let mut keep_pinned = win::attributes(&full).map(win::Attr::pinned).unwrap_or(false);
         // Step 1: a dehydrated placeholder describing the new version.
         match win::attributes(&full) {
             None => {
@@ -751,6 +859,7 @@ impl Provider for WindowsProvider {
                 if a.pinned() || a.unpinned() {
                     self.inner.set_pin(&full, PinState::Unspecified)?;
                 }
+                keep_pinned = a.pinned();
                 check("before replacing it")?;
                 // Exclusive: fails, rather than dropping content, while any
                 // other program has the file open.
@@ -776,7 +885,11 @@ impl Provider for WindowsProvider {
                         // copy first): Windows will not drop edited content.
                         // Write the new version into the same file instead.
                         drop(ph);
-                        return self.replace_in_place(drive, path, &full, staged, mtime, expected);
+                        let fp = self.replace_in_place(drive, path, &full, staged, mtime, expected)?;
+                        if keep_pinned {
+                            self.inner.set_pin(&full, PinState::Pinned)?;
+                        }
+                        return Ok(fp);
                     }
                     Err(e) => return Err(anyhow!(e).context(format!("replacing {path}"))),
                 }
@@ -794,7 +907,9 @@ impl Provider for WindowsProvider {
         let r = Placeholder::open(&full).and_then(|mut ph| ph.hydrate(..));
         self.inner.staged.lock().unwrap().remove(&key);
         r.with_context(|| format!("writing the downloaded {path}"))?;
-        self.inner.set_pin(&full, PinState::Pinned)?;
+        if keep_pinned {
+            self.inner.set_pin(&full, PinState::Pinned)?;
+        }
         let m = std::fs::symlink_metadata(&full)?;
         Ok(paths::fingerprint(&m))
     }
@@ -899,6 +1014,11 @@ impl Provider for WindowsProvider {
             Err(e) if e.code() == windows::Win32::Foundation::ERROR_SHARING_VIOLATION.to_hresult() => Ok(()),
             Err(e) => Err(anyhow!(e).context(format!("marking {path} as synced"))),
         }
+    }
+
+    fn mark_excluded(&self, drive: &Drive, path: &RelPath) -> Result<()> {
+        self.inner.exclude_tree(&self.path_of(drive, path));
+        Ok(())
     }
 
     fn mark_dir_synced(&self, drive: &Drive, path: &RelPath) -> Result<()> {
@@ -1043,8 +1163,7 @@ fn mark_synced(
         ph.convert_to_placeholder(opts, None)
             .with_context(|| format!("marking {path} as synced"))?;
         drop(ph);
-        inner.set_pin(full, PinState::Pinned)?;
-        tracing::debug!("{path} converted and pinned: {:?}", win::attributes(full));
+        tracing::debug!("{path} converted: {:?}", win::attributes(full));
     } else {
         ph.update(UpdateOptions::default().blob(&blob).mark_in_sync(), None)
             .with_context(|| format!("marking {path} as synced"))?;

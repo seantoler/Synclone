@@ -11,6 +11,7 @@ publish = false
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
 cloud-filter = "0.1.0"
+flagset = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 synclone-core.workspace = true

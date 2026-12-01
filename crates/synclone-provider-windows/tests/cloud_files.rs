@@ -63,7 +63,8 @@ async fn browsing_shows_placeholders_that_take_no_space() {
 }
 
 /// Opening a placeholder downloads it (streamed from rclone), and the
-/// download stays: pinned, recorded as downloaded, in sync.
+/// download stays: recorded as downloaded, in sync, an ordinary download
+/// (not pinned: only the user pins, retest item 5; D-038).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn opening_a_placeholder_downloads_it_and_it_stays() {
     require_cloud_files!();
@@ -83,7 +84,11 @@ async fn opening_a_placeholder_downloads_it_and_it_stays() {
         h.item("docs/report.txt").map(|i| i.local_state) == Some(LocalState::Downloaded)
     })
     .await;
-    wait_for("pinned so it stays", 10, || is_pinned(&p)).await;
+    wait_for("shown as downloaded and in sync", 10, || {
+        explorer_icon(&p) == Icon::Tick
+    })
+    .await;
+    assert!(!is_pinned(&p));
     let it = h.item("docs/report.txt").unwrap();
     assert!(it.synced.is_some() && !it.dirty);
     // Nothing was uploaded back.
@@ -159,7 +164,10 @@ async fn new_and_edited_files_upload() {
             && h.cloud_file("new folder/inner.txt").as_deref() == Some(b"deep".as_slice())
     })
     .await;
-    wait_for("marked synced", 10, || is_pinned(&h.local("notes.txt"))).await;
+    wait_for("marked synced", 10, || {
+        explorer_icon(&h.local("notes.txt")) == Icon::Tick
+    })
+    .await;
     ps(&format!(
         "[IO.File]::AppendAllText({}, ' and two')",
         q(&h.local("notes.txt"))
@@ -321,7 +329,9 @@ async fn cloud_changes_update_placeholders_and_downloads() {
         std::fs::read(h.local("dl.txt")).ok().as_deref() == Some(b"version two, longer".as_slice())
     })
     .await;
-    assert!(is_pinned(&h.local("dl.txt")));
+    // Still an ordinary download, shown in sync (retest item 5).
+    assert!(!is_pinned(&h.local("dl.txt")));
+    wait_for("in sync", 10, || explorer_icon(&h.local("dl.txt")) == Icon::Tick).await;
     assert_eq!(read(&h.local("ph.txt")), "a good deal larger now");
 }
 

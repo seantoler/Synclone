@@ -438,11 +438,14 @@ impl SyncFilter for Filter {
         }
     }
 
-    fn dehydrate(&self, req: Request, ticket: ticket::Dehydrate, _info: info::Dehydrate) -> CResult<()> {
-        // Downloads stay until the user frees them: only a file the user
-        // marked "Free up space" may lose its content.
+    fn dehydrate(&self, req: Request, ticket: ticket::Dehydrate, info: info::Dehydrate) -> CResult<()> {
+        // Downloads stay until the user frees them, pinned or not (D-038):
+        // Windows' own reasons (Storage Sense: low space, not used lately,
+        // an OS upgrade) are always refused, and another program's request
+        // only for a file the user marked "Free up space".
         let path = req.path();
-        if win::attributes(&path).map(|a| a.unpinned()).unwrap_or(false) {
+        let by_user = info.reason() == Some(info::DehydrationReason::UserManually);
+        if by_user && win::attributes(&path).map(|a| a.unpinned()).unwrap_or(false) {
             ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
         } else {
             Err(CloudErrorKind::DehydrationDisallowed)
@@ -466,15 +469,20 @@ impl SyncFilter for Filter {
         };
         for path in paths {
             match paths::place(&inner.root, &path) {
-                Place::TopLevel(f) => {
-                    if let Some(d) = inner.drive_by_folder(&f) {
+                Place::TopLevel(f) => match inner.drive_by_folder(&f) {
+                    Some(d) => {
                         if !path.exists() {
                             self.check_drive_folder_later(path, d.id);
                         }
                     }
-                }
+                    // Not a drive: no sync status for it (retest bug 3).
+                    None => inner.check_stray_later(path),
+                },
                 Place::Inside { .. } => {
-                    let Some((d, rel)) = inner.locate(&path) else { continue };
+                    let Some((d, rel)) = inner.locate(&path) else {
+                        inner.check_stray_later(path);
+                        continue;
+                    };
                     if inner.is_unregistering(d.id) {
                         continue;
                     }

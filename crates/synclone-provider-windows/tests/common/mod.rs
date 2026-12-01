@@ -410,3 +410,45 @@ pub async fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// The status icon Explorer draws for `p`: the Shell's
+/// `System.StorageProviderState` ("property for the cloud file state icon",
+/// propkey.h), read from another process as Explorer does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    /// No status icon at all.
+    None,
+    /// The cloud: available when online.
+    Cloud,
+    /// Outlined green tick: available on this device.
+    Tick,
+    /// Solid green tick: always keep on this device.
+    Pinned,
+    /// Sync arrows (pending upload, download, transferring).
+    Syncing,
+    Error,
+    Other(u32),
+}
+
+pub fn explorer_icon(p: &Path) -> Icon {
+    // The Shell wants backslashes throughout.
+    let p = PathBuf::from(p.display().to_string().replace('/', "\\"));
+    let p = p.as_path();
+    let parent = p.parent().unwrap();
+    let name = p.file_name().unwrap().to_string_lossy().to_string();
+    let v = ps(&format!(
+        "$sh = New-Object -ComObject Shell.Application; $f = $sh.NameSpace({}); $i = $f.ParseName('{}'); \
+         $i.ExtendedProperty('System.StorageProviderState')",
+        q(parent),
+        name.replace('\'', "''")
+    ));
+    match v.trim() {
+        "" | "0" => Icon::None,
+        "1" => Icon::Cloud,
+        "2" => Icon::Tick,
+        "3" => Icon::Pinned,
+        "4" | "5" | "6" => Icon::Syncing,
+        "7" => Icon::Error,
+        other => Icon::Other(other.parse().unwrap_or(u32::MAX)),
+    }
+}
