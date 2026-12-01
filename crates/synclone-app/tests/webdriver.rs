@@ -28,8 +28,8 @@ fn tool(var: &str, default: &str) -> PathBuf {
         .unwrap_or_else(|| repo().join(default))
 }
 
-/// tauri-driver, killed when dropped.
-struct Driver(Child);
+/// tauri-driver, killed when dropped, and the port it serves.
+struct Driver(Child, u16);
 impl Drop for Driver {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -45,12 +45,24 @@ fn enabled() -> bool {
     true
 }
 
+/// A port nothing uses. Windows reserves ranges for Hyper-V that can
+/// include tauri-driver's defaults (4444, 4445), so they are not assumed.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 fn start_driver(d: &D) -> Driver {
     let td = tool("TAURI_DRIVER", "target/tools/bin/tauri-driver.exe");
     let ed = tool("MSEDGEDRIVER", "target/tools/edgedriver/msedgedriver.exe");
     assert!(td.exists(), "tauri-driver missing at {}", td.display());
     assert!(ed.exists(), "msedgedriver missing at {}", ed.display());
+    let (port, native) = (free_port(), free_port());
     let child = Command::new(td)
+        .args(["--port", &port.to_string(), "--native-port", &native.to_string()])
         .arg("--native-driver")
         .arg(ed)
         // The app finds this test's daemon, and never starts one of its own.
@@ -66,14 +78,14 @@ fn start_driver(d: &D) -> Driver {
         .spawn()
         .expect("tauri-driver starts");
     let t = Instant::now();
-    while std::net::TcpStream::connect("127.0.0.1:4444").is_err() {
-        assert!(t.elapsed() < Duration::from_secs(20), "tauri-driver listens");
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(t.elapsed() < Duration::from_secs(20), "tauri-driver listens on {port}");
         std::thread::sleep(Duration::from_millis(100));
     }
-    Driver(child)
+    Driver(child, port)
 }
 
-async fn session(page: &str) -> Wd {
+async fn session(driver: &Driver, page: &str) -> Wd {
     let app = PathBuf::from(env!("CARGO_BIN_EXE_Synclone"));
     let mut caps = serde_json::Map::new();
     caps.insert("browserName".into(), json!("wry"));
@@ -84,7 +96,7 @@ async fn session(page: &str) -> Wd {
     );
     ClientBuilder::native()
         .capabilities(caps)
-        .connect("http://127.0.0.1:4444")
+        .connect(&format!("http://127.0.0.1:{}", driver.1))
         .await
         .expect("WebDriver session")
 }
@@ -141,7 +153,7 @@ async fn wizard_and_trash_windows_through_webdriver() {
         return;
     }
     let d = daemon().await;
-    let _driver = start_driver(&d);
+    let driver = start_driver(&d);
 
     // ---- Wizard, "Just one folder" (D-034): sign in, open Work, then
     // Projects in the folder list, and connect only that folder.
@@ -154,7 +166,7 @@ async fn wizard_and_trash_windows_through_webdriver() {
         std::fs::create_dir_all(cloud2.join(p).parent().unwrap()).unwrap();
         std::fs::write(cloud2.join(p), data).unwrap();
     }
-    let c = session("wizard").await;
+    let c = session(&driver, "wizard").await;
     click(&c, "#other-tile").await;
     type_into(&c, "#search", "alias").await;
     click(&c, "button[data-type='alias']").await;
@@ -249,7 +261,7 @@ async fn wizard_and_trash_windows_through_webdriver() {
     // ---- Wizard: add a "local" cloud (an rclone alias onto a folder).
     std::fs::write(d.cloud().join("hello.txt"), b"hello").unwrap();
     std::fs::write(d.cloud().join("old.txt"), b"old").unwrap();
-    let c = session("wizard").await;
+    let c = session(&driver, "wizard").await;
     wait_visible(&c, "#other-tile", 15).await;
     shot(&c, "1-wizard-pick").await;
     click(&c, "#other-tile").await;
@@ -299,7 +311,7 @@ async fn wizard_and_trash_windows_through_webdriver() {
             == 1
     })
     .await;
-    let c = session("trash").await;
+    let c = session(&driver, "trash").await;
     click(&c, "#rows input[type=checkbox]").await;
     click(&c, "#restore").await;
     wait_for("restored", 20, || async { stub.exists() }).await;
@@ -343,6 +355,101 @@ async fn wizard_and_trash_windows_through_webdriver() {
     c.close().await.unwrap();
 }
 
+/// Retest bug 1 (alpha.1, 1 Dec): "Open Conflicts" opened a blank white
+/// window, and closing it froze the whole app. Windows were built inside
+/// a synchronous command (and the tray's menu handler), which deadlocks
+/// WebView2. One conflict is ordinary; the other's copy was deleted.
+/// Run alone: `cargo test -p synclone-app --test webdriver conflicts_window -- --test-threads 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicts_window_opens_shows_its_list_and_closes() {
+    if !enabled() || std::env::var("SYNCLONE_WEBDRIVER_CONFLICTS").as_deref() != Ok("1") {
+        return;
+    }
+    let d = daemon().await;
+    std::fs::write(d.cloud().join("notes.txt"), b"cloud").unwrap();
+    std::fs::write(d.cloud().join("gone.txt"), b"cloud").unwrap();
+    let added = d
+        .client
+        .add_drive(
+            json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let id = added["id"].as_i64().unwrap();
+    let folder = PathBuf::from(added["folder"].as_str().unwrap());
+    d.client.ui_call("sync", json!({})).await.unwrap();
+    // An ordinary conflict: both versions are here.
+    let copy = "notes (conflict - PC 2026-12-01 10.00).txt";
+    std::fs::write(folder.join(copy), b"mine").unwrap();
+    std::fs::write(d.cloud().join(copy), b"mine").unwrap();
+    let rel = |p: &str| synclone_core::RelPath::new(p).unwrap();
+    let db = &d.daemon.engine.db;
+    db.insert_conflict(id, &rel("notes.txt"), &rel(copy)).unwrap();
+    // One whose copy no longer exists anywhere.
+    db.insert_conflict(id, &rel("gone.txt"), &rel("gone (conflict - PC 2026-12-01 10.00).txt"))
+        .unwrap();
+
+    let driver = start_driver(&d);
+    let c = session(&driver, "attention").await;
+    click(&c, "section[data-kind='conflicts'] button").await;
+    let main = c.window().await.unwrap();
+    let t = Instant::now();
+    let conflicts = loop {
+        let hs = tokio::time::timeout(Duration::from_secs(10), c.windows())
+            .await
+            .expect("the app answers while the window opens")
+            .unwrap();
+        if let Some(h) = hs.into_iter().find(|h| *h != main) {
+            break h;
+        }
+        assert!(t.elapsed() < Duration::from_secs(15), "no Conflicts window opened");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    c.switch_to_window(conflicts).await.unwrap();
+    wait_visible(&c, "#rows tr", 15).await;
+    let text = c.find(Locator::Css("#rows")).await.unwrap().text().await.unwrap();
+    assert!(text.contains("notes.txt"), "{text}");
+    shot(&c, "conflicts").await;
+    // Closed through Tauri, as the title bar's X does (a page's
+    // `window.close()` would close only the web content).
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        c.execute("window.__TAURI__.core.invoke('close_self')", vec![]),
+    )
+    .await;
+    c.switch_to_window(main).await.unwrap();
+    let t = Instant::now();
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(10), c.windows())
+            .await
+            .expect("the app still answers after the Conflicts window closed")
+            .unwrap()
+            .len();
+        if n == 1 {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "the Conflicts window did not close"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Still alive: the attention window reloads and answers.
+    let alive = tokio::time::timeout(Duration::from_secs(10), c.execute("return document.title", vec![]))
+        .await
+        .expect("the app froze")
+        .unwrap();
+    assert_eq!(alive, json!("What needs attention"));
+    // And it opens again.
+    click(&c, "section[data-kind='conflicts'] button").await;
+    wait_for("the Conflicts window again", 15, || async {
+        c.windows().await.map(|w| w.len() == 2).unwrap_or(false)
+    })
+    .await;
+    c.close().await.unwrap();
+}
+
 /// Bug 8 of the alpha.1 trial: "the Trash window's delete button seemed to
 /// need two presses". Run alone (tauri-driver serves one port):
 /// `cargo test -p synclone-app --test webdriver trash_empty -- --test-threads 1`.
@@ -379,8 +486,8 @@ async fn trash_empty_asks_once_and_shows_what_it_does() {
             == 14
     })
     .await;
-    let _driver = start_driver(&d);
-    let c = session("trash").await;
+    let driver = start_driver(&d);
+    let c = session(&driver, "trash").await;
     wait_visible(&c, "#rows tr", 15).await;
     // Where things are on screen: the user scrolled down to reach the button.
     let view = |css: &'static str| {

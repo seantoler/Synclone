@@ -6,6 +6,7 @@
 //! - `ops`: the durable op journal runner.
 
 pub mod cloud;
+mod conflicts;
 pub mod drives;
 pub mod hot;
 pub mod index;

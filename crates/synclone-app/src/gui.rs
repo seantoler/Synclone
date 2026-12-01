@@ -135,7 +135,19 @@ fn page_arg(args: impl Iterator<Item = String>) -> Option<String> {
 }
 
 /// Show one window per page, reusing it if it is open.
+///
+/// Never built on the calling thread: callers are the tray's menu handler
+/// and window commands, and building a WebView2 window inside an event
+/// handler or a synchronous command deadlocks on Windows (Tauri's own
+/// warning on `WebviewWindowBuilder::build`). That was retest bug 1: a
+/// blank Conflicts window, and the whole app frozen once it was closed.
 fn open_page(app: &AppHandle, page: &str, query: Option<&str>) {
+    let (app, page, query) = (app.clone(), page.to_string(), query.map(str::to_string));
+    tauri::async_runtime::spawn_blocking(move || open_page_now(&app, &page, query.as_deref()));
+}
+
+/// [`open_page`] on the current thread; only ever off the main thread.
+fn open_page_now(app: &AppHandle, page: &str, query: Option<&str>) {
     let (title, w, h) = match page {
         "wizard" => ("Add cloud storage", 640.0, 600.0),
         "trash" => ("Trash", 760.0, 520.0),
@@ -451,13 +463,14 @@ fn autostart_set(app: AppHandle, on: bool) -> Result<bool, String> {
     al.is_enabled().map_err(|e| e.to_string())
 }
 
+// Async, so neither runs on the main thread inside WebView2's callback.
 #[tauri::command]
-fn open_window(app: AppHandle, page: String) {
+async fn open_window(app: AppHandle, page: String) {
     open_page(&app, &page, None);
 }
 
 #[tauri::command]
-fn close_self(window: WebviewWindow) {
+async fn close_self(window: WebviewWindow) {
     let _ = window.close();
 }
 

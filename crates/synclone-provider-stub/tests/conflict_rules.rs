@@ -263,3 +263,84 @@ async fn rule_11_poll_first_also_keeps_remote_name() {
     assert_eq!(h.status("local-name.txt"), LocalStatus::Absent);
     assert_eq!(h.mock.store(FS).files.len(), 1);
 }
+
+/// Make one conflict at `name` (downloaded, then changed on both sides).
+async fn make_conflict(h: &H, name: &str) -> String {
+    h.put(name, b"base");
+    h.sync().await;
+    h.open(name).await;
+    h.put(name, b"cloud version");
+    h.write_local(name, b"my version");
+    h.sync().await;
+    let stem = name.split('.').next().unwrap();
+    let copies: Vec<String> = h
+        .conflict_copies("")
+        .into_iter()
+        .filter(|c| c.starts_with(&format!("{stem} (conflict - ")))
+        .collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    copies[0].clone()
+}
+
+fn open_conflicts(h: &H) -> Vec<String> {
+    h.eng
+        .open_conflicts()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.path.to_string())
+        .collect()
+}
+
+/// Retest bug 2 (1 Dec): deleting the conflict copy (it went to Synclone
+/// Trash) left the tray's "Conflicts (1)". Deleting either file of a
+/// conflict resolves it, and restoring it afterwards does not reopen it.
+#[tokio::test]
+async fn deleting_either_file_of_a_conflict_resolves_it() {
+    let h = harness().await;
+    let copy_a = make_conflict(&h, "a.txt").await;
+    make_conflict(&h, "b.txt").await;
+    assert_eq!(open_conflicts(&h), vec!["a.txt", "b.txt"]);
+
+    // The copy of a.txt goes to Synclone's Trash.
+    std::fs::remove_file(h.local(&copy_a)).unwrap();
+    h.sync().await;
+    assert_eq!(h.eng.trash_list().unwrap().len(), 1);
+    assert_eq!(open_conflicts(&h), vec!["b.txt"]);
+    // Restored: it is back, and the conflict stays resolved.
+    let t = h.eng.trash_list().unwrap()[0].id;
+    h.eng.restore_trash(t, None).unwrap();
+    h.sync().await;
+    assert!(h.status(&copy_a) != LocalStatus::Absent);
+    assert_eq!(open_conflicts(&h), vec!["b.txt"]);
+
+    // The original of b.txt (the cloud's version) is deleted instead.
+    std::fs::remove_file(h.local("b.txt")).unwrap();
+    h.sync().await;
+    assert!(open_conflicts(&h).is_empty());
+    // Nothing came back by itself, and no new copy was made.
+    assert_eq!(h.conflict_copies("").len(), 2);
+}
+
+/// Retest bug 2: a conflict whose files no longer exist (deleted in the
+/// cloud, or the trash emptied) clears by itself.
+#[tokio::test]
+async fn a_conflict_whose_file_is_gone_clears_by_itself() {
+    let h = harness().await;
+    let copy = make_conflict(&h, "c.txt").await;
+    assert_eq!(open_conflicts(&h), vec!["c.txt"]);
+    // Deleted in the cloud: rule 6 removes the local copy as well.
+    h.mock.remove(FS, &copy);
+    h.sync().await;
+    assert_eq!(h.status(&copy), LocalStatus::Absent);
+    assert!(open_conflicts(&h).is_empty());
+
+    // Deleted here, then the trash emptied.
+    let copy = make_conflict(&h, "d.txt").await;
+    std::fs::remove_file(h.local(&copy)).unwrap();
+    h.sync().await;
+    h.eng.request_empty_trash().unwrap();
+    h.eng.run_until_idle(true, 50).await.unwrap();
+    assert!(h.remote(&copy).is_none());
+    assert!(open_conflicts(&h).is_empty());
+    assert!(h.eng.db.conflicts(true).unwrap().iter().all(|c| c.resolved));
+}

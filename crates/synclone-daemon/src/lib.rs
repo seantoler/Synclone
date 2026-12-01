@@ -476,7 +476,7 @@ impl Daemon {
                 let drives = e.drives()?;
                 let pending = e.db.ops(Some("pending"))?.len();
                 let failed = e.db.ops(Some("failed"))?.len();
-                let conflicts = e.db.conflicts(false)?.len();
+                let conflicts = e.open_conflicts()?.len();
                 let mut unsyncable = 0;
                 for d in &drives {
                     unsyncable += e.db.unsyncable_items(d.id)?.len();
@@ -834,7 +834,12 @@ impl Daemon {
             "conflicts.list" => {
                 let all = p.get("all").and_then(Value::as_bool).unwrap_or(false);
                 let mut out = Vec::new();
-                for c in e.db.conflicts(all)? {
+                let list = if all {
+                    e.db.conflicts(true)?
+                } else {
+                    e.open_conflicts()?
+                };
+                for c in list {
                     let d = e.drive(c.drive_id).ok();
                     let mut v = serde_json::to_value(&c)?;
                     v["drive"] = json!(d.as_ref().map(|d| d.display_name.clone()));
@@ -906,7 +911,7 @@ impl Daemon {
                         "details": op.last_error,
                     }));
                 }
-                let conflicts = e.db.conflicts(false)?.len();
+                let conflicts = e.open_conflicts()?.len();
                 if conflicts > 0 {
                     items.push(json!({
                         "kind": "conflicts",
