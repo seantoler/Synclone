@@ -591,6 +591,22 @@ async fn the_synclone_folder_is_chosen_on_first_run_only() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("busy")).unwrap();
     std::fs::write(base.join("busy/x.txt"), b"x").unwrap();
+    // GitHub's Windows runners build on a ReFS drive (a Dev Drive). The
+    // owner's rule is NTFS only, so there the refusal is the file system's.
+    let probe = c
+        .ui_call("location.check", json!({"path": base.join("new")}))
+        .await
+        .unwrap();
+    if probe["ok"] == false {
+        let why = probe["reason"].as_str().unwrap();
+        assert!(
+            why.contains("Cloud files work only on drives formatted as NTFS"),
+            "{probe}"
+        );
+        eprintln!("NOTE: the build folder is not on NTFS ({why}); the rest needs an NTFS drive");
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
     let r = c
         .ui_call("location.set", json!({"path": base.join("busy")}))
         .await

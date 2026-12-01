@@ -340,6 +340,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let fresh = base.join("Synclone");
+        let f = facts(&fresh, None);
+        if !f.file_system.eq_ignore_ascii_case("NTFS") {
+            // GitHub's Windows runners build on a ReFS Dev Drive.
+            assert!(check(&fresh, None).unwrap_err().contains("formatted as"), "{f:?}");
+            eprintln!("NOTE: {} is {}; the rest needs an NTFS drive", f.drive, f.file_system);
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
         assert_eq!(check(&fresh, None), Ok(normalize(&fresh)));
         std::fs::create_dir_all(&fresh).unwrap();
         assert!(check(&fresh, None).is_ok(), "an empty folder is fine");

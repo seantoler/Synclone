@@ -397,3 +397,5 @@ The owner ran the 13-step retest in the clean Windows account with OneDrive and 
   - layer 3 (`starting_on_a_newly_chosen_folder_moves_the_registration`).
 
 **Test tooling:** this PC now reserves TCP 4400–4499 for Hyper-V, which covers tauri-driver's default ports 4444 and 4445. The WebDriver tests therefore pick free ports. `--open=<page>?<query>` opens a window with a query, as the tray does for Disconnect.
+
+Found by CI: GitHub's `windows-latest` runner builds on a D: drive formatted **ReFS** (a Dev Drive), and the whole layer 3 suite passes there. So the Cloud Files API works on ReFS too, at least on that Windows Server image. The owner's rule is NTFS only, and the check keeps it: ReFS is refused with the file-system reason. The two location tests that need an NTFS folder say so and stop early on such a drive; the reason itself is still asserted. Allowing ReFS would be a one-line change if the owner wants it.
