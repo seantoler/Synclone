@@ -694,7 +694,7 @@ impl Engine {
                 it.local_state = LocalState::Downloaded;
                 self.db.upsert_item(&it)?;
                 self.provider.mark_dir_synced(d, p)?;
-                // Files already inside were queued by their own events/scan.
+                self.queue_local_children(d, p)?;
                 Ok(Outcome::Done)
             }
             (None, LocalStatus::Dir, Some(r)) => {
@@ -706,6 +706,7 @@ impl Engine {
                 it.local_state = LocalState::Downloaded;
                 self.db.upsert_item(&it)?;
                 self.provider.mark_dir_synced(d, p)?;
+                self.queue_local_children(d, p)?;
                 Ok(Outcome::Done)
             }
             (None, _, Some(r)) => {
@@ -779,6 +780,27 @@ impl Engine {
             }
             (Some(_), LocalStatus::File(_), None) => Ok(Outcome::Done),
         }
+    }
+
+    /// A folder new to the drive may have arrived whole (moved in from
+    /// elsewhere on the disk: one rename, no event for what is inside), so
+    /// queue what it holds; each subfolder does the same in turn.
+    fn queue_local_children(&self, d: &Drive, p: &RelPath) -> Result<()> {
+        for e in std::fs::read_dir(self.provider.content_path(d, p))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = e.file_name().to_string_lossy().to_string();
+            if self.ignore.is_ignored(&name) {
+                continue;
+            }
+            let child = p.join(&name);
+            if self.db.item(d.id, &child)?.is_none() {
+                self.enqueue_reconcile(d.id, &child, 0)?;
+            }
+        }
+        Ok(())
     }
 
     fn defer(&self, why: &str) -> Outcome {

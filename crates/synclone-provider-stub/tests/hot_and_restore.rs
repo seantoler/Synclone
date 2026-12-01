@@ -445,3 +445,75 @@ async fn a_file_restored_in_the_cloud_in_a_kept_folder_comes_back_downloaded() {
         h.status("kept/song.mp3")
     );
 }
+
+/// Retest bug 4 (1 Dec): on Drime, a downloaded file deleted and then
+/// restored on the website downloaded itself again. The open folder's
+/// listing saw it vanish, but a downloaded file waits for the full poll
+/// before counting as deleted (D-031), and the restore came first. It must
+/// come back as a placeholder, as it does when the delete was seen.
+#[tokio::test]
+async fn a_download_restored_before_the_full_poll_comes_back_as_a_placeholder() {
+    for restamped in [false, true] {
+        let h = harness().await;
+        h.put("docs/dl.txt", b"downloaded");
+        h.sync().await;
+        h.open("docs/dl.txt").await;
+        h.stub.set_open_folders(vec![(h.d.id, rp("docs"))]);
+        let id = h.mock.id_of(FS, "docs/dl.txt").unwrap();
+        h.clock.advance(31_000);
+        h.eng.poll_hot(h.d.id).await.unwrap();
+        // Deleted on the website; the open folder's listing sees it go.
+        h.mock.remove(FS, "docs/dl.txt");
+        h.clock.advance(31_000);
+        h.eng.poll_hot(h.d.id).await.unwrap();
+        h.eng.run_until_idle(false, 50).await.unwrap();
+        // Restored before any full poll: same ID (Drime may stamp a new time).
+        h.mock.restore_with_id(FS, "docs/dl.txt", b"downloaded", &id);
+        if !restamped {
+            let t = h.item("docs/dl.txt").unwrap().synced.unwrap().mtime_ns.unwrap();
+            h.mock.set_mtime(FS, "docs/dl.txt", t);
+        }
+        h.clock.advance(31_000);
+        h.eng.poll_hot(h.d.id).await.unwrap();
+        h.eng.run_until_idle(false, 50).await.unwrap();
+        assert!(
+            h.is_placeholder("docs/dl.txt"),
+            "restamped {restamped}: back as a placeholder, not downloaded ({:?})",
+            h.status("docs/dl.txt")
+        );
+        assert_eq!(
+            h.recycled(),
+            vec![b"downloaded".to_vec()],
+            "the local copy went to the Recycle Bin"
+        );
+        assert_eq!(h.remote("docs/dl.txt").unwrap(), b"downloaded");
+    }
+}
+
+/// Retest bug 4, inside a folder kept with "Always keep on this device":
+/// restored before the full poll, it comes back downloaded.
+#[tokio::test]
+async fn a_download_restored_before_the_full_poll_in_a_kept_folder_stays_downloaded() {
+    let h = harness().await;
+    h.put("kept/song.mp3", b"song");
+    h.sync().await;
+    h.eng.pin(h.d.id, &rp("kept"), true).await.unwrap();
+    h.eng.run_until_idle(true, 50).await.unwrap();
+    h.stub.set_open_folders(vec![(h.d.id, rp("kept"))]);
+    let id = h.mock.id_of(FS, "kept/song.mp3").unwrap();
+    h.clock.advance(31_000);
+    h.eng.poll_hot(h.d.id).await.unwrap();
+    h.mock.remove(FS, "kept/song.mp3");
+    h.clock.advance(31_000);
+    h.eng.poll_hot(h.d.id).await.unwrap();
+    h.mock.restore_with_id(FS, "kept/song.mp3", b"song", &id);
+    h.clock.advance(31_000);
+    h.eng.poll_hot(h.d.id).await.unwrap();
+    h.eng.run_until_idle(true, 50).await.unwrap();
+    assert_eq!(
+        h.read_local("kept/song.mp3").as_deref(),
+        Some(&b"song"[..]),
+        "{:?}",
+        h.status("kept/song.mp3")
+    );
+}
