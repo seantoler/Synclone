@@ -1,8 +1,28 @@
 # Progress
 
-_Last updated: 2026-11-29 (Windows 11 PC session; the alpha.1 trial fixes, branch `alpha1-trial-fixes`)._
+_Last updated: 2026-12-01 (Windows 11 PC session; the alpha.1 retest fixes, branch `alpha1-retest-fixes`)._
 
-## Current work: fixing what the 0.1.0-alpha.1 clean-account trial found
+## Current work: the last fixes before the 0.1.0-alpha.1 pre-release (D-038)
+
+The owner's 13-step retest of the fixed alpha.1 (clean Windows account, OneDrive and Drime limited to `_synclone-test`) passed at its core. These are the last fixes; nothing is published, the version stays `0.1.0-alpha.1`, and no tag exists.
+
+- [x] Bugs 1–4 reproduced in tests that fail on the old code, then fixed: the Conflicts window deadlock, conflicts that never cleared, status icons (folders without icons, sync arrows on things in no cloud, a folder moved in waiting for the scan), and a restore made before the full poll downloading the file again. Drime's stuck arrows after a conflict were **not** reproduced; the scan now repairs in-sync marks every minute.
+- [x] The owner's decisions 5–8: ordinary downloads (no automatic pin; Storage Sense still cannot free them), Quit asks first, Disconnect shows progress, the Synclone folder chosen on first run.
+- [x] `docs/MANUAL_CHECKLIST.md`: items 1, 6, 10, 11, 13 updated; items 22–25 added (folder location, items in no cloud, restore on the website, Storage Sense). HUMAN_TODO 6 has the short retest list.
+- [ ] Rebuild with the "Windows release" workflow and the owner's retest (HUMAN_TODO 6).
+
+Recorded local run (2026-12-01): `cargo fmt --check` and `cargo clippy --workspace --all-targets -D warnings` clean; `cargo test --workspace` 197 passed, 0 failed; WebDriver, all four tests (`SYNCLONE_WEBDRIVER=1` with `_TRASH`, `_CONFLICTS`, `_QUIT`): pass; the new layer 3 file three times in a row: pass.
+
+New tests from this session:
+
+| Where | Tests |
+|---|---|
+| layer 3, real sync root (`alpha1_retest.rs`) | 7: ordinary downloads, downloads stay without pins (another program's dehydrate refused, also with Synclone stopped), folder icons after upload and free, items in no cloud, a folder moved in, a Drime-like conflict, the folder location moving the registration |
+| engine, stub + mock | conflicts resolve (`conflict_rules.rs`, 2), restored before the full poll (`hot_and_restore.rs`, 2), a folder that arrives whole (`engine_behaviour.rs`) |
+| app | WebDriver: Conflicts window (bug 1), Quit and Disconnect, the wizard's folder step; UI layer: the folder chosen on first run only |
+| Windows unit | `location`: every refusal reason, and facts read from this PC |
+
+## Before: fixing what the 0.1.0-alpha.1 clean-account trial found
 
 The owner tested the alpha.1 installer (built by a manual run of the "Windows release" workflow, with the Google client) in a new Windows account with real OneDrive and Drime accounts. It was not fit to publish; nothing was published and no tag exists. The version stays `0.1.0-alpha.1`. Causes, fixes and the owner's new rules are in D-037.
 
@@ -112,11 +132,15 @@ The Windows kill-and-restart test was also checked the other way round: with the
 - [ ] Start at login from the installed copy is in the checklist; not automated (needs the tray window).
 
 ## Next
-1. Human: rebuild 0.1.0-alpha.1 with the "Windows release" workflow (manual run, no tag) and retest in a new account (HUMAN_TODO 6). If anything is still wrong, export the logs (HUMAN_TODO 7).
+1. Human: rebuild 0.1.0-alpha.1 with the "Windows release" workflow (manual run, no tag) and retest in a new account with the short list in HUMAN_TODO 6. If anything is still wrong, export the logs (HUMAN_TODO 7).
 2. Fix whatever the retest finds; then the tag and the draft release.
 3. Phase 6 on the MacBook (not before the owner says so): spikes (App Group socket from a sandboxed extension; `.appex` in the Tauri bundle), then the File Provider shim. The tray app's code is cross-platform Tauri already. The daemon picks the stub provider on macOS until the native one exists (`SYNCLONE_PROVIDER`).
 
 ## Known gaps / failures
+- **Not reproduced:** Drime's file and conflict copy staying on sync arrows after the conflict test (retest bug 3). The Drime-like test ends in sync; the scan's repair (every minute) is the safety net. Checklist item 10.9 covers it.
+- The Conflicts window's tray path is not driven by a test (WebDriver cannot click the tray); it now goes through the same off-main-thread code as "Open Conflicts", which is tested.
+- Moving the Synclone folder after a cloud is added is not built (owner: not this session); choosing it on first run is. A reinstall that imports sign-ins from the rclone config skips the first-run step, since clouds then exist.
+- Storage Sense: the remaining risk is in D-038 (another program setting "Free up space" on files; a future Windows changing its rules).
 - **Intermittent, open:** `renames_and_moves_apply_in_the_cloud` (layer 3) failed once in the full local run of 29 Nov, while a WebDriver build ran alongside: the Trash was not empty after the in-drive moves. Its message was not kept, and 17 reruns (alone, with the whole suite in parallel, and under CPU load) all passed. Not fixed, since the cause is not known; if CI or a later run catches it, the panic message lists the trash and activity.
 - Moving something from a cloud drive to **another disk** is a copy plus a delete to Windows, so its delete goes to Synclone's Trash (nothing is deleted from the cloud; Restore brings it back). Moves on the same disk keep the cloud original as the owner asked (D-037).
 - Bug 6a (dropping onto an unopened cloud folder) could not be reproduced; checklist item 19 covers it.
@@ -127,7 +151,7 @@ The Windows kill-and-restart test was also checked the other way round: with the
 - When a layer 3 test process dies before unregistering, its sync root can be left as a stale HKLM registry key that WinRT no longer lists, so the harness sweep cannot remove it (two exist now; HUMAN_TODO 4). A test-only issue; the app's own registration is stable.
 - A file opened while its parent folder is renamed, before the engine applies the cloud rename, fails to download with "try again" (FETCH_DATA reads from the new path). It works once the rename syncs, about 3 s later (D-022).
 - Desktop notifications for conflicts are not built; the tray shows "Attention needed" and Conflicts (N) (D-026).
-- Settings: diagnostics export (Phase 8), hiding imported drives, and moving the Synclone folder are not built yet; ignore-list changes apply after a restart.
+- Settings: diagnostics export (Phase 8), hiding imported drives, and moving the Synclone folder after setup are not built yet; ignore-list changes apply after a restart.
 - macOS has no equivalent of `PR_SET_PDEATHSIG` or a job object yet (Phase 6).
 - Google Docs handling (§4.7) still needs a live Drive account (D-019).
 - Recursive fast-list for ListR backends is not implemented (D-016).

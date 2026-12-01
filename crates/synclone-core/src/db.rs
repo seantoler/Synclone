@@ -998,13 +998,14 @@ impl Db {
         Ok(())
     }
 
-    /// The unresolved conflict at `path` that already saved the local
-    /// version `fp` as a copy, if any.
+    /// The conflict at `path` that already saved the local version `fp` as
+    /// a copy, if any. Resolved ones count too: deleting the copy resolves
+    /// a conflict, and that version must still not be copied again.
     pub fn conflict_saving(&self, drive: DriveId, path: &RelPath, fp: LocalFingerprint) -> DbResult<Option<Conflict>> {
         let c = self.lock();
         let mut st = c.prepare(
             "SELECT id, drive_id, path, conflict_copy_path, detected_at, resolved FROM conflicts \
-             WHERE drive_id = ?1 AND path = ?2 AND resolved = 0 AND local_size = ?3 AND local_mtime = ?4 ORDER BY id DESC LIMIT 1",
+             WHERE drive_id = ?1 AND path = ?2 AND local_size = ?3 AND local_mtime = ?4 ORDER BY id DESC LIMIT 1",
         )?;
         let mut rows = st.query_map(params![drive, path.as_str(), fp.size, fp.mtime_ns], |r| {
             Ok(Conflict {

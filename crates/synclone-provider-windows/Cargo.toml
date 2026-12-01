@@ -11,6 +11,7 @@ publish = false
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
 cloud-filter = "0.1.0"
+flagset = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 synclone-core.workspace = true
@@ -27,6 +28,7 @@ windows = { workspace = true, features = [
     "Win32_System_Variant",
     "Win32_Storage_CloudFilters",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }

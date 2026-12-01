@@ -180,6 +180,14 @@ pub trait Provider: Send + Sync {
         Ok(())
     }
 
+    /// `path` exists here but is never synced (an ignored file such as
+    /// `desktop.ini`): show no sync status for it. On Windows an ordinary
+    /// file inside the sync root shows sync arrows, and its folder then
+    /// shows no icon at all (retest bug 3).
+    fn mark_excluded(&self, _drive: &Drive, _path: &RelPath) -> ProviderResult<()> {
+        Ok(())
+    }
+
     /// The folder `path` is in sync with the cloud: show it so (Windows:
     /// make it a placeholder and mark it in sync, or Explorer keeps its
     /// sync arrows; bug 2 of the alpha.1 trial).

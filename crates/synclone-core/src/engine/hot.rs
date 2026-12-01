@@ -57,6 +57,10 @@ pub(crate) struct HotState {
     interval_ms: i64,
     /// The service under any alias/crypt wrappers, once looked up.
     backend: Option<String>,
+    /// Downloaded files a hot listing saw vanish, and when. If a later
+    /// listing shows one again before the full poll handled the delete, it
+    /// was deleted and restored in the cloud (retest bug 4).
+    vanished: HashMap<RelPath, i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -272,6 +276,35 @@ impl Engine {
             report.full_poll_requested = true;
             return Ok(());
         }
+        // Deleted and restored before the full poll saw the delete: it comes
+        // back as it would have after that poll, as a placeholder (or
+        // downloaded inside a folder kept on this device).
+        let gone: std::collections::HashSet<RelPath> = missing.iter().map(|i| i.path.clone()).collect();
+        let back: Vec<RelPath> = {
+            let now = self.now();
+            let ttl = self.settings.hot_ttl_secs * 1000;
+            let mut g = self.hot.lock().unwrap();
+            let s = g.entry(d.id).or_default();
+            s.vanished.retain(|_, t| now - *t <= ttl);
+            let back: Vec<RelPath> = s
+                .vanished
+                .keys()
+                .filter(|p| p.parent().as_ref() == Some(dir) && !gone.contains(*p))
+                .cloned()
+                .collect();
+            for p in &back {
+                s.vanished.remove(p);
+            }
+            for i in &missing {
+                if !i.is_dir && i.local_state == LocalState::Downloaded && !i.dirty {
+                    s.vanished.entry(i.path.clone()).or_insert(now);
+                }
+            }
+            back
+        };
+        for p in back {
+            self.restored_download(d, &p)?;
+        }
         let (safe, unsure): (Vec<_>, Vec<_>) = missing
             .into_iter()
             .partition(|i| !i.is_dir && i.local_state == LocalState::Placeholder && !i.dirty && !i.pinned);
@@ -280,6 +313,45 @@ impl Engine {
             self.request_full_poll(d.id)?;
             report.full_poll_requested = true;
         }
+        Ok(())
+    }
+
+    /// A downloaded file that was deleted in the cloud and is back: its
+    /// local copy goes to the Recycle Bin, as rule 6 would have done, and the
+    /// file is shown again from the cloud. Edited copies are left alone.
+    fn restored_download(&self, d: &Drive, p: &RelPath) -> Result<()> {
+        let Some(it) = self.db.item(d.id, p)? else {
+            return Ok(());
+        };
+        let clean = match self.provider.local_status(d, p)? {
+            LocalStatus::File(fp) => it.synced.is_some() && it.local_base == Some(fp),
+            _ => false,
+        };
+        if it.is_dir || it.local_state != LocalState::Downloaded || !clean {
+            return Ok(());
+        }
+        if self.provider.is_open(d, p)? {
+            // Look again next round.
+            let now = self.now();
+            self.hot
+                .lock()
+                .unwrap()
+                .entry(d.id)
+                .or_default()
+                .vanished
+                .insert(p.clone(), now);
+            return Ok(());
+        }
+        self.provider.remove_local(d, p)?;
+        self.db.delete_item(d.id, p)?;
+        self.db.log_activity(
+            Some(d.id),
+            Some(p),
+            "remove",
+            &format!("{p} was deleted and restored in the cloud; moved the local copy to the trash"),
+            false,
+        );
+        self.enqueue_reconcile(d.id, p, 0)?;
         Ok(())
     }
 

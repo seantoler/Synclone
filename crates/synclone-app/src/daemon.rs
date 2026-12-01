@@ -70,6 +70,22 @@ pub async fn ensure_running_with(c: &Client, mut cmd: std::process::Command, log
     ))
 }
 
+/// Stop the service and start it again (a new Synclone folder, chosen on
+/// first run: the new service registers it).
+pub async fn restart(c: &Client) -> Result<()> {
+    stop(c).await;
+    let t = Instant::now();
+    while is_running(c).await {
+        if t.elapsed() > Duration::from_secs(30) {
+            return Err(anyhow!("the Synclone service did not stop"));
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    // Let the old service let go of the folder's registration.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ensure_running(c).await.map(|_| ())
+}
+
 /// Ask the daemon to stop (Quit in the tray menu).
 pub async fn stop(c: &Client) {
     let _ = c.call("shutdown", json!({})).await;

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quit Synclone?</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1>Quit Synclone?</h1>
+  <!-- The owner's wording (retest item 6, 1 Dec). -->
+  <p class="lead">Your cloud drives won't sync until Synclone starts again. Changes you make in the meantime will sync then.</p>
+  <div class="actions">
+    <button id="cancel" class="left">Cancel</button>
+    <button id="quit" class="primary">Quit</button>
+  </div>
+</main>
+<script src="common.js"></script>
+<script>
+$('quit').onclick = () => {
+  $('quit').disabled = true;
+  $('cancel').disabled = true;
+  invoke('quit_app');
+};
+$('cancel').onclick = () => invoke('close_self');
+</script>
+</body>
+</html>

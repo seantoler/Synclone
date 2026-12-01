@@ -24,11 +24,18 @@ use windows::Win32::UI::Shell::{
 pub struct Attr(pub u32);
 
 impl Attr {
+    /// "Always keep on this device" (and not excluded).
     pub fn pinned(self) -> bool {
-        self.0 & FILE_ATTRIBUTE_PINNED.0 != 0
+        self.0 & FILE_ATTRIBUTE_PINNED.0 != 0 && self.0 & FILE_ATTRIBUTE_UNPINNED.0 == 0
     }
+    /// "Free up space" (and not excluded).
     pub fn unpinned(self) -> bool {
-        self.0 & FILE_ATTRIBUTE_UNPINNED.0 != 0
+        self.0 & FILE_ATTRIBUTE_UNPINNED.0 != 0 && self.0 & FILE_ATTRIBUTE_PINNED.0 == 0
+    }
+    /// Excluded from sync (`CF_PIN_STATE_EXCLUDED`, both bits set): not part
+    /// of any cloud; Explorer shows no status icon for it.
+    pub fn excluded(self) -> bool {
+        self.0 & FILE_ATTRIBUTE_PINNED.0 != 0 && self.0 & FILE_ATTRIBUTE_UNPINNED.0 != 0
     }
     /// Content (or, for folders, children) not on disk yet.
     pub fn dehydrated(self) -> bool {

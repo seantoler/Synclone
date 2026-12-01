@@ -619,11 +619,12 @@ async fn disconnect_keeps_files_in_place_and_reconnecting_resumes() {
     h.eng.disconnect(h.d.id, false).await.unwrap();
     assert_eq!(h.cloud_snapshot(), cloud_before, "nothing changed in the cloud");
     assert!(h.local("").is_dir(), "the folder keeps its place and name");
+    // Kept with their content, and shown as not synced: no cloud icon, no
+    // sync arrows (retest bug 3; until then they were ordinary files,
+    // which Explorer shows with sync arrows inside a sync root).
     for p in ["kept.txt", "edited.txt", "cloud.txt"] {
-        assert!(
-            !synclone_provider_windows::uninstall::is_placeholder(&h.local(p)).unwrap_or(true),
-            "{p} is an ordinary file"
-        );
+        assert!(!is_dehydrated(&h.local(p)), "{p} keeps its content");
+        assert_eq!(explorer_icon(&h.local(p)), Icon::Other(9), "{p} shows no sync status");
     }
     assert_eq!(std::fs::read(h.local("kept.txt")).unwrap(), b"kept");
     assert!(!h.local("online.txt").exists(), "cloud-only placeholder removed");

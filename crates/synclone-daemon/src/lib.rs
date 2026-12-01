@@ -62,8 +62,10 @@ impl Config {
         let env = |k: &str| synclone_core::dev_env_os(k).map(PathBuf::from);
         let state_dir = env("SYNCLONE_STATE_DIR")
             .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join(APP_NAME));
-        let sync_root =
-            env("SYNCLONE_ROOT").unwrap_or_else(|| dirs::home_dir().unwrap_or_else(std::env::temp_dir).join(APP_NAME));
+        // The folder chosen on first run (retest item 8), else the default.
+        let sync_root = env("SYNCLONE_ROOT")
+            .or_else(|| chosen_location(&state_dir))
+            .unwrap_or_else(default_sync_root);
         let socket = synclone_core::dev_env("SYNCLONE_SOCKET").unwrap_or_else(|| default_socket(&state_dir));
         let provider = match synclone_core::dev_env("SYNCLONE_PROVIDER").as_deref() {
             Some("stub") => ProviderKind::Stub,
@@ -115,6 +117,46 @@ impl Config {
                 .unwrap_or_else(|| DEFAULT_SYNC_ROOT_ACCOUNT.to_string()),
             settings,
         }
+    }
+}
+
+/// `%USERPROFILE%\Synclone` (PLAN.md §3.1).
+pub fn default_sync_root() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(std::env::temp_dir).join(APP_NAME)
+}
+
+/// Where the folder chosen on first run is written down (retest item 8).
+pub fn location_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("folder.txt")
+}
+
+/// The Synclone folder chosen on first run, if one was.
+pub fn chosen_location(state_dir: &Path) -> Option<PathBuf> {
+    let s = std::fs::read_to_string(location_file(state_dir)).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+/// Whether `path` can be the Synclone folder; the folder to use, or a
+/// plain reason why not. `own`: the current folder.
+pub fn check_location(path: &Path, own: &Path) -> std::result::Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        synclone_provider_windows::location::check(path, Some(own))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = own;
+        if !path.is_absolute() {
+            return Err("Type a full folder path.".into());
+        }
+        if path.is_file() {
+            return Err("That is a file, not a folder.".into());
+        }
+        if path.is_dir() && std::fs::read_dir(path).map(|mut r| r.next().is_some()).unwrap_or(true) {
+            return Err("That folder is not empty. Choose an empty folder, or type the name of a new one.".into());
+        }
+        Ok(path.to_path_buf())
     }
 }
 
@@ -433,6 +475,8 @@ impl Daemon {
             "ignore": ignore,
             "builtin_ignore": synclone_core::ignore::DEFAULT_PATTERNS,
             "sync_root": self.config.sync_root,
+            // Chosen on first run only, before any cloud is added (item 8).
+            "sync_root_can_change": self.engine.drives()?.is_empty(),
             "state_dir": self.config.state_dir,
         }))
     }
@@ -476,7 +520,7 @@ impl Daemon {
                 let drives = e.drives()?;
                 let pending = e.db.ops(Some("pending"))?.len();
                 let failed = e.db.ops(Some("failed"))?.len();
-                let conflicts = e.db.conflicts(false)?.len();
+                let conflicts = e.open_conflicts()?.len();
                 let mut unsyncable = 0;
                 for d in &drives {
                     unsyncable += e.db.unsyncable_items(d.id)?.len();
@@ -834,7 +878,12 @@ impl Daemon {
             "conflicts.list" => {
                 let all = p.get("all").and_then(Value::as_bool).unwrap_or(false);
                 let mut out = Vec::new();
-                for c in e.db.conflicts(all)? {
+                let list = if all {
+                    e.db.conflicts(true)?
+                } else {
+                    e.open_conflicts()?
+                };
+                for c in list {
                     let d = e.drive(c.drive_id).ok();
                     let mut v = serde_json::to_value(&c)?;
                     v["drive"] = json!(d.as_ref().map(|d| d.display_name.clone()));
@@ -906,7 +955,7 @@ impl Daemon {
                         "details": op.last_error,
                     }));
                 }
-                let conflicts = e.db.conflicts(false)?.len();
+                let conflicts = e.open_conflicts()?.len();
                 if conflicts > 0 {
                     items.push(json!({
                         "kind": "conflicts",
@@ -924,6 +973,39 @@ impl Daemon {
                     }
                 }
                 json!({ "items": items })
+            }
+            // Where the Synclone folder lives: chosen on first run, before
+            // any cloud is added (retest item 8). The app restarts the
+            // service afterwards; the service then registers the new folder.
+            "location.check" | "location.set" => {
+                let path = p
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .ok_or_else(|| anyhow!("which folder?"))?;
+                let same = |a: &Path, b: &Path| {
+                    a.display().to_string().trim_end_matches(['\\', '/']).to_lowercase()
+                        == b.display().to_string().trim_end_matches(['\\', '/']).to_lowercase()
+                };
+                let current = self.config.sync_root.clone();
+                if same(Path::new(path), &current) {
+                    return Ok(json!({ "ok": true, "path": current, "changed": false }));
+                }
+                let checked = match check_location(Path::new(path), &current) {
+                    Ok(p) => p,
+                    Err(reason) => return Ok(json!({ "ok": false, "reason": reason })),
+                };
+                if method == "location.check" {
+                    return Ok(json!({ "ok": true, "path": checked, "changed": true }));
+                }
+                if !e.drives()?.is_empty() {
+                    bail!("The Synclone folder can be chosen only before the first cloud storage is added.");
+                }
+                std::fs::create_dir_all(&checked).with_context(|| format!("creating {}", checked.display()))?;
+                std::fs::create_dir_all(&self.config.state_dir)?;
+                std::fs::write(location_file(&self.config.state_dir), checked.display().to_string())?;
+                tracing::info!("the Synclone folder will be {}", checked.display());
+                json!({ "ok": true, "path": checked, "changed": true })
             }
             "attention.retry" => {
                 let id = p.get("id").and_then(Value::as_i64);

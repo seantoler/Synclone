@@ -7,6 +7,23 @@
 </head>
 <body>
 <main>
+  <!-- First run only, before any cloud is added: where the Synclone folder
+       lives (retest item 8). -->
+  <section id="step-where" class="hidden">
+    <h1>Where should the Synclone folder be?</h1>
+    <p class="lead">Your cloud drives appear as folders inside it. Choose it now: it stays where it is once you
+      add your first cloud.</p>
+    <label for="where-path">Synclone folder</label>
+    <input type="text" id="where-path" autocomplete="off" spellcheck="false">
+    <div class="hint">An empty folder, or a new one, on a drive inside this computer. For example D:\Synclone.</div>
+    <p id="where-busy" class="hidden" role="status"><span class="spinner"></span> Setting up the Synclone folder…</p>
+    <div id="where-error" class="error hidden"></div>
+    <div class="actions">
+      <button id="where-browse" class="left">Choose a folder…</button>
+      <button id="where-next" class="primary">Next</button>
+    </div>
+  </section>
+
   <!-- Step 1: pick a service -->
   <section id="step-pick">
     <h1>Add cloud storage</h1>

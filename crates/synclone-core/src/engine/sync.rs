@@ -215,6 +215,14 @@ impl Engine {
                 size,
                 mtime_ns,
             } => self.on_hydrated(drive, &path, LocalFingerprint { size, mtime_ns })?,
+            // A file that is never synced (desktop.ini, Thumbs.db): "Free
+            // up space" or "Always keep" on its folder reached it too; it
+            // goes back to showing no sync status.
+            E::PinRequested { drive, path, .. } | E::FreeRequested { drive, path, .. }
+                if !path.is_root() && self.ignore.is_ignored(path.name()) =>
+            {
+                self.enqueue_reconcile(drive, &path, 0)?;
+            }
             E::PinRequested { drive, path, recursive } => {
                 self.db.enqueue_op(
                     "pin",
@@ -342,10 +350,36 @@ impl Engine {
         let mut queued = 0;
         for e in &entries {
             seen.insert(e.path.clone());
-            if e.path.is_root() || self.ignore.is_ignored(e.path.name()) {
+            if e.path.is_root() {
+                continue;
+            }
+            if self.ignore.is_ignored(e.path.name()) {
+                // Never synced: no sync status for it (retest bug 3).
+                if let Err(err) = self.provider.mark_excluded(&d, &e.path) {
+                    tracing::debug!("{err:#}");
+                }
                 continue;
             }
             let item = self.db.item(d.id, &e.path)?;
+            // In sync by the engine's record: make sure the OS shows it so.
+            // Whatever left a mark off (a write by another program that put
+            // the same bytes back, a step that gave up while a file was
+            // busy) is repaired here, so nothing keeps sync arrows for good.
+            match (&item, e.status) {
+                (Some(i), LocalStatus::File(fp))
+                    if i.local_state == LocalState::Downloaded && i.synced.is_some() && i.local_base == Some(fp) =>
+                {
+                    if let Err(err) = self.provider.refresh_in_sync(&d, &e.path) {
+                        tracing::debug!("{err:#}");
+                    }
+                }
+                (Some(i), LocalStatus::Dir) if i.is_dir && i.synced.is_some() => {
+                    if let Err(err) = self.provider.mark_dir_synced(&d, &e.path) {
+                        tracing::debug!("{err:#}");
+                    }
+                }
+                _ => {}
+            }
             let differs = match (&item, e.status) {
                 (None, LocalStatus::File(_) | LocalStatus::Dir) => true,
                 (None, _) => false,
@@ -406,6 +440,12 @@ impl Engine {
             return Ok(Outcome::Done);
         }
         if self.ignore.is_ignored(p.name()) {
+            if self.provider.local_status(d, p)? != LocalStatus::Absent {
+                // Never synced: no sync status for it (retest bug 3).
+                if let Err(e) = self.provider.mark_excluded(d, p) {
+                    tracing::debug!("{e:#}");
+                }
+            }
             return Ok(Outcome::Done);
         }
         if p.ancestors()
@@ -694,7 +734,7 @@ impl Engine {
                 it.local_state = LocalState::Downloaded;
                 self.db.upsert_item(&it)?;
                 self.provider.mark_dir_synced(d, p)?;
-                // Files already inside were queued by their own events/scan.
+                self.queue_local_children(d, p)?;
                 Ok(Outcome::Done)
             }
             (None, LocalStatus::Dir, Some(r)) => {
@@ -706,6 +746,7 @@ impl Engine {
                 it.local_state = LocalState::Downloaded;
                 self.db.upsert_item(&it)?;
                 self.provider.mark_dir_synced(d, p)?;
+                self.queue_local_children(d, p)?;
                 Ok(Outcome::Done)
             }
             (None, _, Some(r)) => {
@@ -779,6 +820,30 @@ impl Engine {
             }
             (Some(_), LocalStatus::File(_), None) => Ok(Outcome::Done),
         }
+    }
+
+    /// A folder new to the drive may have arrived whole (moved in from
+    /// elsewhere on the disk: one rename, no event for what is inside), so
+    /// queue what it holds; each subfolder does the same in turn.
+    fn queue_local_children(&self, d: &Drive, p: &RelPath) -> Result<()> {
+        for e in std::fs::read_dir(self.provider.content_path(d, p))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = e.file_name().to_string_lossy().to_string();
+            let child = p.join(&name);
+            if self.ignore.is_ignored(&name) {
+                if let Err(e) = self.provider.mark_excluded(d, &child) {
+                    tracing::debug!("{e:#}");
+                }
+                continue;
+            }
+            if self.db.item(d.id, &child)?.is_none() {
+                self.enqueue_reconcile(d.id, &child, 0)?;
+            }
+        }
+        Ok(())
     }
 
     fn defer(&self, why: &str) -> Outcome {

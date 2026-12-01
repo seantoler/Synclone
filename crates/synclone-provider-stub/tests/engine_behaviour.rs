@@ -771,3 +771,28 @@ async fn a_scan_during_a_drive_rename_does_not_disconnect_it() {
     assert!(h.stub.drive_dir(&d).join("a.txt.sclstub").exists());
     assert!(h.eng.trash_list().unwrap().is_empty());
 }
+
+/// Found while reproducing retest bug 3 (1 Dec): a folder moved into a
+/// drive from elsewhere on the same disk arrives as one rename, with no
+/// event for anything inside it. Its files waited for the next scan (up to
+/// a minute) before uploading. A new folder now queues its contents.
+#[tokio::test]
+async fn a_folder_that_arrives_whole_uploads_its_contents() {
+    let h = harness().await;
+    h.sync().await;
+    std::fs::create_dir_all(h.local("album/disc 2")).unwrap();
+    std::fs::write(h.local("album/a.mp3"), b"track a").unwrap();
+    std::fs::write(h.local("album/disc 2/b.mp3"), b"track b").unwrap();
+    std::fs::write(h.local("album/desktop.ini"), b"[x]").unwrap();
+    h.eng
+        .handle_event(ProviderEvent::LocalCreated {
+            drive: h.d.id,
+            path: rp("album"),
+        })
+        .unwrap();
+    // No scan: only what the event queues.
+    h.eng.run_until_idle(true, 50).await.unwrap();
+    assert_eq!(h.remote("album/a.mp3").as_deref(), Some(&b"track a"[..]));
+    assert_eq!(h.remote("album/disc 2/b.mp3").as_deref(), Some(&b"track b"[..]));
+    assert!(h.remote("album/desktop.ini").is_none(), "ignored files stay here");
+}

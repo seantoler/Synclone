@@ -240,6 +240,18 @@ impl MockRclone {
         }
     }
 
+    /// Set a file's modification time (nanoseconds since the epoch).
+    pub fn set_mtime(&self, fs: &str, path: &str, mtime_ns: i64) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(o) = g
+            .stores
+            .get_mut(fs)
+            .and_then(|s| s.files.get_mut(path.trim_matches('/')))
+        {
+            o.mod_time = DateTime::from_timestamp_nanos(mtime_ns);
+        }
+    }
+
     pub fn get(&self, fs: &str, path: &str) -> Option<Vec<u8>> {
         let g = self.inner.lock().unwrap();
         g.stores

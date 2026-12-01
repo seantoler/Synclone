@@ -48,6 +48,7 @@ pub fn run() {
             Some(vec!["--background"]),
         ))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
@@ -60,6 +61,9 @@ pub fn run() {
             autostart_set,
             open_window,
             close_self,
+            quit_app,
+            pick_folder,
+            restart_service,
             advanced_mode
         ])
         .setup(move |app| {
@@ -95,7 +99,11 @@ pub fn run() {
                     .map(|v| v.as_array().map(|a| a.is_empty()).unwrap_or(false))
                     .unwrap_or(false);
                 match open_at_start {
-                    Some(p) => open_page(&handle, &p, None),
+                    // `--open=disconnect?id=3` takes a query too.
+                    Some(p) => match p.split_once('?') {
+                        Some((page, q)) => open_page(&handle, page, Some(q)),
+                        None => open_page(&handle, &p, None),
+                    },
                     None if first_run => open_page(&handle, "wizard", None),
                     None => {}
                 }
@@ -135,7 +143,19 @@ fn page_arg(args: impl Iterator<Item = String>) -> Option<String> {
 }
 
 /// Show one window per page, reusing it if it is open.
+///
+/// Never built on the calling thread: callers are the tray's menu handler
+/// and window commands, and building a WebView2 window inside an event
+/// handler or a synchronous command deadlocks on Windows (Tauri's own
+/// warning on `WebviewWindowBuilder::build`). That was retest bug 1: a
+/// blank Conflicts window, and the whole app frozen once it was closed.
 fn open_page(app: &AppHandle, page: &str, query: Option<&str>) {
+    let (app, page, query) = (app.clone(), page.to_string(), query.map(str::to_string));
+    tauri::async_runtime::spawn_blocking(move || open_page_now(&app, &page, query.as_deref()));
+}
+
+/// [`open_page`] on the current thread; only ever off the main thread.
+fn open_page_now(app: &AppHandle, page: &str, query: Option<&str>) {
     let (title, w, h) = match page {
         "wizard" => ("Add cloud storage", 640.0, 600.0),
         "trash" => ("Trash", 760.0, 520.0),
@@ -145,6 +165,7 @@ fn open_page(app: &AppHandle, page: &str, query: Option<&str>) {
         "attention" => ("What needs attention", 640.0, 520.0),
         "disconnect" => ("Disconnect", 520.0, 360.0),
         "drive" => ("Cloud drive", 560.0, 420.0),
+        "quit" => ("Quit", 460.0, 220.0),
         _ => return,
     };
     let label = match query {
@@ -184,13 +205,9 @@ fn on_menu(app: &AppHandle, id: &str) {
         "settings" => open_page(app, "settings", None),
         // The top line, when something needs attention (bug 9).
         "status" => open_page(app, "attention", None),
-        "quit" => {
-            st.quitting.store(true, Ordering::SeqCst);
-            tauri::async_runtime::spawn(async move {
-                daemon::stop(&st.client).await;
-                app2.exit(0);
-            });
-        }
+        // Asks first (retest item 6). Signing out of Windows or shutting
+        // down never comes through here, so it does not ask.
+        "quit" => open_page(app, "quit", None),
         _ => {
             tauri::async_runtime::spawn(async move {
                 let r = match id.as_str() {
@@ -451,13 +468,50 @@ fn autostart_set(app: AppHandle, on: bool) -> Result<bool, String> {
     al.is_enabled().map_err(|e| e.to_string())
 }
 
+/// "Quit" in the Quit window: stop the service, then the app.
 #[tauri::command]
-fn open_window(app: AppHandle, page: String) {
+async fn quit_app(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.quitting.store(true, Ordering::SeqCst);
+    daemon::stop(&state.client).await;
+    app.exit(0);
+    Ok(())
+}
+
+/// Windows' own folder picker (the wizard's first-run step, item 8).
+/// `None` when the user cancels it.
+#[tauri::command]
+async fn pick_folder(app: AppHandle, start: Option<String>) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    let mut d = app.dialog().file().set_title("Where should the Synclone folder be?");
+    if let Some(dir) = start
+        .map(std::path::PathBuf::from)
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+    {
+        d = d.set_directory(dir);
+    }
+    tauri::async_runtime::spawn_blocking(move || d.blocking_pick_folder())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|p| p.into_path().ok())
+        .map(|p| p.display().to_string())
+}
+
+/// After a new Synclone folder was chosen: the service registers it when
+/// it starts again.
+#[tauri::command]
+async fn restart_service(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    daemon::restart(&state.client).await.map_err(|e| format!("{e:#}"))
+}
+
+// Async, so neither runs on the main thread inside WebView2's callback.
+#[tauri::command]
+async fn open_window(app: AppHandle, page: String) {
     open_page(&app, &page, None);
 }
 
 #[tauri::command]
-fn close_self(window: WebviewWindow) {
+async fn close_self(window: WebviewWindow) {
     let _ = window.close();
 }
 
