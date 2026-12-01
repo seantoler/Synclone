@@ -93,7 +93,7 @@ async fn opening_or_adding_a_file_leaves_an_ordinary_download() {
     .await;
     names(&h.local("docs"));
     let report = h.local("docs/report.txt");
-    assert_eq!(explorer_icon(&report), Icon::Cloud);
+    wait_icon("cloud-only", &report, Icon::Cloud, 10).await;
     assert_eq!(ps(&format!("[IO.File]::ReadAllText({})", q(&report))), "the report");
     wait_for("recorded as downloaded", 10, || {
         h.item("docs/report.txt").map(|i| i.local_state) == Some(LocalState::Downloaded)
@@ -327,4 +327,55 @@ async fn a_conflict_on_a_drime_like_drive_ends_in_sync() {
     }
     wait_icon("the file", &file, Icon::Tick, 20).await;
     wait_icon("its conflict copy", &copy, Icon::Tick, 20).await;
+}
+
+/// Retest item 8 (1 Dec): the Synclone folder chosen on first run. The
+/// service starts on the new folder: Windows' registration moves there,
+/// and the default folder, still empty, goes. A folder with anything in it
+/// is never removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starting_on_a_newly_chosen_folder_moves_the_registration() {
+    require_cloud_files!();
+    let h = harness().await;
+    let account = format!("{}-moved", h.account);
+    let registered_at = |account: &str| {
+        cloud_filter::root::active_roots()
+            .unwrap()
+            .into_iter()
+            .find(|r| {
+                r.id()
+                    .to_os_string()
+                    .to_string_lossy()
+                    .ends_with(&format!("!{account}"))
+            })
+            .map(|r| r.path())
+    };
+    let start = |root: &Path| {
+        let mut cfg = synclone_provider_windows::WindowsProviderConfig::new(root);
+        cfg.account = account.clone();
+        cfg.display_name = format!("Synclone test {account}");
+        WindowsProvider::start(
+            cfg,
+            std::sync::Arc::new(synclone_core::db::Db::open_in_memory().unwrap()),
+            h.rclone.endpoint().clone(),
+        )
+        .unwrap()
+    };
+    let default = h.base.join("default").join("Synclone");
+    let chosen = h.base.join("D-drive").join("Synclone");
+    let p = start(&default);
+    assert_eq!(registered_at(&account).as_deref(), Some(default.as_path()));
+    p.disconnect();
+    drop(p);
+    let p = start(&chosen);
+    assert_eq!(registered_at(&account).as_deref(), Some(chosen.as_path()));
+    assert!(!default.exists(), "the empty default folder is removed");
+    // Moving back with a file in it: the folder stays.
+    std::fs::write(chosen.join("note.txt"), b"keep").unwrap();
+    p.disconnect();
+    drop(p);
+    let p = start(&default);
+    assert_eq!(registered_at(&account).as_deref(), Some(default.as_path()));
+    assert_eq!(std::fs::read(chosen.join("note.txt")).unwrap(), b"keep");
+    p.unregister().unwrap();
 }

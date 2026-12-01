@@ -167,6 +167,37 @@ async fn wizard_and_trash_windows_through_webdriver() {
         std::fs::write(cloud2.join(p), data).unwrap();
     }
     let c = session(&driver, "wizard").await;
+    // ---- First run, no cloud yet: where the Synclone folder lives (retest
+    // item 8). A folder that is not empty is refused in plain words; the
+    // default (already in use) goes straight on.
+    wait_visible(&c, "#step-where", 15).await;
+    let default = c
+        .find(Locator::Css("#where-path"))
+        .await
+        .unwrap()
+        .prop("value")
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(PathBuf::from(&default), d.root(), "the default is shown");
+    let busy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("wd-busy-{}", std::process::id()));
+    std::fs::create_dir_all(&busy).unwrap();
+    std::fs::write(busy.join("file.txt"), b"x").unwrap();
+    type_into(&c, "#where-path", &busy.display().to_string()).await;
+    click(&c, "#where-next").await;
+    wait_visible(&c, "#where-error", 15).await;
+    let err = c
+        .find(Locator::Css("#where-error"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(err.contains("not empty"), "{err}");
+    shot(&c, "0-wizard-where").await;
+    let _ = std::fs::remove_dir_all(&busy);
+    type_into(&c, "#where-path", &default).await;
+    click(&c, "#where-next").await;
     click(&c, "#other-tile").await;
     type_into(&c, "#search", "alias").await;
     click(&c, "button[data-type='alias']").await;

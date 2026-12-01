@@ -14,6 +14,8 @@ mod explorer;
 #[cfg(windows)]
 mod filter;
 #[cfg(windows)]
+pub mod location;
+#[cfg(windows)]
 mod paths;
 #[cfg(windows)]
 mod provider;

@@ -18,6 +18,8 @@ use serde_json::Value;
 pub const UI_METHODS: &[&str] = &[
     "status",
     "drive.list",
+    "location.check",
+    "location.set",
     "drive.services",
     "drive.service_options",
     "drive.suggest_name",

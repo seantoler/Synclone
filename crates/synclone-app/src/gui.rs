@@ -48,6 +48,7 @@ pub fn run() {
             Some(vec!["--background"]),
         ))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
@@ -61,6 +62,8 @@ pub fn run() {
             open_window,
             close_self,
             quit_app,
+            pick_folder,
+            restart_service,
             advanced_mode
         ])
         .setup(move |app| {
@@ -472,6 +475,33 @@ async fn quit_app(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(),
     daemon::stop(&state.client).await;
     app.exit(0);
     Ok(())
+}
+
+/// Windows' own folder picker (the wizard's first-run step, item 8).
+/// `None` when the user cancels it.
+#[tauri::command]
+async fn pick_folder(app: AppHandle, start: Option<String>) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    let mut d = app.dialog().file().set_title("Where should the Synclone folder be?");
+    if let Some(dir) = start
+        .map(std::path::PathBuf::from)
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+    {
+        d = d.set_directory(dir);
+    }
+    tauri::async_runtime::spawn_blocking(move || d.blocking_pick_folder())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|p| p.into_path().ok())
+        .map(|p| p.display().to_string())
+}
+
+/// After a new Synclone folder was chosen: the service registers it when
+/// it starts again.
+#[tauri::command]
+async fn restart_service(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    daemon::restart(&state.client).await.map_err(|e| format!("{e:#}"))
 }
 
 // Async, so neither runs on the main thread inside WebView2's callback.

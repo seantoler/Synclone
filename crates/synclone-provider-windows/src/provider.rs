@@ -381,6 +381,11 @@ impl WindowsProvider {
             let at = id.info().map(|i| i.path()).ok();
             if at.as_deref().map(paths::key) != Some(paths::key(&root)) {
                 id.unregister().context("moving the Synclone folder")?;
+                // The folder chosen on first run (retest item 8): the old,
+                // default one goes if nothing is in it.
+                if let Some(old) = at {
+                    let _ = std::fs::remove_dir(&old);
+                }
             }
         }
         // Registration goes through WinRT, which can fail transiently

@@ -8,7 +8,7 @@ let created = null; // the drive once connected
 let signinUrl = null;
 
 function step(name) {
-  for (const s of ['pick', 'other', 'signin', 'what', 'name', 'done']) show(`step-${s}`, s === name);
+  for (const s of ['where', 'pick', 'other', 'signin', 'what', 'name', 'done']) show(`step-${s}`, s === name);
 }
 
 function fail(id, e) {
@@ -289,7 +289,74 @@ $('add-another').onclick = () => {
   chosen = null;
   step('pick');
 };
-step('pick');
+// First run, before any cloud is added: where the Synclone folder lives
+// (retest item 8). Afterwards it cannot change (moving it is not built).
+async function startWhere() {
+  let s = null;
+  try {
+    s = await rpc('settings.get');
+  } catch (e) {
+    s = null;
+  }
+  if (!s || !s.sync_root_can_change) {
+    step('pick');
+    return;
+  }
+  $('where-path').value = s.sync_root;
+  step('where');
+  $('where-next').focus();
+}
+
+// A whole drive, or a folder already in use: offer a new "Synclone"
+// folder inside it.
+async function suggestIn(path) {
+  const r = await rpc('location.check', { path });
+  if (r.ok) return path;
+  const inside = `${path.replace(/[\\/]+$/, '')}\\Synclone`;
+  const r2 = await rpc('location.check', { path: inside });
+  return r2.ok ? inside : path;
+}
+
+$('where-browse').onclick = async () => {
+  show('where-error', false);
+  const picked = await invoke('pick_folder', { start: $('where-path').value });
+  if (picked) {
+    try {
+      $('where-path').value = await suggestIn(picked);
+    } catch (e) {
+      $('where-path').value = picked;
+    }
+  }
+};
+
+async function whereNext() {
+  show('where-error', false);
+  const path = $('where-path').value.trim();
+  for (const b of ['where-next', 'where-browse']) $(b).disabled = true;
+  try {
+    const r = await rpc('location.set', { path });
+    if (!r.ok) {
+      fail('where-error', r.reason);
+      return;
+    }
+    if (r.changed) {
+      show('where-busy', true);
+      await invoke('restart_service');
+    }
+    step('pick');
+  } catch (e) {
+    fail('where-error', e);
+  } finally {
+    show('where-busy', false);
+    for (const b of ['where-next', 'where-browse']) $(b).disabled = false;
+  }
+}
+$('where-next').onclick = whereNext;
+$('where-path').onkeydown = (e) => {
+  if (e.key === 'Enter') whereNext();
+};
+
+startWhere();
 rpc('drive.service_options', { type: 'drive' })
   .then((f) => {
     if (f.unavailable) document.querySelector(".tile[data-type='drive'] small").textContent = 'Not available in this copy';

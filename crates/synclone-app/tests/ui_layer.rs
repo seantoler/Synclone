@@ -576,3 +576,62 @@ async fn attention_needed_explains_itself() {
         .unwrap()
         .is_empty());
 }
+
+/// Retest item 8 (1 Dec): on first run, before any cloud is added, the
+/// Synclone folder can be put elsewhere; afterwards it cannot. The choice
+/// is written to the state folder, where the restarted service reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_synclone_folder_is_chosen_on_first_run_only() {
+    let d = daemon().await;
+    let c = &d.client;
+    let s = c.ui_call("settings.get", json!({})).await.unwrap();
+    assert_eq!(s["sync_root_can_change"], true);
+    // Outside the temp folder (Windows refuses sync roots there).
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("loc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("busy")).unwrap();
+    std::fs::write(base.join("busy/x.txt"), b"x").unwrap();
+    let r = c
+        .ui_call("location.set", json!({"path": base.join("busy")}))
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], false);
+    assert!(r["reason"].as_str().unwrap().contains("not empty"), "{r}");
+    if cfg!(windows) {
+        let r = c.ui_call("location.check", json!({"path": "C:\\"})).await.unwrap();
+        assert!(r["reason"].as_str().unwrap().contains("not the whole drive"), "{r}");
+    }
+    // The current folder: nothing to change.
+    let r = c.ui_call("location.set", json!({"path": d.root()})).await.unwrap();
+    assert_eq!((r["ok"].clone(), r["changed"].clone()), (json!(true), json!(false)));
+    // A new folder: written down for the next start.
+    let chosen = base.join("Synclone");
+    let r = c.ui_call("location.set", json!({"path": chosen})).await.unwrap();
+    assert_eq!(
+        (r["ok"].clone(), r["changed"].clone()),
+        (json!(true), json!(true)),
+        "{r}"
+    );
+    assert!(chosen.is_dir());
+    assert_eq!(
+        synclone_daemon::chosen_location(&d.config.state_dir),
+        Some(chosen.clone())
+    );
+    // Once a cloud is added it stays where it is.
+    c.add_drive(
+        json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        c.ui_call("settings.get", json!({})).await.unwrap()["sync_root_can_change"],
+        false
+    );
+    let err = c
+        .ui_call("location.set", json!({"path": base.join("Other")}))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("only before the first cloud"), "{err:#}");
+    let _ = std::fs::remove_dir_all(&base);
+}
