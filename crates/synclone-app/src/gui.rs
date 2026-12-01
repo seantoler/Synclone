@@ -60,6 +60,7 @@ pub fn run() {
             autostart_set,
             open_window,
             close_self,
+            quit_app,
             advanced_mode
         ])
         .setup(move |app| {
@@ -95,7 +96,11 @@ pub fn run() {
                     .map(|v| v.as_array().map(|a| a.is_empty()).unwrap_or(false))
                     .unwrap_or(false);
                 match open_at_start {
-                    Some(p) => open_page(&handle, &p, None),
+                    // `--open=disconnect?id=3` takes a query too.
+                    Some(p) => match p.split_once('?') {
+                        Some((page, q)) => open_page(&handle, page, Some(q)),
+                        None => open_page(&handle, &p, None),
+                    },
                     None if first_run => open_page(&handle, "wizard", None),
                     None => {}
                 }
@@ -157,6 +162,7 @@ fn open_page_now(app: &AppHandle, page: &str, query: Option<&str>) {
         "attention" => ("What needs attention", 640.0, 520.0),
         "disconnect" => ("Disconnect", 520.0, 360.0),
         "drive" => ("Cloud drive", 560.0, 420.0),
+        "quit" => ("Quit", 460.0, 220.0),
         _ => return,
     };
     let label = match query {
@@ -196,13 +202,9 @@ fn on_menu(app: &AppHandle, id: &str) {
         "settings" => open_page(app, "settings", None),
         // The top line, when something needs attention (bug 9).
         "status" => open_page(app, "attention", None),
-        "quit" => {
-            st.quitting.store(true, Ordering::SeqCst);
-            tauri::async_runtime::spawn(async move {
-                daemon::stop(&st.client).await;
-                app2.exit(0);
-            });
-        }
+        // Asks first (retest item 6). Signing out of Windows or shutting
+        // down never comes through here, so it does not ask.
+        "quit" => open_page(app, "quit", None),
         _ => {
             tauri::async_runtime::spawn(async move {
                 let r = match id.as_str() {
@@ -461,6 +463,15 @@ fn autostart_set(app: AppHandle, on: bool) -> Result<bool, String> {
     let al = app.autolaunch();
     if on { al.enable() } else { al.disable() }.map_err(|e| e.to_string())?;
     al.is_enabled().map_err(|e| e.to_string())
+}
+
+/// "Quit" in the Quit window: stop the service, then the app.
+#[tauri::command]
+async fn quit_app(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.quitting.store(true, Ordering::SeqCst);
+    daemon::stop(&state.client).await;
+    app.exit(0);
+    Ok(())
 }
 
 // Async, so neither runs on the main thread inside WebView2's callback.

@@ -537,3 +537,122 @@ async fn trash_empty_asks_once_and_shows_what_it_does() {
     assert!(done.1 + done.3 <= height, "the result is on screen: {done:?}");
     c.close().await.unwrap();
 }
+
+/// Retest items 6 and 7 (1 Dec). Quitting asks first, in the owner's words,
+/// and Cancel keeps everything running. Disconnecting says so and disables
+/// its buttons until it is done. Run alone:
+/// `cargo test -p synclone-app --test webdriver quit_and_disconnect -- --test-threads 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quit_asks_first_and_disconnect_shows_progress() {
+    if !enabled() || std::env::var("SYNCLONE_WEBDRIVER_QUIT").as_deref() != Ok("1") {
+        return;
+    }
+    let d = daemon().await;
+    std::fs::write(d.cloud().join("a.txt"), b"a").unwrap();
+    let added = d
+        .client
+        .add_drive(
+            json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let id = added["id"].as_i64().unwrap();
+    let driver = start_driver(&d);
+
+    // ---- Disconnect: progress while it works.
+    let c = session(&driver, &format!("disconnect?id={id}")).await;
+    wait_visible(&c, "#go", 15).await;
+    wait_for("drive loaded", 15, || async {
+        c.find(Locator::Css("#title"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("Cloud")
+    })
+    .await;
+    // The click and the state right after it, in one go.
+    let v = c
+        .execute(
+            "document.getElementById('go').click(); \
+             const b = document.getElementById('busy'); \
+             return [!b.classList.contains('hidden'), b.textContent.trim(), \
+                     document.getElementById('go').disabled, document.getElementById('cancel').disabled, \
+                     !!b.querySelector('.spinner')];",
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(v, json!([true, "Disconnecting…", true, true, true]), "{v}");
+    shot(&c, "disconnecting").await;
+    wait_for("disconnected", 30, || async {
+        c.find(Locator::Css("#text"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("is disconnected")
+    })
+    .await;
+    assert!(!visible(&c, "#busy").await);
+    assert!(c
+        .find(Locator::Css("#cancel"))
+        .await
+        .unwrap()
+        .is_enabled()
+        .await
+        .unwrap());
+    c.close().await.unwrap();
+
+    // ---- Quit: asks, and Cancel keeps it running. Opened from another
+    // window, as the tray does (the app stays when its last window closes,
+    // so a new session could not reach it).
+    let c = session(&driver, "activity").await;
+    wait_visible(&c, "h1", 15).await;
+    let base = c.window().await.unwrap();
+    let open_quit = || async {
+        c.execute("window.__TAURI__.core.invoke('open_window', { page: 'quit' })", vec![])
+            .await
+            .unwrap();
+        let t = std::time::Instant::now();
+        loop {
+            let hs = c.windows().await.unwrap();
+            if let Some(h) = hs.into_iter().find(|h| *h != base) {
+                c.switch_to_window(h).await.unwrap();
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(15), "no Quit window");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    open_quit().await;
+    wait_visible(&c, "#quit", 15).await;
+    let text = c.find(Locator::Css("main")).await.unwrap().text().await.unwrap();
+    assert!(text.contains("Quit Synclone?"), "{text}");
+    assert!(
+        text.contains("Your cloud drives won't sync until Synclone starts again. Changes you make in the meantime will sync then."),
+        "{text}"
+    );
+    shot(&c, "quit").await;
+    click(&c, "#cancel").await;
+    wait_for("the Quit window closed", 15, || async {
+        c.windows().await.map(|w| w.len() == 1).unwrap_or(false)
+    })
+    .await;
+    c.switch_to_window(base.clone()).await.unwrap();
+    assert!(
+        synclone_app::daemon::is_running(&d.client).await,
+        "Cancel quits nothing"
+    );
+    // Quit: the service stops.
+    open_quit().await;
+    click(&c, "#quit").await;
+    wait_for("the service stopped", 30, || async {
+        !synclone_app::daemon::is_running(&d.client).await
+    })
+    .await;
+    let _ = c.close().await;
+}

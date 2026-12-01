@@ -86,3 +86,14 @@ details { margin-top: 12px; }
 summary { cursor: pointer; color: var(--muted); }
 .note { background: var(--panel); border-radius: 8px; padding: 10px 12px; margin-top: 16px; font-size: 12.5px; color: var(--muted); }
 .confirm { border: 1px solid var(--danger); border-radius: 8px; padding: 12px 14px; margin-top: 14px; }
+.spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  vertical-align: -2px;
+  border: 2px solid var(--line);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
