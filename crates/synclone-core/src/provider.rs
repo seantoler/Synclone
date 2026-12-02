@@ -220,6 +220,11 @@ pub trait Provider: Send + Sync {
     fn take_deleted_copy(&self, _copy: &DeletedCopy, _to: &Path) -> ProviderResult<()> {
         anyhow::bail!("this provider keeps no deleted copies")
     }
+
+    /// Stop serving the OS (the service is quitting). Windows: disconnect
+    /// from the sync root at once, so a new service can take it over; the
+    /// registration stays.
+    fn disconnect(&self) {}
 }
 
 /// A deleted file the OS still holds (see [`Provider::find_deleted_copy`]).

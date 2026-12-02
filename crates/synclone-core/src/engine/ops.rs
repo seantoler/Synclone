@@ -113,7 +113,15 @@ impl Engine {
         if !self.db.mark_op_running(op.id)? {
             return Ok(OpResult::Skipped);
         }
-        let outcome = self.execute(op).await;
+        let outcome = match self.execute(op).await {
+            // The drive was paused while this ran: wait, as for any paused
+            // drive (retest item 3). Resuming runs it at once.
+            Err(e) if super::cloud::is_paused(&e) => Ok(Outcome::Defer {
+                ms: 5_000,
+                why: "paused".into(),
+            }),
+            other => other,
+        };
         match outcome {
             Ok(Outcome::Done) => {
                 self.db.finish_op(op.id)?;

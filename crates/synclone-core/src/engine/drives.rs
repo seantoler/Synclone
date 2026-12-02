@@ -823,10 +823,19 @@ impl Engine {
         Ok(())
     }
 
+    /// Pause or resume a drive. While paused nothing moves for it, either
+    /// way (retest item 3): local changes are only recorded (as ops that
+    /// wait). Resuming runs them at once, and a scan catches anything the
+    /// OS did not report meanwhile; the usual three-way rules then apply,
+    /// so a file changed on both sides gets a conflict copy.
     pub fn set_paused(&self, id: DriveId, paused: bool) -> Result<()> {
-        let mut d = self.drive(id)?;
-        d.paused = paused;
-        self.db.update_drive(&d)?;
+        self.db.set_paused(id, paused)?;
+        if !paused {
+            self.db.run_drive_ops_now(id)?;
+            if self.drive(id)?.state == DriveState::Connected {
+                self.scan_drive(id)?;
+            }
+        }
         Ok(())
     }
 
