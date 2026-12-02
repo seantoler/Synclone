@@ -74,9 +74,21 @@ async fn service(setup_cloud: impl FnOnce(&Path)) -> S {
     )
     .unwrap();
     let account = format!("test-{tag}");
-    let d = Daemon::start(config(&base, &root, &account))
-        .await
-        .expect("the service starts");
+    // The first registration on GitHub's Dev Drive can be refused for a
+    // while (0x801F000F, "do not attach the filter at this time"), longer
+    // than the service's own retries. Only that is waited out, up to a
+    // minute; anything else fails the test.
+    let t = Instant::now();
+    let d = loop {
+        match Daemon::start(config(&base, &root, &account)).await {
+            Ok(d) => break d,
+            Err(e) if format!("{e:#}").contains("0x801F000F") && t.elapsed() < Duration::from_secs(60) => {
+                eprintln!("the filter is busy, waiting: {e:#}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(e) => panic!("the service starts: {e:#}"),
+        }
+    };
     let run = Some(tokio::spawn(d.clone().run()));
     // `run` imports the remote as a drive named after it.
     let t = Instant::now();
