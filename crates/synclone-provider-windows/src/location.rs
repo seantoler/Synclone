@@ -322,8 +322,6 @@ pub fn facts(path: &Path, own_root: Option<&Path>) -> Facts {
         f.unc = true;
         return f;
     }
-    #[cfg(test)]
-    eprintln!("DIAG facts: A volume path");
     let mut vol = vec![0u16; 300];
     let w = wide(path.as_os_str());
     let root = match unsafe { GetVolumePathNameW(PCWSTR(w.as_ptr()), &mut vol) } {
@@ -335,15 +333,11 @@ pub fn facts(path: &Path, own_root: Option<&Path>) -> Facts {
         f.unc = true;
         return f;
     }
-    #[cfg(test)]
-    eprintln!("DIAG facts: B drive type");
     let rw = wide(std::ffi::OsStr::new(&root));
     let kind = unsafe { GetDriveTypeW(PCWSTR(rw.as_ptr())) };
     f.volume_found = matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_REMOTE) || kind > DRIVE_REMOTE;
     f.network = kind == DRIVE_REMOTE;
     f.removable = kind == DRIVE_REMOVABLE || (kind == DRIVE_FIXED && on_usb_or_card(&f.drive));
-    #[cfg(test)]
-    eprintln!("DIAG facts: C fs info");
     let mut fs = vec![0u16; 64];
     if unsafe { GetVolumeInformationW(PCWSTR(rw.as_ptr()), None, None, None, None, Some(&mut fs)) }.is_ok() {
         f.file_system = from_wide(&fs);
@@ -351,27 +345,123 @@ pub fn facts(path: &Path, own_root: Option<&Path>) -> Facts {
     f.is_drive_root = path.parent().is_none() || s.trim_end_matches('\\').eq_ignore_ascii_case(&f.drive);
     f.is_file = path.is_file();
     f.not_empty = path.is_dir() && std::fs::read_dir(&path).map(|mut r| r.next().is_some()).unwrap_or(true);
-    #[cfg(test)]
-    eprintln!("DIAG facts: D temp");
     let temp = normalize(&std::env::temp_dir());
     f.in_temp = is_under(&path, &temp);
-    #[cfg(test)]
-    eprintln!("DIAG facts: E roots");
-    if let Ok(roots) = cloud_filter::root::active_roots() {
-        for r in roots {
-            #[cfg(test)]
-            eprintln!("DIAG facts: F root path");
-            let at = r.path();
-            if own_root.map(|o| is_under(&at, o) && is_under(o, &at)).unwrap_or(false) {
-                continue;
-            }
-            if is_under(&path, &at) || is_under(&at, &path) {
-                f.inside_cloud_folder = Some(r.display_name().to_string_lossy().to_string());
-                break;
-            }
+    for (name, at) in registered_sync_roots() {
+        if own_root.map(|o| is_under(&at, o) && is_under(o, &at)).unwrap_or(false) {
+            continue;
+        }
+        if is_under(&path, &at) || is_under(&at, &path) {
+            f.inside_cloud_folder = Some(name);
+            break;
         }
     }
     f
+}
+
+/// Every cloud folder registered on this computer (any app, any user):
+/// its display name and path. Read from the registry, where Windows keeps
+/// them (`SyncRootManager`), rather than through WinRT: on GitHub's
+/// Windows image the WinRT list crashed the process when asked from a
+/// plain thread (D-039).
+pub fn registered_sync_roots() -> Vec<(String, PathBuf)> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_SZ, RRF_RT_REG_SZ,
+    };
+    const BASE: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager";
+    let mut out = Vec::new();
+    unsafe {
+        let mut base = HKEY::default();
+        let bw = wide(std::ffi::OsStr::new(BASE));
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(bw.as_ptr()), None, KEY_READ, &mut base).is_err() {
+            return out;
+        }
+        for i in 0..4096u32 {
+            let mut name = [0u16; 512];
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(
+                base,
+                i,
+                Some(windows::core::PWSTR(name.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                break;
+            }
+            let id = String::from_utf16_lossy(&name[..len as usize]);
+            // The display name, unless it is a resource reference.
+            let mut display = [0u16; 512];
+            let mut size = (display.len() * 2) as u32;
+            let sub = wide(std::ffi::OsStr::new(&id));
+            let val = wide(std::ffi::OsStr::new("DisplayNameResource"));
+            let shown = if RegGetValueW(
+                base,
+                PCWSTR(sub.as_ptr()),
+                PCWSTR(val.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(display.as_mut_ptr() as *mut _),
+                Some(&mut size),
+            )
+            .is_ok()
+            {
+                from_wide(&display)
+            } else {
+                String::new()
+            };
+            let shown = if shown.is_empty() || shown.starts_with('@') {
+                id.split('!').next().unwrap_or(&id).to_string()
+            } else {
+                shown
+            };
+            let users = wide(std::ffi::OsStr::new(&format!("{id}\\UserSyncRoots")));
+            let mut uk = HKEY::default();
+            if RegOpenKeyExW(base, PCWSTR(users.as_ptr()), None, KEY_READ, &mut uk).is_err() {
+                continue;
+            }
+            for j in 0..256u32 {
+                let mut vname = [0u16; 256];
+                let mut vlen = vname.len() as u32;
+                let mut data = [0u8; 2048];
+                let mut dlen = data.len() as u32;
+                let mut kind = REG_SZ;
+                if RegEnumValueW(
+                    uk,
+                    j,
+                    Some(windows::core::PWSTR(vname.as_mut_ptr())),
+                    &mut vlen,
+                    None,
+                    Some(&mut kind.0),
+                    Some(data.as_mut_ptr()),
+                    Some(&mut dlen),
+                )
+                .is_err()
+                {
+                    break;
+                }
+                if kind != REG_SZ {
+                    continue;
+                }
+                let n = (dlen as usize).min(data.len()) / 2;
+                let w: Vec<u16> = (0..n)
+                    .map(|k| u16::from_le_bytes([data[2 * k], data[2 * k + 1]]))
+                    .collect();
+                let at = from_wide(&w);
+                if !at.is_empty() {
+                    out.push((shown.clone(), normalize(Path::new(&at))));
+                }
+            }
+            let _ = RegCloseKey(uk);
+        }
+        let _ = RegCloseKey(base);
+    }
+    out
 }
 
 /// Check a folder for the Synclone folder; the folder to use, or why not.
@@ -522,6 +612,15 @@ mod tests {
             // Some virtual machines and CI images have no disk device node
             // for the volume; the check then says "not USB", as before.
             None => eprintln!("NOTE: no disk device node found for {sys} here"),
+        }
+        // Other apps' cloud folders, read from the registry: a folder
+        // inside one is refused.
+        let roots = registered_sync_roots();
+        eprintln!("{} cloud folders registered here", roots.len());
+        assert!(roots.iter().all(|(_, p)| p.is_absolute()));
+        if let Some((name, at)) = roots.iter().find(|(_, p)| p.is_dir()) {
+            let f = facts(&at.join("Synclone"), None);
+            assert_eq!(f.inside_cloud_folder.as_deref(), Some(name.as_str()), "{f:?}");
         }
         for id in [
             "USBSTOR\\DISK&VEN_SANDISK",
