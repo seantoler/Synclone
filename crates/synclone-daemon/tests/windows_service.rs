@@ -17,6 +17,11 @@ use synclone_daemon::{Config, Daemon, ProviderKind};
 
 static N: AtomicU32 = AtomicU32::new(0);
 
+/// Windows refuses two sync root registrations at the same moment
+/// (0x801F000F, "do not attach the filter to the volume at this time"):
+/// these tests run one at a time.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct S {
     base: PathBuf,
     cloud: PathBuf,
@@ -169,6 +174,7 @@ async fn a_paused_drive_holds_every_change_and_resumes_by_the_usual_rules() {
     if !supported() {
         return;
     }
+    let _one = ONE_AT_A_TIME.lock().await;
     let s = service(|c| {
         std::fs::write(c.join("notes.txt"), b"first version").unwrap();
         std::fs::write(c.join("both.txt"), b"both, first").unwrap();
@@ -267,6 +273,7 @@ async fn choosing_the_folder_on_first_run_moves_the_running_service() {
     if !supported() {
         return;
     }
+    let _one = ONE_AT_A_TIME.lock().await;
     let n = N.fetch_add(1, Ordering::Relaxed);
     let tag = format!("{}-{n}", std::process::id());
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("svc{tag}"));
