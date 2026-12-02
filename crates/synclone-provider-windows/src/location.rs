@@ -191,7 +191,12 @@ mod pnp {
             {
                 return Vec::new();
             }
-            let mut list = vec![0u16; len as usize];
+            // Never an empty buffer: Windows writes the closing NUL even
+            // then, and an empty Vec's pointer points at nothing.
+            if len == 0 {
+                return Vec::new();
+            }
+            let mut list = vec![0u16; len as usize + 1];
             if CM_Get_Device_Interface_ListW(class, PCWSTR::null(), &mut list, CM_GET_DEVICE_INTERFACE_LIST_PRESENT)
                 != CR_SUCCESS
             {
@@ -237,7 +242,10 @@ mod pnp {
             {
                 return Vec::new();
             }
-            let mut list = vec![0u16; len as usize];
+            if len == 0 {
+                return Vec::new();
+            }
+            let mut list = vec![0u16; len as usize + 1];
             if CM_Get_Device_ID_ListW(PCWSTR(iw.as_ptr()), &mut list, CM_GETIDLIST_FILTER_REMOVALRELATIONS)
                 != CR_SUCCESS
             {
@@ -484,6 +492,14 @@ mod tests {
     /// opening any device (D-039), and it is not on USB or a card.
     #[test]
     fn the_system_drive_is_found_in_the_device_tree() {
+        // Every fixed drive here is looked up without harm (GitHub's runner
+        // has a ReFS Dev Drive as D:).
+        for letter in 'C'..='Z' {
+            let d = format!("{letter}:");
+            if std::path::Path::new(&format!("{d}\\")).exists() {
+                eprintln!("{d}: {:?} (USB or card: {})", disk_device_chain(&d), on_usb_or_card(&d));
+            }
+        }
         let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
         match disk_device_chain(&sys) {
             Some(chain) => {
