@@ -432,7 +432,7 @@ Why it lasted until sign-out cannot be shown from here. The likeliest explanatio
 
 Fixes:
 - The service moves itself, in one process: `location.set` writes the choice, and `run` returns. It releases the old folder first (`Daemon::release`, which disconnects the sync root) and shuts rclone down. `run_from_env` then starts again on the new folder.
-- Removing the old registration retries for up to 15 s while another process lets go.
+- Removing the old registration retries for up to 15 s while another process lets go. Registering retries 0x801F000F ("do not attach the filter to the volume at this time", the filter busy) for about 15 s too. A start of rclone that exits at once (its port taken meanwhile) tries another port.
 - If the new folder still cannot be connected, the service goes back to the previous one and records a plain reason (`folder-error.txt`, shown through `settings.get` as `location_error`).
 - The wizard waits for the service to answer from the new folder (`wait_service`). Any error shows in plain words with a **Try again** button.
 - A service that does not answer is now `rpc::NotRunning`. Windows show "Synclone's background service is not running right now. Try again in a moment." with no pipe name, log path or command; the CLI keeps the technical text.

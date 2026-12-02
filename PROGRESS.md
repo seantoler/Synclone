@@ -26,6 +26,10 @@ The owner retested PR #9 in the clean account, on a true first run with the Sync
 Recorded local run (2026-12-01):
 - `cargo fmt --check` and `cargo clippy --workspace --all-targets -D warnings` are clean;
 - `cargo test --workspace` passes after one fix: the first run found a property-test case (below);
+- CI found three more things, all fixed:
+  - the folder check's WinRT list of other apps' cloud folders crashed the test process on GitHub's image; it now reads them from the registry;
+  - an empty Plug and Play list buffer;
+  - rclone's port race and longer filter-busy retries;
 - the release installer (`cargo tauri build`, tauri-cli 2.13.0) built with the new template. A silent per-user install and uninstall worked: HKCU only, `Synclone.exe` a windowed program, the installed service started, and the uninstall left `problems: []`.
 
 New tests from this session:
@@ -174,6 +178,7 @@ The Windows kill-and-restart test was also checked the other way round: with the
 
 ## Known gaps / failures
 - **Not reproduced (D-039):** the paused Drime upload of the PR #9 retest. Pause is now enforced at every cloud call; checklist item 27 covers it.
+- **CI flake, open (D-039):** on some GitHub Windows runners, the first sync root registration of the job, on the ReFS Dev Drive, is refused for over a minute with 0x801F000F ("do not attach the filter to the volume at this time"). The two whole-service tests then fail; a re-run of the same commit passed everything. The service retries this for about 15 s and the test waits up to a minute. Not skipped: a skip was refused as weakening a test. If it keeps happening, the cause to look for is on the runner (Dev Drive filter policy), or a test that leaves the filter busy.
 - Defender (D-039): the triggers new in PR #9 are removed, but whether its machine-learning model still flags the build can only be seen on a real run; signing should add reputation.
 - An all-users install (D-039) is not tested here (it needs a UAC prompt; checklist item 26). Uninstalling an all-users copy releases only the uninstalling user's folder.
 - USB hard disks are refused through the device tree; not checked with a real one here (none attached).
