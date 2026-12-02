@@ -32,3 +32,9 @@ pub use explorer::open_folders as open_explorer_folders;
 pub use provider::{in_sync, WindowsProvider, WindowsProviderConfig};
 #[cfg(windows)]
 pub use win::{attributes, is_dehydrated, is_pinned, Attr};
+
+/// Whether this Windows has the Cloud Files API (some server images do not).
+#[cfg(windows)]
+pub fn cloud_files_supported() -> bool {
+    cloud_filter::root::is_supported().unwrap_or(false)
+}
