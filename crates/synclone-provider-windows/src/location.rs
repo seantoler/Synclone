@@ -322,6 +322,8 @@ pub fn facts(path: &Path, own_root: Option<&Path>) -> Facts {
         f.unc = true;
         return f;
     }
+    #[cfg(test)]
+    eprintln!("DIAG facts: A volume path");
     let mut vol = vec![0u16; 300];
     let w = wide(path.as_os_str());
     let root = match unsafe { GetVolumePathNameW(PCWSTR(w.as_ptr()), &mut vol) } {
@@ -333,11 +335,15 @@ pub fn facts(path: &Path, own_root: Option<&Path>) -> Facts {
         f.unc = true;
         return f;
     }
+    #[cfg(test)]
+    eprintln!("DIAG facts: B drive type");
     let rw = wide(std::ffi::OsStr::new(&root));
     let kind = unsafe { GetDriveTypeW(PCWSTR(rw.as_ptr())) };
     f.volume_found = matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_REMOTE) || kind > DRIVE_REMOTE;
     f.network = kind == DRIVE_REMOTE;
     f.removable = kind == DRIVE_REMOVABLE || (kind == DRIVE_FIXED && on_usb_or_card(&f.drive));
+    #[cfg(test)]
+    eprintln!("DIAG facts: C fs info");
     let mut fs = vec![0u16; 64];
     if unsafe { GetVolumeInformationW(PCWSTR(rw.as_ptr()), None, None, None, None, Some(&mut fs)) }.is_ok() {
         f.file_system = from_wide(&fs);
@@ -345,10 +351,16 @@ pub fn facts(path: &Path, own_root: Option<&Path>) -> Facts {
     f.is_drive_root = path.parent().is_none() || s.trim_end_matches('\\').eq_ignore_ascii_case(&f.drive);
     f.is_file = path.is_file();
     f.not_empty = path.is_dir() && std::fs::read_dir(&path).map(|mut r| r.next().is_some()).unwrap_or(true);
+    #[cfg(test)]
+    eprintln!("DIAG facts: D temp");
     let temp = normalize(&std::env::temp_dir());
     f.in_temp = is_under(&path, &temp);
+    #[cfg(test)]
+    eprintln!("DIAG facts: E roots");
     if let Ok(roots) = cloud_filter::root::active_roots() {
         for r in roots {
+            #[cfg(test)]
+            eprintln!("DIAG facts: F root path");
             let at = r.path();
             if own_root.map(|o| is_under(&at, o) && is_under(o, &at)).unwrap_or(false) {
                 continue;
