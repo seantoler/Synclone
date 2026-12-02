@@ -48,6 +48,17 @@ pub const UI_METHODS: &[&str] = &[
     "attention.retry",
 ];
 
+/// An error as a window shows it. The service not answering is said in
+/// plain words: no pipe names, log paths or commands in the default UI
+/// (PLAN.md section 6.4, retest item 2).
+pub fn window_error(e: &anyhow::Error) -> String {
+    if synclone_daemon::rpc::is_not_running(e) {
+        synclone_daemon::rpc::NOT_RUNNING_TEXT.to_string()
+    } else {
+        format!("{e:#}")
+    }
+}
+
 /// A connection to the daemon (socket path or pipe name).
 #[derive(Debug, Clone)]
 pub struct Client {

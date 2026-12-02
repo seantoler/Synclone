@@ -183,7 +183,36 @@ async fn wizard_and_trash_windows_through_webdriver() {
     let busy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("wd-busy-{}", std::process::id()));
     std::fs::create_dir_all(&busy).unwrap();
     std::fs::write(busy.join("file.txt"), b"x").unwrap();
+    // A folder with files in it: a new Synclone folder inside it, and the
+    // wizard says so before Next (retest of PR #9, item 2).
     type_into(&c, "#where-path", &busy.display().to_string()).await;
+    wait_visible(&c, "#where-final", 15).await;
+    let want = busy.join("Synclone").display().to_string();
+    let t = std::time::Instant::now();
+    let fin = loop {
+        let fin = c
+            .find(Locator::Css("#where-final"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        if fin.ends_with(&want) || t.elapsed() > Duration::from_secs(10) {
+            break fin;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(fin.ends_with(&want), "the final folder is shown: {fin}");
+    let hint = c
+        .find(Locator::Css("#step-where .hint"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(hint.contains("makes a new folder called Synclone inside it"), "{hint}");
+    // Something that cannot be used is refused in plain words.
+    type_into(&c, "#where-path", "Synclone").await;
     click(&c, "#where-next").await;
     wait_visible(&c, "#where-error", 15).await;
     let err = c
@@ -193,7 +222,7 @@ async fn wizard_and_trash_windows_through_webdriver() {
         .text()
         .await
         .unwrap();
-    assert!(err.contains("not empty"), "{err}");
+    assert!(err.contains("Type a full folder path"), "{err}");
     shot(&c, "0-wizard-where").await;
     let _ = std::fs::remove_dir_all(&busy);
     type_into(&c, "#where-path", &default).await;

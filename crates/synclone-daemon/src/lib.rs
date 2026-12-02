@@ -130,6 +130,19 @@ pub fn location_file(state_dir: &Path) -> PathBuf {
     state_dir.join("folder.txt")
 }
 
+/// Why the folder chosen on first run could not be used (plain words for
+/// the wizard); the service went back to the previous folder.
+pub fn location_error_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("folder-error.txt")
+}
+
+/// The reason written by [`location_error_file`], if any.
+pub fn location_error(state_dir: &Path) -> Option<String> {
+    let s = std::fs::read_to_string(location_error_file(state_dir)).ok()?;
+    let s = s.trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
 /// The Synclone folder chosen on first run, if one was.
 pub fn chosen_location(state_dir: &Path) -> Option<PathBuf> {
     let s = std::fs::read_to_string(location_file(state_dir)).ok()?;
@@ -186,6 +199,10 @@ pub struct Daemon {
     pub config: Config,
     wake: Arc<Notify>,
     stop: tokio::sync::watch::Sender<bool>,
+    /// A new Synclone folder was chosen (first run): `run` returns and
+    /// [`run_from_env`] starts again on it, in this same process.
+    restart: std::sync::atomic::AtomicBool,
+    restart_now: Arc<Notify>,
 }
 
 impl Daemon {
@@ -270,6 +287,8 @@ impl Daemon {
             config,
             wake: Arc::new(Notify::new()),
             stop,
+            restart: Default::default(),
+            restart_now: Arc::new(Notify::new()),
         }))
     }
 
@@ -307,14 +326,19 @@ impl Daemon {
         }
         let server = self.clone().serve();
         let mut stop = self.stop.subscribe();
-        tokio::select! {
-            r = server => { r?; }
-            _ = stop.changed() => {}
-        }
+        let result = tokio::select! {
+            r = server => r,
+            _ = stop.changed() => Ok(()),
+            _ = self.restart_now.notified() => Ok(()),
+        };
         for t in tasks {
             t.abort();
         }
+        // Let go of the Synclone folder first: a service started next (or
+        // this one, on a newly chosen folder) can take it over at once.
+        self.release();
         self.rclone.shutdown().await;
+        result?;
         #[cfg(unix)]
         let _ = std::fs::remove_file(&self.config.socket);
         Ok(())
@@ -322,6 +346,17 @@ impl Daemon {
 
     pub fn shutdown(&self) {
         self.stop.send_replace(true);
+    }
+
+    /// Let go of the Synclone folder (Windows: disconnect from the sync
+    /// root), so another service can connect to it straight away.
+    pub fn release(&self) {
+        self.engine.provider.disconnect();
+    }
+
+    /// Whether `run` returned to start again on a newly chosen folder.
+    pub fn restart_requested(&self) -> bool {
+        self.restart.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn ops_loop(&self) {
@@ -477,6 +512,8 @@ impl Daemon {
             "sync_root": self.config.sync_root,
             // Chosen on first run only, before any cloud is added (item 8).
             "sync_root_can_change": self.engine.drives()?.is_empty(),
+            // The folder chosen on first run could not be connected (D-039).
+            "location_error": location_error(&self.config.state_dir),
             "state_dir": self.config.state_dir,
         }))
     }
@@ -975,8 +1012,9 @@ impl Daemon {
                 json!({ "items": items })
             }
             // Where the Synclone folder lives: chosen on first run, before
-            // any cloud is added (retest item 8). The app restarts the
-            // service afterwards; the service then registers the new folder.
+            // any cloud is added (retest item 8). The service then starts
+            // again on it, in this same process (D-039): it lets go of the
+            // old folder itself, so nothing races for Windows' registration.
             "location.check" | "location.set" => {
                 let path = p
                     .get("path")
@@ -1004,7 +1042,15 @@ impl Daemon {
                 std::fs::create_dir_all(&checked).with_context(|| format!("creating {}", checked.display()))?;
                 std::fs::create_dir_all(&self.config.state_dir)?;
                 std::fs::write(location_file(&self.config.state_dir), checked.display().to_string())?;
+                let _ = std::fs::remove_file(location_error_file(&self.config.state_dir));
                 tracing::info!("the Synclone folder will be {}", checked.display());
+                // After this answer is on its way.
+                self.restart.store(true, std::sync::atomic::Ordering::SeqCst);
+                let now = self.restart_now.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    now.notify_one();
+                });
                 json!({ "ok": true, "path": checked, "changed": true })
             }
             "attention.retry" => {
@@ -1039,16 +1085,57 @@ pub fn init_logging() {
 
 /// Entry point used by both `synclone-daemon` and `synclonectl daemon`.
 pub async fn run_from_env() -> Result<()> {
-    let config = Config::from_env();
-    let logs = config.state_dir.join("logs");
-    std::fs::create_dir_all(&logs)?;
-    let d = Daemon::start(config).await?;
-    let d2 = d.clone();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        d2.shutdown();
+    let mut moved = false;
+    loop {
+        let config = Config::from_env();
+        let logs = config.state_dir.join("logs");
+        std::fs::create_dir_all(&logs)?;
+        let state_dir = config.state_dir.clone();
+        let d = match Daemon::start(config).await {
+            Ok(d) => d,
+            // The folder just chosen on first run cannot be used: say why,
+            // in plain words, and carry on with the previous one (D-039).
+            Err(e) if moved && location_file(&state_dir).exists() => {
+                tracing::error!("{e:#}");
+                let _ = std::fs::write(location_error_file(&state_dir), plain_location_error(&e));
+                let _ = std::fs::remove_file(location_file(&state_dir));
+                moved = false;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let d2 = d.clone();
+        let ctrl_c = tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            d2.shutdown();
+        });
+        let r = d.clone().run().await;
+        ctrl_c.abort();
+        if r.is_ok() && d.restart_requested() {
+            tracing::info!("starting again on the newly chosen Synclone folder");
+            moved = true;
+            continue;
+        }
+        return r;
+    }
+}
+
+/// What the wizard says when the folder chosen on first run could not be
+/// connected to Windows. No codes, paths or commands (PLAN.md section 6.4).
+pub fn plain_location_error(e: &anyhow::Error) -> String {
+    let busy = e.chain().any(|c| {
+        let s = c.to_string();
+        s.contains("0x8007017C") || s.contains("cloud operation is invalid")
     });
-    d.run().await
+    if busy {
+        "Windows is still busy with the previous Synclone folder, so the new one could not be set up yet. \
+         Synclone kept the previous folder. Wait a moment, then try again."
+            .into()
+    } else {
+        "Synclone could not set up its folder there, so it kept the previous one. \
+         Try again, or choose another folder."
+            .into()
+    }
 }
 
 /// What the "Add cloud storage" wizard needs to sign in to a service
