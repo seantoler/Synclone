@@ -452,10 +452,14 @@ impl WindowsProvider {
                 .with_path(&root)?;
             match id.register(info) {
                 Ok(()) => break,
-                Err(e) if attempt < 4 => {
+                // 0x801F000F, "do not attach the filter to the volume at this
+                // time": the filter is busy with another registration (seen
+                // on GitHub's Dev Drive for several seconds); keep trying
+                // for about 15 s.
+                Err(e) if attempt < 4 || (e.code().0 as u32 == 0x801F_000F && attempt < 12) => {
                     attempt += 1;
                     tracing::info!("registering the Synclone folder (attempt {attempt}): {e}");
-                    std::thread::sleep(Duration::from_millis(300 * attempt));
+                    std::thread::sleep(Duration::from_millis(300 * attempt.min(5)));
                 }
                 Err(e) => return Err(anyhow!(e).context("registering the Synclone folder with Windows")),
             }
