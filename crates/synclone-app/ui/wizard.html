@@ -15,11 +15,14 @@
       add your first cloud.</p>
     <label for="where-path">Synclone folder</label>
     <input type="text" id="where-path" autocomplete="off" spellcheck="false">
-    <div class="hint">An empty folder, or a new one, on a drive inside this computer. For example D:\Synclone.</div>
+    <div class="hint">A folder on a drive inside this computer, for example D:\Synclone. If the folder you
+      choose already has files in it, Synclone makes a new folder called Synclone inside it.</div>
+    <p id="where-final" class="hint hidden" role="status"></p>
     <p id="where-busy" class="hidden" role="status"><span class="spinner"></span> Setting up the Synclone folder…</p>
     <div id="where-error" class="error hidden"></div>
     <div class="actions">
       <button id="where-browse" class="left">Choose a folder…</button>
+      <button id="where-retry" class="hidden">Try again</button>
       <button id="where-next" class="primary">Next</button>
     </div>
   </section>

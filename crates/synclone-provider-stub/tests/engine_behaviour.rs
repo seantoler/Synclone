@@ -796,3 +796,59 @@ async fn a_folder_that_arrives_whole_uploads_its_contents() {
     assert_eq!(h.remote("album/disc 2/b.mp3").as_deref(), Some(&b"track b"[..]));
     assert!(h.remote("album/desktop.ini").is_none(), "ignored files stay here");
 }
+
+// ---------------------------------------------------------------- pause
+
+/// Retest item 3 (D-039): a paused drive sends nothing to the cloud and
+/// takes nothing from it, whatever path the engine is on. Here a step
+/// that read the drive before it was paused (as a running op, or a long
+/// poll, holds it) still sends nothing: every cloud call reads the paused
+/// flag at that moment. Resuming then syncs by the usual rules.
+#[tokio::test]
+async fn a_step_that_read_the_drive_before_the_pause_sends_nothing() {
+    let h = harness().await;
+    h.put("a.txt", b"one");
+    h.put("b.txt", b"bee");
+    h.sync().await;
+    h.open("a.txt").await;
+    h.open("b.txt").await;
+    let before_pause = h.eng.drive(h.d.id).unwrap();
+    h.eng.set_paused(h.d.id, true).unwrap();
+    h.mock.clear_calls();
+    h.write_local("a.txt", b"edited while paused");
+    std::fs::rename(h.local("b.txt"), h.local("c.txt")).unwrap();
+    let r = h
+        .eng
+        .reconcile(&before_pause, &rp("a.txt"), synclone_core::engine::sync::Want::Sync)
+        .await;
+    assert!(
+        r.is_err() || matches!(r, Ok(synclone_core::engine::sync::Outcome::Defer { .. })),
+        "{r:?}"
+    );
+    let r = h.eng.apply_local_move(&before_pause, &rp("b.txt"), &rp("c.txt")).await;
+    assert!(
+        r.is_err() || matches!(r, Ok(synclone_core::engine::sync::Outcome::Defer { .. })),
+        "{r:?}"
+    );
+    // The OS's report of the rename, recorded as an op that waits.
+    h.eng
+        .handle_event(ProviderEvent::LocalRenamed {
+            drive: h.d.id,
+            from: rp("b.txt"),
+            to: rp("c.txt"),
+        })
+        .unwrap();
+    // A stale copy of the drive written back does not resume it either.
+    h.eng.db.update_drive(&before_pause).unwrap();
+    assert!(h.eng.drive(h.d.id).unwrap().paused);
+    h.eng.run_until_idle(true, 20).await.unwrap();
+    assert_eq!(h.mock.remote_write_calls(), 0, "a remote write while paused");
+    assert_eq!(h.mock.count("operations/copyfile"), 0, "a transfer while paused");
+    assert_eq!(h.remote("a.txt").unwrap(), b"one");
+
+    h.eng.set_paused(h.d.id, false).unwrap();
+    h.eng.run_until_idle(true, 50).await.unwrap();
+    assert_eq!(h.remote("a.txt").unwrap(), b"edited while paused");
+    assert_eq!(h.remote("c.txt").unwrap(), b"bee");
+    assert!(h.remote("b.txt").is_none());
+}

@@ -100,6 +100,32 @@ pub fn default_pipe_name() -> String {
     format!(r"\\.\pipe\{}-{}", synclone_core::APP_ID, user)
 }
 
+/// The service does not answer at all (not started, or stopping). Its
+/// text is for the CLI and logs; windows show [`NOT_RUNNING_TEXT`].
+#[derive(Debug)]
+pub struct NotRunning(pub String);
+
+impl std::fmt::Display for NotRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Synclone is not running ({}). Start it with `synclonectl daemon`.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NotRunning {}
+
+/// What a window says when the service does not answer (PLAN §6.4: no
+/// pipe names, log paths or commands in the default UI).
+pub const NOT_RUNNING_TEXT: &str = "Synclone's background service is not running right now. Try again in a moment.";
+
+/// Whether `e` is (or wraps) a [`NotRunning`].
+pub fn is_not_running(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<NotRunning>().is_some())
+}
+
 /// Connect to the daemon at `addr` (socket path or pipe name) and call.
 pub async fn call(
     addr: &str,
@@ -109,9 +135,9 @@ pub async fn call(
 ) -> anyhow::Result<Value> {
     #[cfg(unix)]
     {
-        let s = tokio::net::UnixStream::connect(addr).await.map_err(|e| {
-            anyhow::anyhow!("Synclone is not running (cannot reach {addr}: {e}). Start it with `synclonectl daemon`.")
-        })?;
+        let s = tokio::net::UnixStream::connect(addr)
+            .await
+            .map_err(|e| anyhow::Error::new(NotRunning(format!("cannot reach {addr}: {e}"))))?;
         call_on(s, method, params, on_event).await
     }
     #[cfg(windows)]
@@ -126,11 +152,7 @@ pub async fn call(
                     tries += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
-                Err(e) => {
-                    anyhow::bail!(
-                        "Synclone is not running (cannot reach {addr}: {e}). Start it with `synclonectl daemon`."
-                    )
-                }
+                Err(e) => return Err(anyhow::Error::new(NotRunning(format!("cannot reach {addr}: {e}")))),
             }
         };
         call_on(s, method, params, on_event).await

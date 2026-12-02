@@ -6,6 +6,15 @@ name: Windows release
 #   nothing here publishes.
 # - A pull request touching packaging, or a manual run: build only, and keep
 #   the installer as a workflow artifact.
+#
+# Code signing (D-039): with Microsoft Artifact Signing, through GitHub OIDC
+# (a federated credential; there is no client secret anywhere). It is on
+# when the repository variable ARTIFACT_SIGNING_ACCOUNT is set, and only for
+# tags and manual runs, in the "release" environment, which is what the
+# federated credential trusts. Pull requests always build unsigned. Signed:
+# rclone.exe (MIT licensed, published unsigned), Synclone.exe, the
+# uninstaller and the installer, each timestamped by Microsoft.
+# HUMAN_TODO 8 has the Azure and GitHub setup.
 
 on:
   push:
@@ -22,6 +31,8 @@ on:
 
 permissions:
   contents: write
+  # The OIDC token azure/login exchanges for an Azure sign-in.
+  id-token: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,6 +44,14 @@ jobs:
   windows-installer:
     runs-on: windows-latest
     timeout-minutes: 60
+    # The federated credential trusts this environment. Pull requests get a
+    # separate one, so nothing they run can sign.
+    environment: ${{ github.event_name == 'pull_request' && 'pull-request' || 'release' }}
+    env:
+      SIGN: ${{ github.event_name != 'pull_request' && vars.ARTIFACT_SIGNING_ACCOUNT != '' }}
+      ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+      ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+      ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -54,7 +73,40 @@ jobs:
           fi
       - name: Install the Tauri CLI
         shell: bash
+        # 2.13.0: crates/synclone-app/windows/installer.nsi is a copy of its
+        # NSIS template; update both together.
         run: cargo tauri --version 2>/dev/null || cargo install tauri-cli --version 2.13.0 --locked
+      - name: Sign in to Azure (OIDC, for code signing)
+        if: env.SIGN == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Set up code signing
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          # Microsoft's Artifact Signing client (the signtool dlib).
+          $dir = "$env:RUNNER_TEMP\artifact-signing"
+          nuget install Microsoft.ArtifactSigning.Client -Version 1.0.128 -OutputDirectory $dir -NonInteractive
+          $dlib = Get-ChildItem -Recurse "$dir\*\bin\x64\Azure.CodeSigning.Dlib.dll" | Select-Object -First 1
+          if (-not $dlib) { throw 'Azure.CodeSigning.Dlib.dll not found' }
+          "ARTIFACT_SIGNING_DLIB=$($dlib.FullName)" >> $env:GITHUB_ENV
+          # Tauri signs Synclone.exe, the uninstaller and the installer with
+          # this command (bundle.windows.signCommand; %1 is the file).
+          $script = (Resolve-Path scripts/sign-windows.ps1).Path
+          $cfg = Get-Content crates/synclone-app/tauri.release.conf.json -Raw | ConvertFrom-Json
+          $cfg.bundle.windows | Add-Member -NotePropertyName signCommand -NotePropertyValue "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script`" %1"
+          $cfg | ConvertTo-Json -Depth 20 | Set-Content crates/synclone-app/tauri.release.conf.json -Encoding utf8
+      - name: Sign rclone.exe
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: ./scripts/sign-windows.ps1 vendor/rclone/windows-amd64/rclone.exe
+      - name: Unsigned build
+        if: env.SIGN != 'true'
+        shell: bash
+        run: echo "::warning::Built WITHOUT a code signature (Artifact Signing is not set up, or this is a pull request)."
       - name: Third-party license notices
         run: python scripts/third-party-licenses.py
       - name: Build the installer
@@ -97,6 +149,17 @@ jobs:
           foreach ($f in 'rclone.exe', 'licenses/rclone-COPYING.txt', 'licenses/THIRD-PARTY-LICENSES.txt') {
             if (-not (Test-Path "target/release/$f")) { throw "missing next to the app: $f" }
           }
+      - name: Check the signatures
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          $files = @('target/release/Synclone.exe', 'target/release/rclone.exe') + @(Get-ChildItem dist/*.exe | ForEach-Object FullName)
+          foreach ($f in $files) {
+            $s = Get-AuthenticodeSignature $f
+            if ($s.Status -ne 'Valid' -or -not $s.TimeStamperCertificate) { throw "$f is not signed and timestamped: $($s.Status)" }
+            "$f : $($s.SignerCertificate.Subject)"
+          }
+          "::notice::Signed with Artifact Signing."
       - uses: actions/upload-artifact@v4
         with:
           name: synclone-windows-installer

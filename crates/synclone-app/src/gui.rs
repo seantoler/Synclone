@@ -63,7 +63,7 @@ pub fn run() {
             close_self,
             quit_app,
             pick_folder,
-            restart_service,
+            wait_service,
             advanced_mode
         ])
         .setup(move |app| {
@@ -395,7 +395,7 @@ async fn rpc(state: State<'_, Arc<AppState>>, method: String, params: Option<Val
         .client
         .ui_call(&method, params.unwrap_or(json!({})))
         .await
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| synclone_app::window_error(&e))
 }
 
 /// Sign in to a service; the sign-in page, if any, opens in the browser and
@@ -497,11 +497,12 @@ async fn pick_folder(app: AppHandle, start: Option<String>) -> Option<String> {
         .map(|p| p.display().to_string())
 }
 
-/// After a new Synclone folder was chosen: the service registers it when
-/// it starts again.
+/// After a new Synclone folder was chosen: the service moves onto it by
+/// itself, in the same process (D-039). Wait until it answers from there.
+/// The error, if any, is in plain words for the window.
 #[tauri::command]
-async fn restart_service(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    daemon::restart(&state.client).await.map_err(|e| format!("{e:#}"))
+async fn wait_service(state: State<'_, Arc<AppState>>, path: String) -> Result<(), String> {
+    synclone_app::daemon::wait_for_folder(&state.client, &path).await
 }
 
 // Async, so neither runs on the main thread inside WebView2's callback.

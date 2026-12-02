@@ -256,6 +256,32 @@ impl Inner {
         let mut ph = Placeholder::open(path).with_context(|| format!("opening {}", path.display()))?;
         ph.mark_pin(state, PinOptions::default())
             .with_context(|| format!("setting the pin state of {}", path.display()))?;
+        drop(ph);
+        win::notify_shell(path);
+        Ok(())
+    }
+
+    /// A file or folder that has just become a placeholder (added here,
+    /// now uploaded) is an ordinary download: no pin state of its own,
+    /// unless its folder is kept on this device, whose setting it shares.
+    /// Windows copies the pin attribute along with a file, so one from a
+    /// folder kept on the device (a OneDrive-backed Desktop, say) arrived
+    /// as "Always keep on this device", and one from a freed folder as
+    /// "Free up space" (retest item 4, D-039).
+    pub fn settle_new_pin(&self, path: &Path) -> Result<()> {
+        let Some(a) = win::attributes(path) else { return Ok(()) };
+        let parent_kept = path
+            .parent()
+            .and_then(win::attributes)
+            .map(win::Attr::pinned)
+            .unwrap_or(false);
+        if parent_kept {
+            if !a.pinned() {
+                self.set_pin(path, PinState::Pinned)?;
+            }
+        } else if a.pinned() || a.unpinned() {
+            self.set_pin(path, PinState::Unspecified)?;
+        }
         Ok(())
     }
 
@@ -304,6 +330,7 @@ impl Inner {
             if let Err(e) = r {
                 tracing::warn!("{e:#}");
             }
+            win::notify_shell(path);
         }
     }
 
@@ -359,6 +386,10 @@ pub struct WindowsProvider {
     id: SyncRootId,
 }
 
+/// How long [`WindowsProvider::start`] waits for another process to let go
+/// of the previous Synclone folder.
+const MOVE_WAIT: Duration = Duration::from_secs(15);
+
 fn root_id(account: &str) -> Result<SyncRootId> {
     Ok(SyncRootIdBuilder::new(APP_NAME)
         .user_security_id(SecurityId::current_user()?)
@@ -380,7 +411,21 @@ impl WindowsProvider {
         if id.is_registered()? {
             let at = id.info().map(|i| i.path()).ok();
             if at.as_deref().map(paths::key) != Some(paths::key(&root)) {
-                id.unregister().context("moving the Synclone folder")?;
+                // Windows refuses while another process is still connected
+                // to the old folder (0x8007017C, "the cloud operation is
+                // invalid"): a service that is still on its way out. Give
+                // it time to let go (retest item 2, D-039).
+                let t = std::time::Instant::now();
+                loop {
+                    match id.unregister() {
+                        Ok(()) => break,
+                        Err(e) if t.elapsed() < MOVE_WAIT => {
+                            tracing::info!("the previous Synclone folder is still in use, waiting: {e}");
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        Err(e) => return Err(anyhow!(e).context("moving the Synclone folder")),
+                    }
+                }
                 // The folder chosen on first run (retest item 8): the old,
                 // default one goes if nothing is in it.
                 if let Some(old) = at {
@@ -407,10 +452,14 @@ impl WindowsProvider {
                 .with_path(&root)?;
             match id.register(info) {
                 Ok(()) => break,
-                Err(e) if attempt < 4 => {
+                // 0x801F000F, "do not attach the filter to the volume at this
+                // time": the filter is busy with another registration (seen
+                // on GitHub's Dev Drive for several seconds); keep trying
+                // for about 15 s.
+                Err(e) if attempt < 4 || (e.code().0 as u32 == 0x801F_000F && attempt < 12) => {
                     attempt += 1;
                     tracing::info!("registering the Synclone folder (attempt {attempt}): {e}");
-                    std::thread::sleep(Duration::from_millis(300 * attempt));
+                    std::thread::sleep(Duration::from_millis(300 * attempt.min(5)));
                 }
                 Err(e) => return Err(anyhow!(e).context("registering the Synclone folder with Windows")),
             }
@@ -476,6 +525,15 @@ impl WindowsProvider {
     /// Whether sync root `account` is registered for this user.
     pub fn is_registered(account: &str) -> Result<bool> {
         Ok(root_id(account)?.is_registered()?)
+    }
+
+    /// Where sync root `account` is registered, if it is.
+    pub fn registered_path(account: &str) -> Result<Option<PathBuf>> {
+        let id = root_id(account)?;
+        if !id.is_registered()? {
+            return Ok(None);
+        }
+        Ok(Some(id.info()?.path()))
     }
 
     /// Remove a sync root registration left behind (tests, uninstall).
@@ -579,6 +637,10 @@ impl Drop for WindowsProvider {
 }
 
 impl Provider for WindowsProvider {
+    fn disconnect(&self) {
+        self.conn.lock().unwrap().take();
+    }
+
     fn register_drive(&self, drive: &Drive) -> Result<()> {
         self.inner.unregistering.lock().unwrap().remove(&drive.id);
         // A disconnected drive's kept files were shown as not synced.
@@ -586,7 +648,9 @@ impl Provider for WindowsProvider {
         if dir.is_dir() {
             self.inner.unexclude_tree(&dir);
         }
-        self.inner.ensure_drive_folder(drive)
+        self.inner.ensure_drive_folder(drive)?;
+        win::notify_shell(&dir);
+        Ok(())
     }
 
     fn unregister_drive(&self, drive: &Drive) -> Result<()> {
@@ -720,6 +784,8 @@ impl Provider for WindowsProvider {
                 }
                 ph.update(UpdateOptions::default().mark_in_sync().dehydrate(), None)
                     .with_context(|| format!("freeing {path}"))?;
+                drop(ph);
+                win::notify_shell(&full);
                 Ok(())
             }
             LocalState::Downloaded => {
@@ -1014,7 +1080,11 @@ impl Provider for WindowsProvider {
         }
         let mut ph = win32_placeholder(&full, false)?;
         match ph.update(UpdateOptions::default().mark_in_sync(), None) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                drop(ph);
+                win::notify_shell(&full);
+                Ok(())
+            }
             // Busy in another program: the next look at it tries again.
             Err(e) if e.code() == windows::Win32::Foundation::ERROR_SHARING_VIOLATION.to_hresult() => Ok(()),
             Err(e) => Err(anyhow!(e).context(format!("marking {path} as synced"))),
@@ -1037,6 +1107,8 @@ impl Provider for WindowsProvider {
                 let mut ph = win32_placeholder(&full, false)?;
                 ph.update(UpdateOptions::default().mark_in_sync(), None)
                     .with_context(|| format!("marking the folder {path} as synced"))?;
+                drop(ph);
+                win::notify_shell(&full);
                 Ok(())
             }
             None => {
@@ -1051,6 +1123,10 @@ impl Provider for WindowsProvider {
                     None,
                 )
                 .with_context(|| format!("marking the folder {path} as synced"))?;
+                drop(ph);
+                // A folder moved in carries the pin attribute it had.
+                self.inner.settle_new_pin(&full)?;
+                win::notify_shell(&full);
                 Ok(())
             }
         }
@@ -1168,11 +1244,14 @@ fn mark_synced(
         ph.convert_to_placeholder(opts, None)
             .with_context(|| format!("marking {path} as synced"))?;
         drop(ph);
+        inner.settle_new_pin(full)?;
         tracing::debug!("{path} converted: {:?}", win::attributes(full));
     } else {
         ph.update(UpdateOptions::default().blob(&blob).mark_in_sync(), None)
             .with_context(|| format!("marking {path} as synced"))?;
+        drop(ph);
     }
+    win::notify_shell(full);
     Ok(())
 }
 

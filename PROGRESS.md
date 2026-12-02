@@ -1,8 +1,48 @@
 # Progress
 
-_Last updated: 2026-12-01 (Windows 11 PC session; the alpha.1 retest fixes, branch `alpha1-retest-fixes`)._
+_Last updated: 2026-12-01 (Windows 11 PC session; the PR #9 retest fixes, branch `pr9-retest-fixes`)._
 
-## Current work: the last fixes before the 0.1.0-alpha.1 pre-release (D-038)
+## Current work: what the retest of PR #9 found (D-039)
+
+The owner retested PR #9 in the clean account, on a true first run with the Synclone folder on `D:\Synclone`. Most of it passed. The version stays `0.1.0-alpha.1`; no tag, nothing published.
+
+- [x] 1a. Defender's `Behavior:Win32/DefenseEvasion.A!ml`. Defender's records (readable on this PC) put the detection during first-run use, 4.5 minutes after launch. The two behaviours new in PR #9 there are removed:
+  - raw volume access (`\\.\D:` plus `DeviceIoControl`; now Plug and Play lookups that open no device);
+  - the app killing and re-spawning its own hidden service.
+
+  The service is also started without hidden or detached flags. Whether Defender's model still flags the build can only be seen in the retest.
+- [x] 1b. The release workflow signs with Artifact Signing through GitHub OIDC (Synclone.exe, rclone.exe, the uninstaller, the installer; Microsoft timestamps). It stays unsigned until the repository variables exist. Owner steps: HUMAN_TODO 8.
+- [x] 2. First-run folder: reproduced exactly (0x8007017C while the old service was still connected). The service now moves onto the chosen folder in its own process, waits for a lingering holder, falls back to the old folder with a plain reason, and the wizard offers Try again. The final path shows before Next; the hint is fixed; no pipe names or commands in windows.
+- [x] 3. Pause:
+  - the exact immediate upload was **not reproduced**; the whole service held every kind of change;
+  - pause is now enforced at every cloud call, read fresh from the database, and a stale copy of a drive can no longer resume it;
+  - found and fixed: a ReplaceFile save made while the cloud also changed lost the cloud's change on resume, with no conflict copy.
+- [x] 4. New files pinned: Windows copies the pin attribute with the file. Added files now settle to ordinary downloads (or follow a kept folder).
+- [x] 5. Icons needing F5: Synclone now tells Explorer (`SHChangeNotify`) after every status change.
+- [x] 6. Installer: "Just for me" (the default, no administrator prompt) or "Anyone who uses this computer" (Program Files, one prompt), through Synclone's copy of Tauri's NSIS template. Per-user install and uninstall checked here; all-users needs the owner (checklist 26).
+- [x] `docs/MANUAL_CHECKLIST.md`: items 6, 14, 22 and the clean-machine steps updated; items 26 (who it is installed for) and 27 (pause) added. HUMAN_TODO 6 has the new retest list, and 8 the signing setup.
+- [ ] Rebuild and the owner's retest (HUMAN_TODO 6); signing once the identity validation is through (HUMAN_TODO 8).
+
+Recorded local run (2026-12-01):
+- `cargo fmt --check` and `cargo clippy --workspace --all-targets -D warnings` are clean;
+- `cargo test --workspace` passes after one fix: the first run found a property-test case (below);
+- CI found three more things, all fixed:
+  - the folder check's WinRT list of other apps' cloud folders crashed the test process on GitHub's image; it now reads them from the registry;
+  - an empty Plug and Play list buffer;
+  - rclone's port race and longer filter-busy retries;
+- the release installer (`cargo tauri build`, tauri-cli 2.13.0) built with the new template. A silent per-user install and uninstall worked: HKCU only, `Synclone.exe` a windowed program, the installed service started, and the uninstall left `problems: []`.
+
+New tests from this session:
+
+| Where | Tests |
+|---|---|
+| layer 3, real sync root (`pr9_retest.rs`) | 3: files added from kept or freed folders, the old service letting go of the folder, Explorer told about every status change (a Shell change listener) |
+| whole service, real sync root (`synclone-daemon/tests/windows_service.rs`) | 2: a paused drive holds every change and resumes by the usual rules; choosing the folder on first run moves the running service |
+| engine, stub + mock | a step that read the drive before the pause sends nothing (`engine_behaviour.rs`); a new property regression (rename, delete the new name, write the old name) |
+| Windows unit | `location`: the system drive found in the device tree, USB and card device IDs |
+| app | WebDriver folder step: the final path shown, a refusal in plain words |
+
+## Before: the last fixes before the 0.1.0-alpha.1 pre-release (D-038)
 
 The owner's 13-step retest of the fixed alpha.1 (clean Windows account, OneDrive and Drime limited to `_synclone-test`) passed at its core. These are the last fixes; nothing is published, the version stays `0.1.0-alpha.1`, and no tag exists.
 
@@ -132,11 +172,17 @@ The Windows kill-and-restart test was also checked the other way round: with the
 - [ ] Start at login from the installed copy is in the checklist; not automated (needs the tray window).
 
 ## Next
-1. Human: rebuild 0.1.0-alpha.1 with the "Windows release" workflow (manual run, no tag) and retest in a new account with the short list in HUMAN_TODO 6. If anything is still wrong, export the logs (HUMAN_TODO 7).
+1. Human: rebuild 0.1.0-alpha.1 with the "Windows release" workflow (manual run, no tag) and retest in a new account with the short list in HUMAN_TODO 6. If anything is still wrong, export the logs (HUMAN_TODO 7). Set up signing when the identity validation is approved (HUMAN_TODO 8).
 2. Fix whatever the retest finds; then the tag and the draft release.
 3. Phase 6 on the MacBook (not before the owner says so): spikes (App Group socket from a sandboxed extension; `.appex` in the Tauri bundle), then the File Provider shim. The tray app's code is cross-platform Tauri already. The daemon picks the stub provider on macOS until the native one exists (`SYNCLONE_PROVIDER`).
 
 ## Known gaps / failures
+- **Not reproduced (D-039):** the paused Drime upload of the PR #9 retest. Pause is now enforced at every cloud call; checklist item 27 covers it.
+- **CI flake, open (D-039):** on some GitHub Windows runners, the first sync root registration of the job, on the ReFS Dev Drive, is refused for over a minute with 0x801F000F ("do not attach the filter to the volume at this time"). The two whole-service tests then fail; a re-run of the same commit passed everything. The service retries this for about 15 s and the test waits up to a minute. Not skipped: a skip was refused as weakening a test. If it keeps happening, the cause to look for is on the runner (Dev Drive filter policy), or a test that leaves the filter busy.
+- Defender (D-039): the triggers new in PR #9 are removed, but whether its machine-learning model still flags the build can only be seen on a real run; signing should add reputation.
+- An all-users install (D-039) is not tested here (it needs a UAC prompt; checklist item 26). Uninstalling an all-users copy releases only the uninstalling user's folder.
+- USB hard disks are refused through the device tree; not checked with a real one here (none attached).
+- `crates/synclone-app/windows/installer.nsi` is a copy of tauri-bundler 2.11.0's template: when tauri-cli is updated, it must be updated too.
 - **Not reproduced:** Drime's file and conflict copy staying on sync arrows after the conflict test (retest bug 3). The Drime-like test ends in sync; the scan's repair (every minute) is the safety net. Checklist item 10.9 covers it.
 - The Conflicts window's tray path is not driven by a test (WebDriver cannot click the tray); it now goes through the same off-main-thread code as "Open Conflicts", which is tested.
 - Moving the Synclone folder after a cloud is added is not built (owner: not this session); choosing it on first run is. A reinstall that imports sign-ins from the rclone config skips the first-run step, since clouds then exist.

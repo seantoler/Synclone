@@ -633,6 +633,24 @@ async fn the_synclone_folder_is_chosen_on_first_run_only() {
         synclone_daemon::chosen_location(&d.config.state_dir),
         Some(chosen.clone())
     );
+    // The service then starts again on it, in its own process (D-039):
+    // `run` returns, and `run_from_env` starts it with the chosen folder.
+    // This test's service runs from an explicit config, so do that here.
+    let t = std::time::Instant::now();
+    while synclone_app::daemon::is_running(c).await {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "the service never let go"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let mut again = d.config.clone();
+    again.sync_root = chosen.clone();
+    let restarted = synclone_daemon::Daemon::start(again).await.expect("starts again");
+    tokio::spawn(restarted.clone().run());
+    synclone_app::daemon::wait_for_folder(c, &chosen.display().to_string())
+        .await
+        .expect("answers from the chosen folder");
     // Once a cloud is added it stays where it is.
     c.add_drive(
         json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),

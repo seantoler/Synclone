@@ -14,8 +14,8 @@ You need Windows 10 version 22H2 or Windows 11. Nothing else needs to be install
 
 1. On the [Releases page](https://github.com/seantoler/Synclone/releases), download `Synclone-<version>-windows-x64-setup.exe`.
    To check the download (optional), open PowerShell in your Downloads folder and run `Get-FileHash .\Synclone-<version>-windows-x64-setup.exe`. The value must match the `.sha256` file next to the installer on the Releases page.
-2. Run the installer. It is not signed yet, so Windows SmartScreen may say **"Windows protected your PC"**. Click **More info**, then **Run anyway**.
-3. The installer is for your Windows user only and does not ask for administrator rights. It puts Synclone in `%LOCALAPPDATA%\Synclone`. If Microsoft Edge WebView2 is missing (rare on Windows 10, built into Windows 11), the installer downloads it.
+2. Run the installer. If it is not signed yet, or the signature is new, Windows SmartScreen may say **"Windows protected your PC"**. Click **More info**, then **Run anyway**.
+3. The installer asks who Synclone is for. **Just for me** (the default) does not ask for administrator rights and puts Synclone in `%LOCALAPPDATA%\Synclone`. **Anyone who uses this computer** asks for administrator rights once and puts it in `C:\Program Files\Synclone`; each person still adds their own cloud storage and has their own Synclone folder. If Microsoft Edge WebView2 is missing (rare on Windows 10, built into Windows 11), the installer downloads it.
 4. Synclone starts. Its icon (a white cloud on blue) is in the system tray, at the bottom right of the screen; it may be hidden under the **^** arrow. The **Add cloud storage** window opens.
 
 ## First steps: connect one test folder

@@ -91,6 +91,22 @@ fn random_secret(n: usize) -> String {
 impl RcloneDaemon {
     /// Start rclone and wait until it answers.
     pub async fn start(cfg: DaemonConfig) -> Result<Arc<Self>> {
+        // The free port is found by binding and letting go of it, so
+        // another program can take it before rclone does; rclone then exits
+        // at once. Try a new port then (seen in CI with tests in parallel).
+        let mut tries = 0;
+        loop {
+            match Self::start_once(cfg.clone()).await {
+                Err(e) if tries < 2 && e.message.contains("exited right away") => {
+                    tries += 1;
+                    tracing::info!("rclone did not start ({e}); trying another port");
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn start_once(cfg: DaemonConfig) -> Result<Arc<Self>> {
         let port = free_port().map_err(|e| RcloneError::new(ErrorKind::Other, "rcd", e.to_string()))?;
         let endpoint = Endpoint {
             url: format!("http://127.0.0.1:{port}"),

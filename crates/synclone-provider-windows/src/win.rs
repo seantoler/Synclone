@@ -57,6 +57,22 @@ pub fn is_dehydrated(path: &Path) -> bool {
     attributes(path).map(Attr::dehydrated).unwrap_or(false)
 }
 
+/// Tell Explorer that `path`'s status changed, so its icon is redrawn now
+/// and not only after F5 (retest item 5, D-039). Windows does not announce
+/// pin or in-sync changes a provider makes. Returns at once.
+pub fn notify_shell(path: &Path) {
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW};
+    let w = wide(path);
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM,
+            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+            Some(w.as_ptr() as *const _),
+            None,
+        )
+    };
+}
+
 pub fn is_pinned(path: &Path) -> bool {
     attributes(path).map(Attr::pinned).unwrap_or(false)
 }

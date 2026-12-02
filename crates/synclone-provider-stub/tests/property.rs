@@ -465,6 +465,17 @@ const REGRESSIONS: &[(&str, &[Act])] = {
     use Act::*;
     &[
         (
+            "rename, delete the new name, write the old name: not an editor's save unless the cloud changed (D-039)",
+            &[
+                RemoteWrite(3),
+                Open(3),
+                LocalRename(3, 0),
+                LocalDelete(0),
+                LocalWrite(3),
+                RemoteRename(0, 0),
+            ],
+        ),
+        (
             "model: Open must not snapshot the cloud (Windows CI)",
             &[LocalWrite(0), Open(0), Free(0), LocalWrite(0)],
         ),

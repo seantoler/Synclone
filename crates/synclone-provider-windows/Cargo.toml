@@ -28,7 +28,9 @@ windows = { workspace = true, features = [
     "Win32_System_Variant",
     "Win32_Storage_CloudFilters",
     "Win32_System_IO",
-    "Win32_System_Ioctl",
+    "Win32_System_Registry",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
     "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }
@@ -36,3 +38,5 @@ windows = { workspace = true, features = [
 [target.'cfg(windows)'.dev-dependencies]
 tempfile.workspace = true
 tracing-subscriber.workspace = true
+# The layer 3 tests listen for the Shell's change notifications.
+windows = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }

@@ -304,54 +304,100 @@ async function startWhere() {
   }
   $('where-path').value = s.sync_root;
   step('where');
+  showFinal();
+  if (s.location_error) {
+    // The folder chosen last time could not be used (D-039).
+    fail('where-error', s.location_error);
+    show('where-retry', false);
+  }
   $('where-next').focus();
 }
 
-// A whole drive, or a folder already in use: offer a new "Synclone"
-// folder inside it.
-async function suggestIn(path) {
+// The folder that will be used for what is typed or chosen: the folder
+// itself, or, for a whole drive or a folder already in use, a new
+// "Synclone" folder inside it (retest items 8 and 2). `{ path }` or
+// `{ reason }` (why neither can be used).
+async function finalPath(path) {
   const r = await rpc('location.check', { path });
-  if (r.ok) return path;
+  if (r.ok) return { path: r.path };
   const inside = `${path.replace(/[\\/]+$/, '')}\\Synclone`;
   const r2 = await rpc('location.check', { path: inside });
-  return r2.ok ? inside : path;
+  return r2.ok ? { path: r2.path } : { reason: r.reason };
 }
+
+// Shown before Next: where the Synclone folder will be.
+let whereSeq = 0;
+async function showFinal() {
+  const seq = ++whereSeq;
+  const path = $('where-path').value.trim();
+  if (!path) {
+    show('where-final', false);
+    return null;
+  }
+  let f;
+  try {
+    f = await finalPath(path);
+  } catch (e) {
+    f = { reason: errorText(e) };
+  }
+  if (seq !== whereSeq) return null;
+  if (f.path) {
+    $('where-final').textContent = `Your Synclone folder will be: ${f.path}`;
+    show('where-final', true);
+  } else {
+    show('where-final', false);
+  }
+  return f;
+}
+let whereTimer = null;
+$('where-path').oninput = () => {
+  show('where-error', false);
+  clearTimeout(whereTimer);
+  whereTimer = setTimeout(showFinal, 300);
+};
 
 $('where-browse').onclick = async () => {
   show('where-error', false);
   const picked = await invoke('pick_folder', { start: $('where-path').value });
   if (picked) {
-    try {
-      $('where-path').value = await suggestIn(picked);
-    } catch (e) {
-      $('where-path').value = picked;
-    }
+    $('where-path').value = picked;
+    await showFinal();
   }
 };
 
 async function whereNext() {
   show('where-error', false);
-  const path = $('where-path').value.trim();
-  for (const b of ['where-next', 'where-browse']) $(b).disabled = true;
+  show('where-retry', false);
+  for (const b of ['where-next', 'where-browse', 'where-retry']) $(b).disabled = true;
   try {
-    const r = await rpc('location.set', { path });
+    const f = await showFinal();
+    if (!f) return;
+    if (!f.path) {
+      fail('where-error', f.reason);
+      return;
+    }
+    const r = await rpc('location.set', { path: f.path });
     if (!r.ok) {
       fail('where-error', r.reason);
       return;
     }
     if (r.changed) {
       show('where-busy', true);
-      await invoke('restart_service');
+      // The service moves onto the folder by itself (D-039).
+      await invoke('wait_service', { path: String(r.path) });
     }
     step('pick');
   } catch (e) {
+    // Connecting the folder failed: say so plainly, and offer to try again.
     fail('where-error', e);
+    show('where-retry', true);
   } finally {
     show('where-busy', false);
-    for (const b of ['where-next', 'where-browse']) $(b).disabled = false;
+    for (const b of ['where-next', 'where-browse', 'where-retry']) $(b).disabled = false;
   }
 }
 $('where-next').onclick = whereNext;
+$('where-retry').onclick = whereNext;
 $('where-path').onkeydown = (e) => {
   if (e.key === 'Enter') whereNext();
 };

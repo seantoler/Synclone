@@ -479,13 +479,14 @@ impl Db {
 
     pub fn update_drive(&self, d: &Drive) -> DbResult<()> {
         self.lock().execute(
-            "UPDATE drives SET display_name=?2, root_path=?3, provider_type=?4, paused=?5, state=?6, imported=?7, hash_type=?8, time_tolerance_ns=?9, keeps_mod_times=?10, poll_interval_secs=?11, attention=?12 WHERE id=?1",
+            // Not `paused`: only `set_paused` changes it, so an older copy
+            // of the drive written back here can never resume it (D-039).
+            "UPDATE drives SET display_name=?2, root_path=?3, provider_type=?4, state=?5, imported=?6, hash_type=?7, time_tolerance_ns=?8, keeps_mod_times=?9, poll_interval_secs=?10, attention=?11 WHERE id=?1",
             params![
                 d.id,
                 d.display_name,
                 d.root_path,
                 d.provider_type,
-                d.paused,
                 d.state.as_str(),
                 d.imported,
                 d.hash_type,
@@ -494,6 +495,23 @@ impl Db {
                 d.poll_interval_secs,
                 d.attention
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Only the paused flag: other code holding an older copy of the drive
+    /// must not undo it.
+    pub fn set_paused(&self, id: DriveId, paused: bool) -> DbResult<()> {
+        self.lock()
+            .execute("UPDATE drives SET paused = ?2 WHERE id = ?1", params![id, paused])?;
+        Ok(())
+    }
+
+    /// Make every waiting op of drive `id` due now (a drive resumed).
+    pub fn run_drive_ops_now(&self, id: DriveId) -> DbResult<()> {
+        self.lock().execute(
+            "UPDATE ops SET not_before = 0 WHERE drive_id = ?1 AND state = 'pending'",
+            [id],
         )?;
         Ok(())
     }

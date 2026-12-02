@@ -48,21 +48,21 @@ The release workflow (`.github/workflows/release.yml`) reads the Google OAuth cl
    (If you set them for the machine rather than your user, use `'Machine'`.)
 5. Check: **Actions**, then **Windows release**, then **Run workflow** on `main`. The run's summary says "Built with Synclone's Google client." (and not the warning). Its artifact is a test installer you can ignore.
 
-## 6. Rebuild 0.1.0-alpha.1 and retest (the retest fixes, D-038), then publish
+## 6. Rebuild 0.1.0-alpha.1 and retest (the PR #9 retest fixes, D-039), then publish
 
 Nothing has been published, so the version stays 0.1.0-alpha.1. **Do not push a tag yet.**
 
-1. **Actions**, then **Windows release**, then **Run workflow** on `main`. Its summary must say "Built with Synclone's Google client." Download the installer from the run's artifacts.
-2. In the trial Windows account: uninstall the old copy first (Settings, then Apps, then Synclone, then Uninstall). The first-run step shows only while no cloud exists, and sign-ins kept in the rclone config come back as clouds on reinstall. So, to see it: delete `%LOCALAPPDATA%\Synclone` and (if still there) `%USERPROFILE%\Synclone`, and rename `%APPDATA%\rclone` to `rclone-before-retest` (nothing is lost; you sign in to OneDrive and Drime again in the wizard). Then install the new one.
-3. Retest, in this order (`docs/MANUAL_CHECKLIST.md` has the details; the reasons are in D-038):
-   1. first run: "Where should the Synclone folder be?" refuses a USB stick, `D:\` itself and a folder with files in it, in plain words; choose `D:\Synclone` (or keep the default if there is no second internal drive) (item 22);
-   2. Conflicts: open from the tray and from "What needs attention" (not blank, closes without freezing); delete the conflict copy: the count goes to 0 (item 10);
-   3. icons: opened and added files show the **outlined** check, not the solid one; folders show an icon after uploading photos and after "Free up space"; after the conflict test on Drime, both files show checks (items 6 and 10.9);
-   4. a folder made directly in the Synclone folder, and a disconnected drive's files, show no icon at all; reconnecting brings the checks back (items 11 and 23);
-   5. on Drime and on OneDrive: delete a downloaded file on the website and restore it, once quickly and once slowly: it comes back cloud-only (item 24);
-   6. Quit asks first, and Cancel works (item 13); Disconnect shows "Disconnecting…" until done (item 11);
-   7. optional: Storage Sense leaves opened files downloaded (item 25).
-4. If all is well: create and push the tag from an up-to-date `main` (`git checkout main; git pull; git tag v0.1.0-alpha.1; git push origin v0.1.0-alpha.1`). Wait for **Windows release** (15–25 minutes): it creates a **draft** pre-release.
+1. **Actions**, then **Windows release**, then **Run workflow** on `main`. Its summary must say "Built with Synclone's Google client." If item 8 is done it also says "Signed with Artifact Signing."; until then it warns that the build is unsigned. Download the installer from the run's artifacts.
+2. In the trial account, as last time: uninstall Synclone, delete `%LOCALAPPDATA%\Synclone` and the old Synclone folder, and rename `%APPDATA%\rclone` aside. If Defender still has the old `Synclone.exe` in quarantine, leave it there (Windows Security, then Protection history); do not restore it. Then install the new one, choosing **Just for me**.
+3. Retest, in this order (`docs/MANUAL_CHECKLIST.md` has the details; the reasons are in D-039):
+   1. Defender: no detection during install, first run and the folder step. If it flags again, note the time and send Microsoft the new sample (item 1a);
+   2. first run: choose `D:\Synclone`, and once `D:\Documents` (a folder with files). The wizard shows "Your Synclone folder will be: D:\Documents\Synclone" before Next. Next goes on within a few seconds, with no sign-out (item 22);
+   3. if you have a USB **hard disk** (not a stick), try a folder on it: it must be refused as removable (item 22);
+   4. pause Drime from the tray. Save a file in Notepad and check Drime's version history: nothing new until you resume. Then the conflict test (item 10) (items 10 and 27);
+   5. drag a file in from the Desktop or Documents, and make a new one in Explorer: after uploading both show the **outlined** tick, not "Always keep on this device" (item 6);
+   6. without pressing F5: a folder made directly in the Synclone folder shows no icon within a few seconds; Disconnect, then Connect again, changes the drive folder's icon by itself (items 11, 23);
+   7. installer: uninstall, then install again choosing **Anyone who uses this computer** (one administrator prompt): it lands in Program Files; start at login, Disconnect and uninstall work. Then back to **Just for me** (item 26).
+4. If all is well: create and push the tag from an up-to-date `main` (`git checkout main; git pull; git tag v0.1.0-alpha.1; git push origin v0.1.0-alpha.1`). Wait for **Windows release** (15 to 25 minutes): it creates a **draft** pre-release.
 5. If something is wrong: tell the agent, with item 7's logs.
 6. Read the draft's release notes (from `.github/release-notes.md`), keep **"Set as a pre-release"** ticked, then **Publish release**. Reply on issue #5 yourself.
 7. Remember the Google limit: until Google verifies the app (item 1), at most 100 people in total can sign in to Google Drive with Synclone's client.
@@ -80,3 +80,38 @@ Copy-Item "$env:TEMP\Synclone uninstall.log" $dest -ErrorAction SilentlyContinue
 ```
 
 Then, in **your** account, move `C:\Users\Public\synclone-trial-logs` to `C:\Users\talle\Synclone\target\trial-logs` (inside the repo's `target` folder, which git ignores) and tell the agent. The logs and the database hold file names and paths but no passwords or tokens; they never leave your PC. Delete `C:\Users\Public\synclone-trial-logs` afterwards.
+
+## 8. Code signing with Microsoft Artifact Signing (after your identity validation is approved)
+
+The release workflow already signs when these are set up (D-039); until then it builds unsigned and says so. It signs `Synclone.exe`, `rclone.exe`, the uninstaller and the installer, timestamped by Microsoft. GitHub signs in to Azure with OIDC (a federated credential), so there is **no client secret** to create or store. Do these in order.
+
+**In the Azure portal**
+
+1. **Artifact Signing account** (you have started this): once identity validation for the individual is **Completed**, open the account. Write down:
+   - its **name** (for example `synclone-signing`);
+   - its **Account URI** on the Overview page (the endpoint for its region, for example `https://eus.codesigning.azure.net/`).
+2. **Certificate profile:** in the account, **Objects**, then **Certificate profiles**, then **Create**, then **Public Trust**. Choose the completed identity validation and give it a name (for example `synclone-public`). Write the name down.
+3. **App registration** (what GitHub signs in as): **Microsoft Entra ID**, then **App registrations**, then **New registration**. Name it `synclone-github-signing`, choose "Accounts in this organizational directory only" and leave the redirect URI empty, then **Register**. On its Overview page write down the **Application (client) ID** and the **Directory (tenant) ID**. Do not create a client secret.
+4. **Federated credential:** in that app registration, **Certificates & secrets**, then **Federated credentials**, then **Add credential**.
+   - Scenario: **GitHub Actions deploying Azure resources**.
+   - Organization `seantoler`, repository `Synclone`.
+   - Entity type: **Environment**, name `release` (exactly; the workflow runs signing in that environment).
+   - Credential name: `github-release`. **Add**. (The subject it shows must be `repo:seantoler/Synclone:environment:release`.)
+5. **Signing permission:** open the Artifact Signing account again, then **Access control (IAM)**, then **Add**, then **Add role assignment**.
+   - Role: **Artifact Signing Certificate Profile Signer** (older portals call it "Trusted Signing Certificate Profile Signer").
+   - **Members**: "User, group, or service principal", then **Select members**, then search for `synclone-github-signing`. **Review + assign**.
+6. **Subscription ID:** **Subscriptions**, then the subscription the Artifact Signing account is in. Write down its **Subscription ID**.
+
+**In GitHub** (https://github.com/seantoler/Synclone/settings)
+
+7. **Environments**, then **New environment**, named `release`. Recommended: under **Deployment branches and tags**, choose "Selected branches and tags" and add the branch `main` and the tag pattern `v*`, so only those can sign.
+8. **Secrets and variables**, then **Actions**, then the **Variables** tab (not Secrets). Add each with **New repository variable**:
+   - `AZURE_CLIENT_ID`: the Application (client) ID from step 3;
+   - `AZURE_TENANT_ID`: the Directory (tenant) ID from step 3;
+   - `AZURE_SUBSCRIPTION_ID`: from step 6;
+   - `ARTIFACT_SIGNING_ENDPOINT`: the Account URI from step 1;
+   - `ARTIFACT_SIGNING_PROFILE`: the certificate profile name from step 2;
+   - `ARTIFACT_SIGNING_ACCOUNT`: the account name from step 1. Add it **last**: it switches signing on.
+9. **Check:** **Actions**, then **Windows release**, then **Run workflow** on `main`. The run's summary says "Signed with Artifact Signing." Download the installer, then in PowerShell: `Get-AuthenticodeSignature .\Synclone-0.1.0-alpha.1-windows-x64-setup.exe | Format-List Status, SignerCertificate, TimeStamperCertificate`. Status must be `Valid`, with your name and a timestamp. If the signing step fails with 403, the role in step 5 is missing, or the endpoint in step 8 is for another region.
+
+Pull requests never sign: they run in a separate environment, `pull-request`, which GitHub creates by itself the first time; leave it without settings.

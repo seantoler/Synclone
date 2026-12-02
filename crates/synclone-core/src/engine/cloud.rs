@@ -4,6 +4,12 @@
 //! before rclone sees it. So a drive that shows one folder (D-034) cannot
 //! list, download, upload to, move or delete anything above that folder,
 //! even through a bad path read back from the database.
+//!
+//! It also holds a paused drive (retest item 3, D-039): every call that
+//! moves data (upload, download, copy, move, delete, mkdir) reads the
+//! drive's paused flag from the database at that moment and is refused
+//! while it is set, whatever path the engine took to get there and however
+//! old its copy of the drive is.
 
 use anyhow::Result;
 use synclone_rclone::{FsInfo, ListOpts, RcloneApi, RemoteEntry};
@@ -14,7 +20,31 @@ use crate::types::{Drive, RelPath};
 
 pub struct Cloud<'a> {
     api: &'a dyn RcloneApi,
+    db: &'a crate::db::Db,
     d: &'a Drive,
+}
+
+/// The refusal for a paused drive (see the module notes). The op runner
+/// treats it as "wait", not as a failure.
+#[derive(Debug)]
+pub struct DrivePaused(pub String);
+
+impl std::fmt::Display for DrivePaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is paused", self.0)
+    }
+}
+
+impl std::error::Error for DrivePaused {}
+
+/// Whether `e` is (or wraps) a [`DrivePaused`] refusal.
+pub fn is_paused(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<DrivePaused>().is_some()
+            || c.downcast_ref::<CloudError>()
+                .map(|ce| matches!(ce, CloudError::Refused(r) if r.downcast_ref::<DrivePaused>().is_some()))
+                .unwrap_or(false)
+    })
 }
 
 impl Engine {
@@ -22,6 +52,7 @@ impl Engine {
     pub fn cloud<'a>(&'a self, d: &'a Drive) -> Cloud<'a> {
         Cloud {
             api: self.api.as_ref(),
+            db: self.db.as_ref(),
             d,
         }
     }
@@ -32,6 +63,21 @@ impl Cloud<'_> {
         let p = self.d.remote_path(rel);
         scope::check(self.d, &p)?;
         Ok(p)
+    }
+
+    /// Refuse while the drive is paused, as recorded now.
+    fn not_paused(&self) -> Result<(), CloudError> {
+        let paused = match self.db.drive(self.d.id) {
+            Ok(Some(now)) => now.paused,
+            // Not a stored drive (some tests): its own flag.
+            _ => self.d.paused,
+        };
+        if paused {
+            return Err(CloudError::Refused(anyhow::Error::new(DrivePaused(
+                self.d.display_name.clone(),
+            ))));
+        }
+        Ok(())
     }
 
     pub async fn list(&self, rel: &RelPath, opts: &ListOpts) -> Result<Vec<RemoteEntry>, CloudError> {
@@ -51,18 +97,21 @@ impl Cloud<'_> {
     }
 
     pub async fn mkdir(&self, rel: &RelPath) -> Result<(), CloudError> {
+        self.not_paused()?;
         let p = self.path(rel)?;
         Ok(self.api.mkdir(&self.d.fs(), &p).await?)
     }
 
     /// Upload the local file `dir/name` to `rel`.
     pub async fn upload(&self, dir: &str, name: &str, rel: &RelPath) -> Result<(), CloudError> {
+        self.not_paused()?;
         let p = self.path(rel)?;
         Ok(self.api.copyfile(dir, name, &self.d.fs(), &p).await?)
     }
 
     /// Download `rel` to the local file `dir/name`.
     pub async fn download(&self, rel: &RelPath, dir: &str, name: &str) -> Result<(), CloudError> {
+        self.not_paused()?;
         let p = self.path(rel)?;
         Ok(self.api.copyfile(&self.d.fs(), &p, dir, name).await?)
     }
@@ -71,26 +120,32 @@ impl Cloud<'_> {
     /// (rclone streams it; nothing is stored here). Both paths pass their
     /// own drive's guard.
     pub async fn copy_to(&self, rel: &RelPath, dst: &Cloud<'_>, to: &RelPath) -> Result<(), CloudError> {
+        self.not_paused()?;
+        dst.not_paused()?;
         let (f, t) = (self.path(rel)?, dst.path(to)?);
         Ok(self.api.copyfile(&self.d.fs(), &f, &dst.d.fs(), &t).await?)
     }
 
     pub async fn movefile(&self, from: &RelPath, to: &RelPath) -> Result<(), CloudError> {
+        self.not_paused()?;
         let (f, t) = (self.path(from)?, self.path(to)?);
         Ok(self.api.movefile(&self.d.fs(), &f, &self.d.fs(), &t).await?)
     }
 
     pub async fn movedir(&self, from: &RelPath, to: &RelPath) -> Result<(), CloudError> {
+        self.not_paused()?;
         let (f, t) = (self.path(from)?, self.path(to)?);
         Ok(self.api.movedir(&self.d.fs(), &f, &t).await?)
     }
 
     pub async fn deletefile(&self, rel: &RelPath) -> Result<(), CloudError> {
+        self.not_paused()?;
         let p = self.path(rel)?;
         Ok(self.api.deletefile(&self.d.fs(), &p).await?)
     }
 
     pub async fn purge(&self, rel: &RelPath) -> Result<(), CloudError> {
+        self.not_paused()?;
         let p = self.path(rel)?;
         Ok(self.api.purge(&self.d.fs(), &p).await?)
     }

@@ -1286,6 +1286,16 @@ impl Engine {
         self.apply_local_move_checked(d, from, to, None).await
     }
 
+    /// Whether the cloud's copy of `p` is no longer the version last synced
+    /// (changed or gone).
+    async fn cloud_changed_since_sync(&self, d: &Drive, p: &RelPath, it: &Item) -> Result<bool> {
+        let Some(synced) = &it.synced else { return Ok(false) };
+        Ok(match self.stat_remote(d, p).await? {
+            Some(now) => !self.rules(d).same(synced, &now),
+            None => true,
+        })
+    }
+
     /// `was`: the record at `from` when the rename happened (see
     /// `handle_event`). If the record there now is a different item, the
     /// renamed local file is not it (found by the property test on macOS CI).
@@ -1300,6 +1310,36 @@ impl Engine {
             // Never synced: the new name is just a new local item.
             return self.reconcile(d, to, Want::Sync).await;
         };
+        // The new name is gone again already: nothing to rename in the
+        // cloud. Editors save this way (Windows' ReplaceFile: the file is
+        // renamed to a backup name, the new version takes its name, the
+        // backup is deleted). Moving the cloud file to the backup name
+        // would take the cloud's version out of the way of the three-way
+        // rules: a file changed on both sides lost the cloud's change with
+        // no conflict copy (found reproducing retest item 3, D-039). So
+        // what is at the old name now is compared with its record, as an
+        // edit. (Only when something is at the old name again: a file
+        // renamed twice in a row still moves, one step after the other.)
+        //
+        // Only when the cloud's copy changed too: then it is a conflict, and
+        // both versions are kept. Otherwise the rename and the delete run as
+        // they came, so the old content stays in Synclone's Trash: the same
+        // steps are also a user renaming a file, deleting it and making a
+        // new one under the old name (found by the property test).
+        if !it.is_dir
+            && self.provider.local_status(d, to)? == LocalStatus::Absent
+            && matches!(self.provider.local_status(d, from)?, LocalStatus::File(_))
+            && self.cloud_changed_since_sync(d, from, &it).await?
+        {
+            self.db.log_activity(
+                Some(d.id),
+                Some(from),
+                "rename",
+                &format!("{from} was saved by replacing it; not renamed in the cloud"),
+                false,
+            );
+            return self.reconcile(d, from, Want::Sync).await;
+        }
         if let Some(was) = was {
             let now = (it.synced.clone(), it.remote.as_ref().and_then(|r| r.id.clone()));
             let same = match was {
