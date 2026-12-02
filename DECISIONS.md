@@ -399,3 +399,73 @@ The owner ran the 13-step retest in the clean Windows account with OneDrive and 
 **Test tooling:** this PC now reserves TCP 4400–4499 for Hyper-V, which covers tauri-driver's default ports 4444 and 4445. The WebDriver tests therefore pick free ports. `--open=<page>?<query>` opens a window with a query, as the tray does for Disconnect.
 
 Found by CI: GitHub's `windows-latest` runner builds on a D: drive formatted **ReFS** (a Dev Drive), and the whole layer 3 suite passes there. So the Cloud Files API works on ReFS too, at least on that Windows Server image. The owner's rule is NTFS only, and the check keeps it: ReFS is refused with the file-system reason. The two location tests that need an NTFS folder say so and stop early on such a drive; the reason itself is still asserted. Allowing ReFS would be a one-line change if the owner wants it.
+
+## D-039 The retest of PR #9: Defender, the folder step, pause, pins, icons, signing and the all-users installer
+
+The owner retested PR #9 in the clean account (1 Dec): true first run, Synclone folder on `D:\Synclone`. The Conflicts window, conflict counts, opened files (outlined tick), restores on the website, Quit, Disconnect and Storage Sense passed. Six things did not. The version stays `0.1.0-alpha.1`; no tag, nothing published. Each bug was reproduced in a test that fails on the old code, then fixed. The Explorer ones are layer 3 tests in `crates/synclone-provider-windows/tests/pr9_retest.rs`. The whole-service ones are in `crates/synclone-daemon/tests/windows_service.rs`: a real `Daemon` with all its loops, a real sync root, rclone and an alias cloud.
+
+**1a. Microsoft Defender: `Behavior:Win32/DefenseEvasion.A!ml`.** The trial account is on this PC, so Defender's own records could be read (`Get-MpThreatDetection` and the Defender/Operational event log; no files of that account were opened).
+- The app (pid 524) and the service (pid 5004) were started from Explorer at 19:23:26. The detection came at 19:27:59, four and a half minutes in, during first-run use, not at launch. Both processes were killed and `Synclone.exe` was quarantined.
+- The blocks at install time (20:14) name only `Synclone.exe` as written by the installer, which is the cloud verdict on that file's hash, not new behaviour. Microsoft's analyst found nothing in the installer itself.
+- What was new in PR #9, and runs in the first-run folder step:
+  1. `location.rs` opened the raw volume (`\\.\D:`) and sent `IOCTL_STORAGE_QUERY_PROPERTY` to read its bus type. MITRE ATT&CK lists raw volume access as T1006 "Direct Volume Access", under the **Defense Evasion** tactic.
+  2. After the folder was chosen, the app stopped its own service and started `Synclone.exe --service` again, as a hidden, detached child (`CREATE_NO_WINDOW | DETACHED_PROCESS`). A program killing and respawning itself hidden is a classic evasion pattern.
+- Older, and not flagged before: rclone started without a window (needed, since it is a console program), its login passed in environment variables (so it is not on the command line), the start-at-login entry, and pin and in-sync attribute changes through the Cloud Files API.
+
+Done:
+- (1) is gone. The bus check now asks Plug and Play (cfgmgr32), which opens no device: the disk whose removal relations hold the volume, then that disk's ancestry, which counts as USB or a card for `USB\`, `USBSTOR\`, `UASPSTOR\`, `SD\` and `SDBUS\`. `GetDriveTypeW` still catches sticks and cards. On this PC, C: maps to its NVMe disk. A USB hard disk could not be checked here (none attached), so it is on the retest list.
+- (2) is gone: the service moves onto the chosen folder in its own process (item 2).
+- The service is started plainly: the installed `Synclone.exe` is a windowed program, so it needs no hiding or detaching flags. They stay only for a console build, which is read from the PE header (developer builds, `SYNCLONE_DAEMON`).
+- Not changed: rclone keeps `CREATE_NO_WINDOW`. Renaming it would itself be masquerading, a defense-evasion technique. Its login stays out of the command line.
+
+Whether Defender's model still flags the build cannot be tested here. The developer account builds and runs Synclone daily and has never been flagged. The retest is the check, and a signature (1b) gives the files a reputation.
+
+**1b. Signing.** The release workflow signs with Microsoft Artifact Signing through GitHub OIDC: `azure/login` with a federated credential, with no client secret anywhere. `scripts/sign-windows.ps1` signs with signtool, the Artifact Signing dlib (NuGet `Microsoft.ArtifactSigning.Client` 1.0.128) and Microsoft's timestamp server `http://timestamp.acs.microsoft.com`, then checks the signature. It is used:
+- for `rclone.exe` before the build. rclone is MIT licensed, which allows it, and its Windows build is published unsigned, so there is no original signature to keep;
+- by Tauri (`bundle.windows.signCommand`) for `Synclone.exe`, the uninstaller (`!uninstfinalize`) and the installer.
+
+Signing is on only when the repository variable `ARTIFACT_SIGNING_ACCOUNT` is set, and only for tags and manual runs. Those run in the GitHub environment `release`, which is what the federated credential trusts. Pull requests run in an environment called `pull-request` and never sign. Without the variables, the build succeeds unsigned with a warning. Owner steps: HUMAN_TODO 8.
+
+**2. First-run folder: "the Synclone service did not start".** Reproduced exactly: "moving the Synclone folder: The cloud operation is invalid. (0x8007017C)" is what Windows answers when the old sync root registration is removed while another process is still connected to it. Measured on a stopped service: its pipe went away after 90 ms, but the process, and so its connection, lasted 1.8 s. The app waited only for the pipe and then 0.5 s before starting the new service. Explorer windows, open handles and a deleted old folder do not cause the error (tried).
+
+Why it lasted until sign-out cannot be shown from here. The likeliest explanation is a service that never finished exiting: Defender killed both Synclone processes during this same first run (1a). A killed provider with Cloud Files requests in flight can linger until the session ends.
+
+Fixes:
+- The service moves itself, in one process: `location.set` writes the choice, and `run` returns. It releases the old folder first (`Daemon::release`, which disconnects the sync root) and shuts rclone down. `run_from_env` then starts again on the new folder.
+- Removing the old registration retries for up to 15 s while another process lets go.
+- If the new folder still cannot be connected, the service goes back to the previous one and records a plain reason (`folder-error.txt`, shown through `settings.get` as `location_error`).
+- The wizard waits for the service to answer from the new folder (`wait_service`). Any error shows in plain words with a **Try again** button.
+- A service that does not answer is now `rpc::NotRunning`. Windows show "Synclone's background service is not running right now. Try again in a moment." with no pipe name, log path or command; the CLI keeps the technical text.
+- A folder with files in it still gets a `Synclone` folder inside it, now for typed paths too. "Your Synclone folder will be: …" shows before Next, and the hint says so.
+
+Tests: `a_new_folder_is_taken_over_once_the_old_service_lets_go` (layer 3: the old provider lets go after 2 s; on the old code `start` failed at once with the same error) and `choosing_the_folder_on_first_run_moves_the_running_service` (whole service, over the real pipe). The WebDriver folder step now checks the shown path and a refusal.
+
+**3. Pause did not stop uploads.** Not reproduced as the owner saw it. A drive paused through `drive.pause` in the full service held these, with every loop running, a scan and a "Refresh":
+- in-place saves, ReplaceFile saves, temp-and-rename saves;
+- new files, deletes, cloud changes.
+
+What the reproduction did find:
+- **A ReplaceFile save made on both sides lost the cloud's change on resume, with no conflict copy.** Editors save this way: the file is renamed to a backup name, the new file takes its name, and the backup is deleted. The engine applied the rename as a cloud move, which carried the website's version off to the backup name; the local file then uploaded as new. Now a rename whose new name is already gone again, with a file back at the old name, is an edit of the old name. The three-way rules then apply and make the conflict copy.
+- **Pause rested on each step reading a fresh copy of the drive.** Now every cloud call that moves data (upload, download, copy, move, delete, mkdir) reads the paused flag from the database at that moment, in `engine::cloud`. A refusal is a "wait" for the op runner, not a failure. `update_drive` no longer writes `paused`, so an older copy of a drive written back cannot resume it.
+- Resuming makes the drive's waiting ops due at once and scans the drive.
+
+Opening a cloud-only file while paused still downloads it: it is the user's own request, and refusing would make the open fail. OneDrive behaves the same.
+
+Tests: `a_paused_drive_holds_every_change_and_resumes_by_the_usual_rules` (whole service; failed on the old code at the conflict copy) and `a_step_that_read_the_drive_before_the_pause_sends_nothing` (engine; failed on the old code with an upload).
+
+**4. New files were pinned.** Windows copies the pin attributes along with a file. A file dragged in from a folder kept on the device (a OneDrive-backed Desktop or Documents) arrives as "Always keep on this device", and one from a freed folder arrives as "Free up space". Seen directly: a file with `attrib +P` copied in by the Shell, or moved in, kept `0x80000` through the upload. Now, when a file or folder becomes a placeholder after its first upload, it gets no pin state of its own, unless its folder is kept on the device. Test: `files_added_from_a_kept_or_freed_folder_are_ordinary_downloads` (Shell copy and move; kept, freed and plain sources; a kept folder).
+
+**5. Icons needed F5.** Windows does not tell Explorer when a provider changes a pin or in-sync state. A Shell-level change listener (as an open Explorer window uses) heard nothing at all for a folder made in the Synclone folder. Now `SHChangeNotify(SHCNE_UPDATEITEM)` goes out after every such change: pin states (excluded, kept, freed, cleared), marks in sync, folder marks, freeing, reverting on reconnect, and the drive's folder on connect. Test: `explorer_is_told_about_every_status_change` (a folder in no cloud, an upload, disconnect, reconnect).
+
+**6. Installer: for me, or for everyone.** Tauri's `both` mode uses NSIS's MultiUser.nsh. That asks every administrator account for elevation as soon as the installer starts, defaults to all users, and would run the installer elevated even for "just me". So `crates/synclone-app/windows/installer.nsi` is a copy of Tauri's template (tauri-bundler 2.11.0, used by the pinned tauri-cli 2.13.0) with only that part replaced:
+- a page "Who should Synclone be installed for?", with **Just for me (recommended)** preselected, which installs in `%LOCALAPPDATA%\Synclone` with no prompt;
+- **Anyone who uses this computer**, which starts the installer again elevated with `/ALLUSERS` and installs in Program Files, under HKLM. It is preselected when Synclone is already installed that way;
+- an uninstaller that asks for elevation itself only for an all-users copy.
+
+Silent and update runs keep their mode. The app is still started as the user after installing (Tauri's `RunAsUser`).
+
+What each mode means:
+- The Cloud Files registration and start at login are per user in both modes. The service runs as each user and registers that user's own folder, and the autostart entry is in HKCU.
+- The uninstall hook releases the folder of the user who uninstalls. Other users of an all-users copy keep their files and their own registration, which then points at a program that is gone (their Explorer keeps a dead Synclone entry). Recorded as a limitation; each user should quit Synclone before an all-users copy is removed.
+
+The per-user mode was installed and uninstalled here; the all-users mode needs a UAC prompt, so it is on the owner's list (checklist item 26).
