@@ -22,7 +22,7 @@
 # the log, so the workflow can see Tauri ran the exact sign command for
 # every file it would sign.
 #
-# Tauri runs this under Windows PowerShell 5.1 ("powershell"), whose
+# Under Windows PowerShell 5.1 (which Tauri used until D-042),
 # Set-Content -Encoding utf8 writes a byte-order mark. The signing library
 # cannot parse metadata JSON with one and signtool then reports only "An
 # unexpected internal error has occurred" (D-041), so the metadata is written
@@ -30,6 +30,18 @@
 param([Parameter(Mandatory = $true)][string]$File)
 $ErrorActionPreference = 'Stop'
 $check = [bool]$env:SYNCLONE_SIGN_CHECK
+
+# Started as Windows PowerShell 5.1 from a pwsh 7 process, the script
+# inherits pwsh 7's PSModulePath and cannot autoload 5.1's own modules
+# (Get-AuthenticodeSignature: CouldNotAutoloadMatchingModule, D-042). The
+# workflow runs it with pwsh; this keeps 5.1 working too.
+if ($PSVersionTable.PSEdition -ne 'Core') {
+  $env:PSModulePath = @(
+    (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WindowsPowerShell\Modules'),
+    (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'),
+    [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+  ) -join ';'
+}
 
 if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { throw "no such file: $File" }
 if (-not $check) {
@@ -53,6 +65,8 @@ $bytes = [IO.File]::ReadAllBytes($meta)
 if ($bytes.Length -eq 0 -or $bytes[0] -ne [byte][char]'{') { throw "signing metadata $meta must start with '{' (no byte-order mark)" }
 
 if ($check) {
+  # The command used after signing must load in this host.
+  $null = Get-AuthenticodeSignature -LiteralPath $File
   Add-Content -LiteralPath $env:SYNCLONE_SIGN_CHECK -Value (Resolve-Path -LiteralPath $File).Path -Encoding utf8
   Write-Host "Sign command check: would sign $File"
   exit 0
