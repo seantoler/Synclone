@@ -162,6 +162,19 @@ jobs:
           foreach ($f in 'rclone.exe', 'licenses/rclone-COPYING.txt', 'licenses/THIRD-PARTY-LICENSES.txt') {
             if (-not (Test-Path "target/release/$f")) { throw "missing next to the app: $f" }
           }
+          # The programs as users get them, taken out of the installer with
+          # 7-Zip. Tauri puts the UNSIGNED original back in target/release
+          # after bundling (tauri-bundler bundle.rs, D-043), so only these
+          # copies show what was signed. Done on every build, so pull
+          # requests check the extraction the signature check relies on.
+          $out = Join-Path $env:RUNNER_TEMP 'installer-contents'
+          $setup = @(Get-ChildItem dist/*-setup.exe)[0].FullName
+          7z x -y "-o$out" $setup Synclone.exe rclone.exe uninstall.exe | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z could not extract $setup" }
+          foreach ($f in 'Synclone.exe', 'rclone.exe', 'uninstall.exe') {
+            if (-not (Test-Path (Join-Path $out $f))) { throw "missing in the installer: $f" }
+          }
+          "INSTALLER_CONTENTS=$out" >> $env:GITHUB_ENV
       - name: Check the sign command ran for every file (no signing)
         if: env.SIGN != 'true'
         shell: pwsh
@@ -183,12 +196,18 @@ jobs:
         if: env.SIGN == 'true'
         shell: pwsh
         run: |
-          $files = @('target/release/Synclone.exe', 'target/release/rclone.exe') + @(Get-ChildItem dist/*.exe | ForEach-Object FullName)
+          # The installer and the programs inside it (extracted in "Check
+          # the installer's contents"), not target/release (D-043).
+          $files = @(Get-ChildItem dist/*.exe | ForEach-Object FullName) +
+            @('Synclone.exe', 'rclone.exe', 'uninstall.exe' | ForEach-Object { Join-Path $env:INSTALLER_CONTENTS $_ })
+          $signers = @{}
           foreach ($f in $files) {
-            $s = Get-AuthenticodeSignature $f
+            $s = Get-AuthenticodeSignature -LiteralPath $f
             if ($s.Status -ne 'Valid' -or -not $s.TimeStamperCertificate) { throw "$f is not signed and timestamped: $($s.Status)" }
-            "$f : $($s.SignerCertificate.Subject)"
+            $signers[$s.SignerCertificate.Subject] = $true
+            "$f : $($s.SignerCertificate.Subject), timestamped by $($s.TimeStamperCertificate.Subject)"
           }
+          if ($signers.Count -ne 1) { throw "more than one signer: $($signers.Keys -join ' / ')" }
           "::notice::Signed with Artifact Signing."
       - uses: actions/upload-artifact@v4
         with:

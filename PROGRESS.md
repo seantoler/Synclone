@@ -1,6 +1,6 @@
 # Progress
 
-_Last updated: 2026-12-03 (Windows 11 PC session; the sign command fixes, D-040 to D-042)._
+_Last updated: 2026-12-03 (Windows 11 PC session; the sign command fixes, D-040 to D-043)._
 
 ## Current work: the first signed build (D-040)
 
@@ -11,6 +11,7 @@ Signing is configured (all six repository variables; OIDC works). The first sign
 - [x] HUMAN_TODO 8: the federated credential subject in GitHub's ID format.
 - [x] The signed run then failed on Synclone.exe (`An unexpected internal error has occurred`): under Windows PowerShell 5.1, which Tauri uses, the signing metadata JSON got a byte-order mark the signing library cannot parse. Written without one now; check mode checks it; signtool's output is shown on failure (D-041). Reproduced and checked locally with the signing library under 5.1.
 - [x] The next signed run signed past that and failed in the script's own check afterwards: 5.1 started from pwsh 7 could not load `Get-AuthenticodeSignature`'s module. Tauri now runs the script with pwsh; 5.1 also works (its own module path); check mode calls that command too (D-042). Reproduced and checked locally.
+- [x] The next run signed every file, and "Check the signatures" failed: Tauri writes the unsigned original back to `target/release/Synclone.exe` after bundling. The check now verifies the copies inside the installer (7-Zip), with one signer (D-043).
 - [ ] A signed manual run on `main` ("Signed with Artifact Signing", "Check the signatures" passing), then the owner's retest (HUMAN_TODO 6).
 
 Recorded local run (2026-12-03): `cargo tauri build --ci --config tauri.release.conf.json` (tauri-cli 2.13.0) with the check-mode command, script in `...\sign check (spaces)\`: built; the command ran for Synclone.exe, rclone.exe, five NSIS plugin DLLs, the uninstaller (`nst70E.tmp`) and the installer; the workflow's check step passed on that log.
