@@ -19,9 +19,11 @@ $ErrorActionPreference = 'Stop'
 $scriptPath = (Resolve-Path -LiteralPath $Script).Path
 $cfg = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
 $command = [ordered]@{
-  cmd  = 'powershell'
+  # pwsh (PowerShell 7), the host of the workflow's own steps: started from
+  # pwsh, Windows PowerShell 5.1 inherits a PSModulePath it cannot use (D-042).
+  cmd  = 'pwsh'
   args = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath, '%1')
 }
 $cfg.bundle.windows | Add-Member -Force -NotePropertyName signCommand -NotePropertyValue $command
 $cfg | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $Config -Encoding utf8
-Write-Host "signCommand: powershell $($command.args -join ' | ')"
+Write-Host "signCommand: pwsh $($command.args -join ' | ')"
