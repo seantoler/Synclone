@@ -1,6 +1,17 @@
 # Progress
 
-_Last updated: 2026-12-01 (Windows 11 PC session; the PR #9 retest fixes, branch `pr9-retest-fixes`)._
+_Last updated: 2026-12-03 (Windows 11 PC session; the sign command fix, D-040)._
+
+## Current work: the first signed build (D-040)
+
+Signing is configured (all six repository variables; OIDC works). The first signed "Windows release" run failed when Tauri signed Synclone.exe: the sign command was a string, which tauri-cli splits on bare spaces, so the quotes around the script path reached PowerShell (`Illegal characters in path`).
+
+- [x] The sign command is written in Tauri's object form (`scripts/set-windows-sign-command.ps1`); the same arguments are used for Synclone.exe, the uninstaller (NSIS `!uninstfinalize`) and the installer. Paths with spaces work.
+- [x] Every unsigned build of the workflow (pull requests touching packaging or the signing scripts) runs that exact command through Tauri with the script under a path with spaces, in check mode (nothing signed), and fails unless it ran for Synclone.exe, rclone.exe, the uninstaller and the installer.
+- [x] HUMAN_TODO 8: the federated credential subject in GitHub's ID format.
+- [ ] A signed manual run on `main` ("Signed with Artifact Signing", "Check the signatures" passing), then the owner's retest (HUMAN_TODO 6).
+
+Recorded local run (2026-12-03): `cargo tauri build --ci --config tauri.release.conf.json` (tauri-cli 2.13.0) with the check-mode command, script in `...\sign check (spaces)\`: built; the command ran for Synclone.exe, rclone.exe, five NSIS plugin DLLs, the uninstaller (`nst70E.tmp`) and the installer; the workflow's check step passed on that log.
 
 ## Current work: what the retest of PR #9 found (D-039)
 

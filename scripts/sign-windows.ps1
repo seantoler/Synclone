@@ -14,8 +14,20 @@
 #
 # Timestamps come from Microsoft's timestamp server, so signatures stay
 # valid after the short-lived certificate expires.
+#
+# Check mode (unsigned builds, D-040): when SYNCLONE_SIGN_CHECK names a log
+# file, nothing is signed. The script only confirms it was started with one
+# existing file and appends that file's path to the log, so the workflow can
+# see Tauri ran the exact sign command for every file it would sign.
 param([Parameter(Mandatory = $true)][string]$File)
 $ErrorActionPreference = 'Stop'
+
+if ($env:SYNCLONE_SIGN_CHECK) {
+  if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { throw "check mode: no such file: $File" }
+  Add-Content -LiteralPath $env:SYNCLONE_SIGN_CHECK -Value (Resolve-Path -LiteralPath $File).Path -Encoding utf8
+  Write-Host "Sign command check: would sign $File"
+  exit 0
+}
 
 foreach ($v in 'ARTIFACT_SIGNING_ENDPOINT', 'ARTIFACT_SIGNING_ACCOUNT', 'ARTIFACT_SIGNING_PROFILE', 'ARTIFACT_SIGNING_DLIB') {
   if (-not [Environment]::GetEnvironmentVariable($v)) { throw "$v is not set" }

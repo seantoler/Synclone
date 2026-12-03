@@ -26,6 +26,8 @@ on:
       - 'crates/synclone-app/tauri*.json'
       - 'crates/synclone-app/windows/**'
       - 'scripts/third-party-licenses.py'
+      - 'scripts/sign-windows.ps1'
+      - 'scripts/set-windows-sign-command.ps1'
       - 'scripts/rclone-*.txt'
   workflow_dispatch:
 
@@ -95,10 +97,7 @@ jobs:
           "ARTIFACT_SIGNING_DLIB=$($dlib.FullName)" >> $env:GITHUB_ENV
           # Tauri signs Synclone.exe, the uninstaller and the installer with
           # this command (bundle.windows.signCommand; %1 is the file).
-          $script = (Resolve-Path scripts/sign-windows.ps1).Path
-          $cfg = Get-Content crates/synclone-app/tauri.release.conf.json -Raw | ConvertFrom-Json
-          $cfg.bundle.windows | Add-Member -NotePropertyName signCommand -NotePropertyValue "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script`" %1"
-          $cfg | ConvertTo-Json -Depth 20 | Set-Content crates/synclone-app/tauri.release.conf.json -Encoding utf8
+          ./scripts/set-windows-sign-command.ps1 -Script scripts/sign-windows.ps1
       - name: Sign rclone.exe
         if: env.SIGN == 'true'
         shell: pwsh
@@ -107,6 +106,20 @@ jobs:
         if: env.SIGN != 'true'
         shell: bash
         run: echo "::warning::Built WITHOUT a code signature (Artifact Signing is not set up, or this is a pull request)."
+      - name: Set up the sign command check (no signing)
+        if: env.SIGN != 'true'
+        shell: pwsh
+        run: |
+          # D-040: the unsigned build runs the exact sign command the signed
+          # build uses, through Tauri, for the same three files, with the
+          # script in check mode (it signs nothing). The script is copied to
+          # a folder with spaces and parentheses so quoting mistakes fail
+          # here, on pull requests, and not in the release.
+          $dir = Join-Path $env:RUNNER_TEMP 'sign check (spaces)'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item scripts/sign-windows.ps1 $dir
+          ./scripts/set-windows-sign-command.ps1 -Script (Join-Path $dir 'sign-windows.ps1')
+          "SYNCLONE_SIGN_CHECK=$(Join-Path $env:RUNNER_TEMP 'sign-check.log')" >> $env:GITHUB_ENV
       - name: Third-party license notices
         run: python scripts/third-party-licenses.py
       - name: Build the installer
@@ -149,6 +162,23 @@ jobs:
           foreach ($f in 'rclone.exe', 'licenses/rclone-COPYING.txt', 'licenses/THIRD-PARTY-LICENSES.txt') {
             if (-not (Test-Path "target/release/$f")) { throw "missing next to the app: $f" }
           }
+      - name: Check the sign command ran for every file (no signing)
+        if: env.SIGN != 'true'
+        shell: pwsh
+        run: |
+          $log = $env:SYNCLONE_SIGN_CHECK
+          if (-not (Test-Path -LiteralPath $log)) { throw 'Tauri never ran the sign command' }
+          $signed = @(Get-Content -LiteralPath $log | Where-Object { $_ })
+          $signed | ForEach-Object { "sign command ran for: $_" }
+          if (-not ($signed | Where-Object { (Split-Path $_ -Leaf) -eq 'Synclone.exe' })) { throw 'not run for Synclone.exe' }
+          if (-not ($signed | Where-Object { (Split-Path $_ -Leaf) -eq 'rclone.exe' })) { throw 'not run for rclone.exe' }
+          if (-not ($signed | Where-Object { $_ -like '*-setup.exe' })) { throw 'not run for the installer' }
+          # The uninstaller is signed from inside makensis (!uninstfinalize,
+          # a separate command line Tauri builds from the same arguments)
+          # under a temporary name such as nst70E.tmp.
+          $uninst = @($signed | Where-Object { (Split-Path $_ -Leaf) -like 'nst*.tmp' })
+          if ($uninst.Count -ne 1) { throw "expected the sign command to run once for the uninstaller, found $($uninst.Count)" }
+          "::notice::Sign command check passed: Tauri ran it for Synclone.exe, rclone.exe, the uninstaller and the installer (nothing signed)."
       - name: Check the signatures
         if: env.SIGN == 'true'
         shell: pwsh

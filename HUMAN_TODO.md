@@ -96,7 +96,7 @@ The release workflow already signs when these are set up (D-039); until then it 
    - Scenario: **GitHub Actions deploying Azure resources**.
    - Organization `seantoler`, repository `Synclone`.
    - Entity type: **Environment**, name `release` (exactly; the workflow runs signing in that environment).
-   - Credential name: `github-release`. **Add**. (The subject it shows must be `repo:seantoler/Synclone:environment:release`.)
+   - Credential name: `github-release`. **Add**. The subject must use GitHub's ID format, with the numeric owner and repository IDs: `repo:seantoler@24786854/Synclone@1474765023:environment:release`. The older form `repo:seantoler/Synclone:environment:release` does not match the token GitHub sends for this repository, and the Azure sign-in fails.
 5. **Signing permission:** open the Artifact Signing account again, then **Access control (IAM)**, then **Add**, then **Add role assignment**.
    - Role: **Artifact Signing Certificate Profile Signer** (older portals call it "Trusted Signing Certificate Profile Signer").
    - **Members**: "User, group, or service principal", then **Select members**, then search for `synclone-github-signing`. **Review + assign**.
