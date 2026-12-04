@@ -5,11 +5,14 @@
 ; MultiUser.nsh, which asks for administrator rights as soon as the
 ; installer starts (for any administrator account) and then offers "for
 ; all users" first. Synclone's own page below offers:
-;   - Just for me (the default): %LOCALAPPDATA%\Synclone, no administrator
-;     prompt, as before (D-035);
+;   - Just for me (the default): %LOCALAPPDATA%\Programs\Synclone, apart
+;     from Synclone's data in %LOCALAPPDATA%\Synclone (D-044), with no
+;     administrator prompt (D-035);
 ;   - Anyone who uses this computer: Program Files. The installer starts
 ;     itself again with administrator rights (one UAC prompt) and /ALLUSERS.
 ; The uninstaller of an all-users copy asks for administrator rights itself.
+; Also: Synclone's own copies of pages\reinstall.nsh and
+; pages\uninstall-confirm.nsh (in windows\, D-044).
 ; Everything else is Tauri's template unchanged; when tauri-cli is updated,
 ; copy the new template and apply the parts marked "Synclone:" again.
 
@@ -209,7 +212,9 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
       ${If} $MultiUser.InstallMode == "AllUsers"
         StrCpy $INSTDIR "$PROGRAMFILES64\${PRODUCTNAME}"
       ${Else}
-        StrCpy $INSTDIR "$LOCALAPPDATA\${PRODUCTNAME}"
+        ; Synclone: programs apart from Synclone's data, which stays in
+        ; %LOCALAPPDATA%\Synclone (finding 1 of the 4 Dec retest; D-044).
+        StrCpy $INSTDIR "$LOCALAPPDATA\Programs\${PRODUCTNAME}"
       ${EndIf}
       Call RestorePreviousInstallLocation
     ${EndIf}
@@ -306,7 +311,8 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
 ;    only if a previous installation was detected
-!include "pages\reinstall.nsh"
+; Synclone: its own copy (always /UPDATE; a copy in the data folder goes).
+!include "${TAURIDIR}\windows\reinstall.nsh"
 Page custom PageReinstall PageLeaveReinstall
 
 ; 5. Choose install directory page
@@ -350,7 +356,8 @@ FunctionEnd
 
 ; Uninstaller Pages
 ; 1. Confirm uninstall page
-!include "pages\uninstall-confirm.nsh"
+; Synclone: its own copy (the checkbox text, finding 9).
+!include "${TAURIDIR}\windows\uninstall-confirm.nsh"
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ConfirmShow
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.ConfirmLeave
 !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
@@ -416,7 +423,7 @@ Function .onInit
         StrCpy $INSTDIR "$PROGRAMFILES\${PRODUCTNAME}"
       ${EndIf}
     !else if "${INSTALLMODE}" == "currentUser"
-      StrCpy $INSTDIR "$LOCALAPPDATA\${PRODUCTNAME}"
+      StrCpy $INSTDIR "$LOCALAPPDATA\Programs\${PRODUCTNAME}"
     !endif
 
     Call RestorePreviousInstallLocation
@@ -799,6 +806,11 @@ Function RestorePreviousInstallLocation
   ${EndIf}
 
   ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
+  ; Synclone: a copy in the data folder (before 0.1.0-alpha.2) moves to the
+  ; new place; the reinstall page uninstalls the old one first.
+  ${If} $PreviousInstallDir == "$LOCALAPPDATA\${PRODUCTNAME}"
+    Return
+  ${EndIf}
   StrCmp $PreviousInstallDir "" +2 0
     StrCpy $INSTDIR $PreviousInstallDir
 FunctionEnd

@@ -26,6 +26,7 @@ on:
       - 'crates/synclone-app/tauri*.json'
       - 'crates/synclone-app/windows/**'
       - 'scripts/third-party-licenses.py'
+      - 'scripts/installer-test.ps1'
       - 'scripts/sign-windows.ps1'
       - 'scripts/set-windows-sign-command.ps1'
       - 'scripts/rclone-*.txt'
@@ -155,6 +156,12 @@ jobs:
           [IO.File]::WriteAllText("$PWD/dist/$name.sha256", "$hash  $name`n")
           Get-Content "dist/$name.sha256"
           "name=$name" >> $env:GITHUB_OUTPUT
+      - name: Install, upgrade and uninstall (data kept unless asked)
+        shell: pwsh
+        # D-044: findings 1 and 9 of the 4 Dec retest. Silent installs on
+        # this runner's account; scripts/installer-test.ps1 refuses to run
+        # anywhere else.
+        run: ./scripts/installer-test.ps1 -Setup (Get-ChildItem dist/*-setup.exe)[0].FullName
       - name: Check the installer's contents
         shell: pwsh
         run: |
