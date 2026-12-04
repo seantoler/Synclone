@@ -93,6 +93,34 @@ pub fn auto_answer(q: &ConfigQuestion) -> Option<String> {
     }
 }
 
+/// The page rclone's sign-in listener shows when the browser comes back
+/// (a Go template; rclone fills `.OK`, `.Name` and `.Description`). Its own
+/// says "Please go back to rclone" (finding 5 of the 4 Dec retest).
+/// One line: rclone refuses parameter values with line breaks.
+pub const SIGN_IN_PAGE: &str = concat!(
+    r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">"#,
+    r#"<title>{{ if .OK }}Signed in{{ else }}Sign-in did not finish{{ end }}</title>"#,
+    r#"<style>body{font:16px/1.5 "Segoe UI",system-ui,sans-serif;margin:4em auto;max-width:34em;padding:0 1em;color:#222}</style>"#,
+    r#"</head><body>{{ if .OK }}<h1>You are signed in</h1><p>You can close this tab and go back to Synclone.</p>"#,
+    r#"{{ else }}<h1>Sign-in did not finish</h1><p>{{ .Name }}{{ if .Description }}: {{ .Description }}{{ end }}</p>"#,
+    r#"<p>Close this tab, go back to Synclone and try again.</p>{{ end }}</body></html>"#,
+);
+
+/// Settings for rclone's browser sign-in, sent with every step of the
+/// flow. They start with `config_`, so rclone never writes them to its
+/// config file.
+/// - `config_auth_no_browser`: rclone does not open the browser itself.
+///   Synclone opens the page once ([`FlowEvent::OpenBrowser`]); both doing
+///   it gave two tabs, and the second one failed once the first had
+///   finished (finding 5 of the 4 Dec retest).
+/// - `config_template`: [`SIGN_IN_PAGE`].
+pub fn sign_in_parameters() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("config_auth_no_browser".into(), Value::String("true".into()));
+    m.insert("config_template".into(), Value::String(SIGN_IN_PAGE.into()));
+    m
+}
+
 pub struct FlowSettings {
     /// How long to wait for the user to finish signing in.
     pub oauth_timeout: Duration,
@@ -136,6 +164,10 @@ pub async fn create_remote(
         non_interactive: true,
         continue_with: None,
     };
+    let mut parameters = parameters;
+    for (k, v) in sign_in_parameters() {
+        parameters.entry(k).or_insert(v);
+    }
     let result = async {
         let mut step = api.config_create(name, kind, parameters, &opts).await?;
         for _ in 0..settings.max_steps {
@@ -201,7 +233,8 @@ async fn continue_step(
         continue_with: Some((step.state.clone(), answer.clone())),
     };
     let starts_oauth = q.name == "config_is_local" && answer == "true";
-    let update = api.config_update(name, Map::new(), &opts);
+    // rclone does not keep `config_` settings between steps: send them again.
+    let update = api.config_update(name, sign_in_parameters(), &opts);
     if !starts_oauth {
         return update.await;
     }
@@ -211,7 +244,14 @@ async fn continue_step(
     let mut announced = false;
     loop {
         tokio::select! {
-            r = &mut update => return r,
+            r = &mut update => {
+                match &r {
+                    Ok(_) => tracing::info!("sign-in for {name}: the browser came back; signed in"),
+                    // No message: it could quote what the browser sent back.
+                    Err(e) => tracing::info!("sign-in for {name} did not finish ({:?})", e.kind),
+                }
+                return r;
+            }
             _ = tokio::time::sleep(settings.poll_interval) => {
                 if tokio::time::Instant::now() > deadline {
                     let _ = api.oauth_stop().await;
@@ -222,6 +262,7 @@ async fn continue_step(
                 if !announced {
                     if let Ok(st) = api.oauth_status().await {
                         if let (true, Some(url)) = (st.is_running(), st.auth_url) {
+                            tracing::info!("sign-in for {name}: the sign-in page is ready; opening it once");
                             events(FlowEvent::OpenBrowser(url));
                             announced = true;
                         }

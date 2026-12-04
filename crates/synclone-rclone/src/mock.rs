@@ -650,7 +650,12 @@ impl RcloneApi for MockRclone {
         self.enter("config/create")?;
         {
             let mut g = self.inner.lock().unwrap();
-            let mut m = parameters.clone();
+            // Like rclone: `config_` settings steer the flow and are never stored.
+            let mut m: Map<String, Value> = parameters
+                .iter()
+                .filter(|(k, _)| !k.starts_with("config_"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             m.insert("type".into(), Value::String(kind.into()));
             g.config.insert(name.to_string(), m);
             g.stores.entry(format!("{name}:")).or_default();
@@ -682,7 +687,7 @@ impl RcloneApi for MockRclone {
                     "remote not found",
                 ));
             };
-            for (k, v) in parameters {
+            for (k, v) in parameters.into_iter().filter(|(k, _)| !k.starts_with("config_")) {
                 m.insert(k, v);
             }
         }

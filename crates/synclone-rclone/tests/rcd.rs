@@ -12,6 +12,10 @@ fn rclone() -> std::path::PathBuf {
     find_rclone().expect("rclone not found: run scripts/fetch-rclone or set SYNCLONE_RCLONE")
 }
 
+/// rclone's sign-in listener always uses port 53682: tests that start it
+/// take turns.
+static SIGN_IN_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn start(dir: &tempfile::TempDir) -> std::sync::Arc<RcloneDaemon> {
     let mut cfg = DaemonConfig::new(rclone());
     // Data safety: never touch the user's real rclone config.
@@ -260,6 +264,7 @@ async fn config_flow_against_real_rclone() {
 async fn oauth_flow_starts_browser_server_and_can_be_cancelled() {
     // Drive's config asks config_is_local; answering true starts rclone's
     // local OAuth server. We read the URL, then cancel as a user would.
+    let _port = SIGN_IN_PORT.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let d = start(&dir).await;
     let c = d.client();
@@ -292,6 +297,84 @@ async fn oauth_flow_starts_browser_server_and_can_be_cancelled() {
     assert!(url.starts_with("http://127.0.0.1:53682/auth"), "{url}");
     assert!(res.is_err(), "cancelled sign-in fails");
     assert!(c.list_remotes().await.unwrap().is_empty(), "half-made remote removed");
+    d.shutdown().await;
+}
+
+/// Finding 5 of the 4 Dec retest: adding OneDrive opened two browser tabs.
+/// rclone opened the sign-in page itself, and Synclone opened it too; the
+/// second tab came back after rclone's listener had closed ("localhost
+/// refused to connect"). rclone must leave the browser to Synclone, and its
+/// page after signing in must send the person back to Synclone.
+#[tokio::test]
+async fn sign_in_opens_the_page_once_and_ends_on_a_synclone_page() {
+    let _port = SIGN_IN_PORT.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let d = start(&dir).await;
+    let c = d.client();
+    let c2 = c.clone();
+    let browser = tokio::spawn(async move {
+        // The person's browser: open the page Synclone was given, sign in
+        // (here: come straight back with a made-up code), read the result.
+        for _ in 0..400 {
+            if let Ok(st) = c2.oauth_status().await {
+                if let (true, Some(url)) = (st.is_running(), st.auth_url) {
+                    let state = url.split("state=").nth(1).unwrap_or("").to_string();
+                    let http = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .unwrap();
+                    let r = http.get(&url).send().await.unwrap();
+                    assert!(r.status().is_redirection(), "{}", r.status());
+                    let page = http
+                        .get(format!("http://127.0.0.1:53682/?state={state}&code=made-up"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .text()
+                        .await
+                        .unwrap();
+                    return Some(page);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
+    });
+    let mut ask = |_: &ConfigQuestion| Answer::Cancel;
+    let mut opened = 0;
+    let mut ev = |e: config_flow::FlowEvent| {
+        if let config_flow::FlowEvent::OpenBrowser(_) = e {
+            opened += 1;
+        }
+    };
+    let settings = FlowSettings {
+        poll_interval: Duration::from_millis(20),
+        oauth_timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+    // The made-up code is refused by Google (or there is no network): the
+    // sign-in fails and the half-made remote is removed. What matters here
+    // is how it went up to that point.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(90),
+        create_remote(c.as_ref(), "od", "onedrive", Map::new(), &mut ask, &mut ev, &settings),
+    )
+    .await;
+    let page = browser.await.unwrap().expect("the sign-in page was offered");
+    assert_eq!(opened, 1, "Synclone opens the sign-in page exactly once");
+    let log = std::fs::read_to_string(dir.path().join("rclone.log")).unwrap();
+    assert!(
+        !log.contains("If your browser doesn't open automatically"),
+        "rclone opened a browser tab of its own:\n{log}"
+    );
+    assert!(page.contains("Synclone"), "{page}");
+    assert!(!page.contains("rclone"), "{page}");
+    let conf = std::fs::read_to_string(dir.path().join("rclone.conf")).unwrap();
+    assert!(
+        !conf.contains("config_template") && !conf.contains("config_auth"),
+        "{conf}"
+    );
     d.shutdown().await;
 }
 
