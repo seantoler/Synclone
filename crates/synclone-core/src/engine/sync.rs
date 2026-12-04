@@ -1396,6 +1396,10 @@ impl Engine {
             }
         }
         if it.synced.is_none() && it.remote.is_none() {
+            tracing::info!(
+                "rename {from} to {to} in {}: {from} was never in the cloud; {to} is uploaded",
+                d.display_name
+            );
             self.db.delete_subtree(d.id, from)?;
             return self.reconcile(d, to, Want::Sync).await;
         }
@@ -1410,11 +1414,19 @@ impl Engine {
             it.synced.is_some() || (it.local_state == LocalState::Placeholder && to_status == LocalStatus::Placeholder)
         };
         if !corresponds {
+            tracing::info!(
+                "rename {from} to {to} in {}: {to} is not the cloud item at {from}; {to} is uploaded as a new file",
+                d.display_name
+            );
             self.restore_placeholder_at(d, &it)?;
             return self.reconcile(d, to, Want::Sync).await;
         }
         // Never move onto something that exists in the cloud.
         if self.stat_remote(d, to).await?.is_some() {
+            tracing::info!(
+                "rename {from} to {to} in {}: {to} already exists in the cloud; not renamed there",
+                d.display_name
+            );
             self.restore_placeholder_at(d, &it)?;
             return self.reconcile(d, to, Want::Sync).await;
         }
@@ -1448,6 +1460,10 @@ impl Engine {
                 }
             }
             // Deleted remotely: keep the local item and upload it as new.
+            tracing::info!(
+                "rename {from} to {to} in {}: {from} was deleted in the cloud; {to} is uploaded as a new file",
+                d.display_name
+            );
             self.db.delete_subtree(d.id, from)?;
             return self.reconcile(d, to, Want::Sync).await;
         }
