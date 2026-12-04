@@ -312,10 +312,19 @@ async fn sign_in_opens_the_page_once_and_ends_on_a_synclone_page() {
     let d = start(&dir).await;
     let c = d.client();
     let c2 = c.clone();
+    // Set when Synclone offers the page: a person can only open it then.
+    // (CI once had this browser sign in before Synclone's poll saw the
+    // page, so the job ended with the page never offered.)
+    let offered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let offered2 = offered.clone();
     let browser = tokio::spawn(async move {
         // The person's browser: open the page Synclone was given, sign in
         // (here: come straight back with a made-up code), read the result.
         for _ in 0..400 {
+            if !offered2.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
             if let Ok(st) = c2.oauth_status().await {
                 if let (true, Some(url)) = (st.is_running(), st.auth_url) {
                     let state = url.split("state=").nth(1).unwrap_or("").to_string();
@@ -346,6 +355,7 @@ async fn sign_in_opens_the_page_once_and_ends_on_a_synclone_page() {
     let mut ev = |e: config_flow::FlowEvent| {
         if let config_flow::FlowEvent::OpenBrowser(_) = e {
             opened += 1;
+            offered.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     };
     let settings = FlowSettings {
