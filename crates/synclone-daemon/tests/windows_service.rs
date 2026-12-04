@@ -27,8 +27,10 @@ struct S {
     cloud: PathBuf,
     d: Arc<Daemon>,
     run: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
-    /// Unregisters the test's sync root last, also after a failure.
-    _unregister: synclone_provider_windows::testing::UnregisterOnDrop,
+    /// Unregisters the test's sync root, also after a failure, before its
+    /// folder is deleted (a deleted folder leaves an orphaned record only
+    /// an administrator can remove, D-044).
+    unregister: Option<synclone_provider_windows::testing::UnregisterOnDrop>,
 }
 
 fn supported() -> bool {
@@ -108,7 +110,7 @@ async fn service(setup_cloud: impl FnOnce(&Path)) -> S {
         cloud,
         d,
         run,
-        _unregister: unregister,
+        unregister: Some(unregister),
     }
 }
 
@@ -151,6 +153,7 @@ impl Drop for S {
             r.abort();
         }
         self.d.release();
+        drop(self.unregister.take());
         let _ = std::fs::remove_dir_all(&self.base);
     }
 }
@@ -306,7 +309,7 @@ async fn choosing_the_folder_on_first_run_moves_the_running_service() {
     std::fs::write(synclone_daemon::location_file(&state), first.display().to_string()).unwrap();
     let account = format!("test-{tag}");
     // Unregistered when the test ends, passed or failed (finding 11).
-    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
+    let unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     let pipe = format!(r"\\.\pipe\synclone-test-{account}");
     for (k, v) in [
         ("SYNCLONE_STATE_DIR", state.display().to_string()),
@@ -364,6 +367,9 @@ async fn choosing_the_folder_on_first_run_moves_the_running_service() {
     call("shutdown", json!({})).await.unwrap();
     let r = tokio::time::timeout(Duration::from_secs(30), service).await;
     assert!(matches!(r, Ok(Ok(Ok(())))), "the service did not stop cleanly: {r:?}");
+    // Unregistered before the folder goes: a deleted folder leaves an
+    // orphaned record only an administrator can remove (D-044).
+    drop(unregister);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -397,7 +403,7 @@ async fn a_first_run_with_existing_sign_ins_asks_for_the_folder_first() {
     let default = base.join("home").join("Synclone");
     let chosen = base.join("D-drive").join("Synclone");
     let account = format!("test-{tag}");
-    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
+    let unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     let pipe = format!(r"\\.\pipe\synclone-test-{account}");
     for (k, v) in [
         ("SYNCLONE_STATE_DIR", state.display().to_string()),
@@ -480,6 +486,7 @@ async fn a_first_run_with_existing_sign_ins_asks_for_the_folder_first() {
     let r = tokio::time::timeout(Duration::from_secs(30), service).await;
     assert!(matches!(r, Ok(Ok(Ok(())))), "the service did not stop cleanly: {r:?}");
     std::env::remove_var("SYNCLONE_DEFAULT_ROOT");
+    drop(unregister);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -500,7 +507,7 @@ async fn a_stale_registration_is_released_on_a_first_run() {
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("svc{tag}"));
     let _ = std::fs::remove_dir_all(&base);
     let account = format!("test-{tag}");
-    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
+    let unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     // What the uninstall left: a registered folder with a cloud-only file
     // in it, from a service that stopped without releasing it.
     let stale = base.join("old").join("Synclone");
@@ -575,5 +582,6 @@ remote = {}
     );
     d.shutdown();
     d.release();
+    drop(unregister);
     let _ = std::fs::remove_dir_all(&base);
 }

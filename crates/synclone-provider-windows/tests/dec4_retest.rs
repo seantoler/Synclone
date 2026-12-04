@@ -284,3 +284,47 @@ async fn a_folder_made_in_the_synclone_folder_shows_no_status_icon() {
         "the renamed drive folder is not marked as not synced"
     );
 }
+
+/// Deleting a registered folder (a test's temporary folder; a person who
+/// deletes their Synclone folder) makes Windows forget the sync root but
+/// leaves its record in HKLM: an orphan, which is how the `test-*` records
+/// on the development PC came about. Windows then reports no folder, the
+/// record still names the old one, and registering again works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_folder_leaves_an_orphan_record_and_registering_again_works() {
+    require_cloud_files!();
+    let h = harness().await;
+    let base = h.base.join("gone");
+    let root = base.join("Synclone");
+    std::fs::create_dir_all(&root).unwrap();
+    let account = format!("test-gone{}", std::process::id());
+    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
+    let db = std::sync::Arc::new(synclone_core::db::Db::open(&h.base.join("gone.db")).unwrap());
+    let mut cfg = synclone_provider_windows::WindowsProviderConfig::new(&root);
+    cfg.account = account.clone();
+    let p = synclone_provider_windows::WindowsProvider::start(cfg, db, h.rclone.endpoint().clone()).unwrap();
+    p.disconnect();
+    drop(p);
+    std::fs::remove_dir_all(&base).unwrap();
+    assert_eq!(
+        synclone_provider_windows::WindowsProvider::registered_path(&account).unwrap(),
+        None,
+        "Windows forgets a sync root whose folder is deleted"
+    );
+    let r = synclone_provider_windows::uninstall::registrations()
+        .into_iter()
+        .find(|r| r.account == account)
+        .expect("the record stays");
+    assert_eq!(r.path, Some(root.clone()));
+    // Registering again (a reinstall, a first run) works over the orphan.
+    std::fs::create_dir_all(&root).unwrap();
+    let db = std::sync::Arc::new(synclone_core::db::Db::open(&h.base.join("gone2.db")).unwrap());
+    let mut cfg = synclone_provider_windows::WindowsProviderConfig::new(&root);
+    cfg.account = account.clone();
+    let p = synclone_provider_windows::WindowsProvider::start(cfg, db, h.rclone.endpoint().clone()).unwrap();
+    assert_eq!(
+        synclone_provider_windows::WindowsProvider::registered_path(&account).unwrap(),
+        Some(root)
+    );
+    p.disconnect();
+}

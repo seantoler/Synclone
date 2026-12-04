@@ -380,10 +380,14 @@ mod tests {
     fn this_users_registrations_are_listed_with_their_folders() {
         let me = current_user_sid().unwrap();
         for r in registrations() {
+            // Printed first: CI saw this test end in an access violation
+            // (elevated runner, records left by earlier test binaries).
+            eprintln!("registration {} {:?}", r.id, r.path);
             assert!(r.id.starts_with(&format!("{APP_NAME}!")));
             assert_eq!(r.id, format!("{APP_NAME}!{}!{}", r.sid, r.account));
             if r.sid == me {
                 let known = WindowsProvider::registered_path(&r.account).unwrap();
+                eprintln!("  Windows says {known:?}");
                 // Windows knows it: the same folder. Or the record is an
                 // orphan Windows no longer lists (a killed test service's;
                 // only an administrator can remove it, HUMAN_TODO 4): then
