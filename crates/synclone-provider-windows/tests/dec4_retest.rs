@@ -6,6 +6,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use common::*;
 use synclone_core::*;
@@ -238,4 +239,48 @@ async fn registering_over_a_stale_registration_updates_the_icon_and_tells_explor
     );
     wait_for("Explorer told about the folder", 5, || listener.told(&root)).await;
     p.disconnect();
+}
+
+/// Finding 14: a folder made directly in the Synclone folder (not in a
+/// drive) showed a status icon for 2 to 3 seconds before it went. It is
+/// not synced and never shows one; only a drive folder's rename waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_made_in_the_synclone_folder_shows_no_status_icon() {
+    require_cloud_files!();
+    let h = harness().await;
+    let dir = h.root.join("Not a drive");
+    ps(&format!("New-Item -ItemType Directory -Path {} | Out-Null", q(&dir)));
+    let t = std::time::Instant::now();
+    let mut seen = Vec::new();
+    while t.elapsed() < Duration::from_millis(2500) {
+        let i = explorer_icon(&dir);
+        seen.push((t.elapsed().as_millis(), i));
+        if i != Icon::Syncing && t.elapsed() > Duration::from_millis(1200) {
+            break;
+        }
+    }
+    // No status (Other(9), as for anything outside a drive) or none at all.
+    let late: Vec<_> = seen
+        .iter()
+        .filter(|(ms, i)| *ms > 1000 && *i == Icon::Syncing)
+        .collect();
+    assert!(late.is_empty(), "sync arrows after a second: {seen:?}");
+    // A drive folder renamed in Explorer still renames the drive.
+    let renamed = h.root.join("Cloud renamed");
+    ps(&format!(
+        "Rename-Item -LiteralPath {} -NewName 'Cloud renamed'",
+        q(&h.local(""))
+    ));
+    wait_for("the drive renamed", 10, || {
+        h.eng
+            .drive(h.d.id)
+            .map(|d| d.display_name == "Cloud renamed")
+            .unwrap_or(false)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        !synclone_provider_windows::attributes(&renamed).unwrap().excluded(),
+        "the renamed drive folder is not marked as not synced"
+    );
 }

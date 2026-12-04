@@ -368,6 +368,18 @@ impl Inner {
     /// disconnected drive's kept files) shows no sync status. Checked a
     /// moment later, so a drive being added or renamed is not caught.
     pub fn check_stray_later(self: &Arc<Self>, path: PathBuf) {
+        // An ordinary folder or file made at the top of the Synclone folder
+        // is never a drive's (a drive folder is a placeholder): no status
+        // at once, not after the wait (finding 14 of the 4 Dec retest).
+        // Only a placeholder can be a drive folder mid-rename (D-027).
+        if let Place::TopLevel(f) = paths::place(&self.root, &path) {
+            let ordinary = win::attributes(&path).map(|a| !a.reparse()).unwrap_or(false);
+            if ordinary && self.drive_by_folder(&f).is_none() {
+                self.exclude_tree(&path);
+                win::notify_shell(&path);
+                return;
+            }
+        }
         let inner = self.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(2));
