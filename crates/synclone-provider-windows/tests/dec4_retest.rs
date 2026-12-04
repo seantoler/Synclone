@@ -1,0 +1,99 @@
+//! Layer 3 reproductions of what the 4 Dec retest found (D-044). Real sync
+//! root, real rclone, real engine; other programs run as separate
+//! processes.
+#![cfg(windows)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::*;
+use synclone_core::*;
+use synclone_provider_windows::is_dehydrated;
+
+macro_rules! require_cloud_files {
+    () => {
+        if !cloud_files_supported() {
+            return;
+        }
+    };
+}
+
+/// A copy of cmd.exe under `name` in the test's folder: a program that
+/// Windows reports by that name when it reads a file.
+fn program_named(h: &H, name: &str) -> PathBuf {
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let dir = h.base.join("bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join(name);
+    std::fs::copy(Path::new(&sys).join(r"System32\cmd.exe"), &exe).unwrap();
+    exe
+}
+
+/// What `exe` (a cmd.exe copy) reads from `file` (`type` exits 0 even when
+/// the read fails, so its output is what counts).
+fn read_with(exe: &Path, file: &Path) -> String {
+    let out = std::process::Command::new(exe)
+        .args(["/d", "/c", "type"])
+        .arg(file)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// Finding 7: files downloaded by themselves after a cloud was connected.
+/// Programs that read files in the background (here Windows Search's
+/// indexer, by its name) must not download a cloud-only file; a program a
+/// person opens a file with must, and the download names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_readers_do_not_download_and_downloads_name_who_asked() {
+    require_cloud_files!();
+    let h = harness_with(|c| {
+        std::fs::write(c.join("report.txt"), b"quarterly numbers").unwrap();
+    })
+    .await;
+    h.poll().await;
+    // Open the drive folder, as Explorer does, so its placeholders appear.
+    ps(&format!("Get-ChildItem -LiteralPath {} | Out-Null", q(&h.local(""))));
+    let file = h.local("report.txt");
+    wait_for("the placeholder", 20, || file.exists()).await;
+    assert!(is_dehydrated(&file));
+
+    let indexer = program_named(&h, "SearchProtocolHost.exe");
+    let read = read_with(&indexer, &file);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(
+        is_dehydrated(&file),
+        "Windows Search's indexer downloaded a cloud-only file (it read {read:?})"
+    );
+    assert!(!read.contains("quarterly"), "the indexer was given the content");
+    let acts = h.eng.db.activity(50).unwrap();
+    assert!(
+        acts.iter().any(|a| a.message.starts_with("Did not download report.txt")
+            && a.details.as_deref().unwrap_or("").contains("SearchProtocolHost.exe")),
+        "Recent activity says what was refused and who asked: {:?}",
+        acts.iter().map(|a| (&a.message, &a.details)).collect::<Vec<_>>()
+    );
+
+    // A person opening it with an ordinary program downloads it.
+    let notepad_like = program_named(&h, "reader.exe");
+    assert_eq!(
+        read_with(&notepad_like, &file),
+        "quarterly numbers",
+        "an ordinary program can read it"
+    );
+    wait_for("downloaded", 15, || {
+        h.item("report.txt").map(|i| i.local_state) == Some(LocalState::Downloaded)
+    })
+    .await;
+    assert!(!is_dehydrated(&file));
+    wait_for("the download in Recent activity", 10, || {
+        h.eng
+            .db
+            .activity(50)
+            .unwrap()
+            .iter()
+            .any(|a| a.message == "Downloaded report.txt" && a.details.as_deref().unwrap_or("").contains("reader.exe"))
+    })
+    .await;
+}

@@ -101,6 +101,9 @@ pub(crate) struct Inner {
     pub cancels: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     pub pins: Mutex<HashMap<String, PinMark>>,
     pub list_wait: Duration,
+    /// Background downloads refused lately (path key → when), so Recent
+    /// activity says so once, not for every retry of a search indexer.
+    pub refused: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 impl Drop for Inner {
@@ -115,6 +118,32 @@ impl Drop for Inner {
 impl Inner {
     pub fn emit(&self, ev: ProviderEvent) {
         let _ = self.tx.send(ev);
+    }
+
+    /// A background program asked for `rel` and was refused (finding 7 of
+    /// the 4 Dec retest): Recent activity says so, at most every 10 minutes
+    /// per file.
+    pub fn note_refused(&self, d: &Drive, rel: &RelPath, why: &str, by: &str) {
+        let key = format!("{}/{}", d.id, rel);
+        {
+            let mut m = self.refused.lock().unwrap();
+            let now = std::time::Instant::now();
+            m.retain(|_, t| now.duration_since(*t) < Duration::from_secs(600));
+            if m.contains_key(&key) {
+                return;
+            }
+            m.insert(key, now);
+        }
+        self.db.log_activity_with(
+            Some(d.id),
+            Some(rel),
+            "download",
+            &format!("Did not download {rel}: {why} asked for it, not someone opening it"),
+            Some(&format!(
+                "Requested by {by}. Synclone downloads a file when you open it, not when a program reads files in the background."
+            )),
+            false,
+        );
     }
 
     /// The connected drive whose folder is called `name`.
@@ -482,6 +511,7 @@ impl WindowsProvider {
             cancels: Default::default(),
             pins: Default::default(),
             list_wait: cfg.list_wait,
+            refused: Default::default(),
         });
         let conn = Session::new()
             .connect(&root, Filter { inner: inner.clone() })

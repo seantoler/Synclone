@@ -152,6 +152,12 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (drive_id, path)
     );
     "#,
+    // 5: more about an activity entry, shown when it is opened in Recent
+    // activity: which program asked for a download (finding 7 of the 4 Dec
+    // retest).
+    r#"
+    ALTER TABLE activity ADD COLUMN details TEXT;
+    "#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -261,6 +267,8 @@ pub struct Activity {
     pub kind: String,
     pub message: String,
     pub is_error: bool,
+    /// More about it (which program asked for a download, for example).
+    pub details: Option<String>,
 }
 
 pub struct Db {
@@ -1072,15 +1080,29 @@ impl Db {
         message: &str,
         is_error: bool,
     ) {
+        self.log_activity_with(drive, path, kind, message, None, is_error)
+    }
+
+    /// [`Db::log_activity`] with `details`, shown when the entry is opened.
+    pub fn log_activity_with(
+        &self,
+        drive: Option<DriveId>,
+        path: Option<&RelPath>,
+        kind: &str,
+        message: &str,
+        details: Option<&str>,
+        is_error: bool,
+    ) {
         let c = self.lock();
         let _ = c.execute(
-            "INSERT INTO activity (at, drive_id, path, kind, message, is_error) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO activity (at, drive_id, path, kind, message, details, is_error) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 now_ms(),
                 drive,
                 path.map(|p| p.as_str().to_string()),
                 kind,
                 message,
+                details,
                 is_error
             ],
         );
@@ -1094,7 +1116,7 @@ impl Db {
     pub fn activity(&self, limit: usize) -> DbResult<Vec<Activity>> {
         let c = self.lock();
         let mut st = c.prepare(
-            "SELECT id, at, drive_id, path, kind, message, is_error FROM activity ORDER BY id DESC LIMIT ?1",
+            "SELECT id, at, drive_id, path, kind, message, is_error, details FROM activity ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = st.query_map([limit as i64], |r| {
             Ok(Activity {
@@ -1105,6 +1127,7 @@ impl Db {
                 kind: r.get(4)?,
                 message: r.get(5)?,
                 is_error: r.get(6)?,
+                details: r.get(7)?,
             })
         })?;
         rows.collect()

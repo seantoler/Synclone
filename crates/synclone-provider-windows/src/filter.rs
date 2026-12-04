@@ -21,6 +21,7 @@ use synclone_core::*;
 
 use crate::paths::{self, Place};
 use crate::provider::{PinMark, SharedInner};
+use crate::requester::{background_reader, Requester};
 use crate::win;
 
 /// Bytes per transfer to Windows (a multiple of 4 KiB, as CfExecute needs).
@@ -116,7 +117,7 @@ impl Filter {
 
     /// After Windows filled a placeholder by itself, tell the engine once
     /// the file reads as hydrated.
-    fn report_hydrated(&self, path: PathBuf, d: DriveId, rel: RelPath) {
+    fn report_hydrated(&self, path: PathBuf, d: DriveId, rel: RelPath, by: Option<String>) {
         let inner = self.inner.clone();
         std::thread::spawn(move || {
             let until = Instant::now() + Duration::from_secs(10);
@@ -130,6 +131,7 @@ impl Filter {
                     path: rel,
                     size: fp.size,
                     mtime_ns: fp.mtime_ns,
+                    by,
                 });
             }
         });
@@ -205,6 +207,29 @@ impl SyncFilter for Filter {
         let size = req.file_size();
         let key = paths::key(&path);
         let staged = self.inner.staged.lock().unwrap().get(&key).cloned();
+        // Who asked (finding 7 of the 4 Dec retest). Synclone's own
+        // downloads (staged) are its own; anyone else's request is logged,
+        // and refused if it comes from a program reading in the background.
+        let who = req.process().map(|p| Requester::from_process(&p));
+        let by = who.as_ref().map(Requester::describe);
+        if staged.is_none() {
+            let by_text = by.clone().unwrap_or_else(|| "an unknown program".into());
+            if let Some(why) = who
+                .as_ref()
+                .filter(|w| w.pid != std::process::id())
+                .and_then(background_reader)
+            {
+                tracing::info!(
+                    "not downloading {}: requested by {by_text}, {why}, not by someone opening it",
+                    path.display()
+                );
+                if let Some((d, rel)) = self.inner.locate(&path) {
+                    self.inner.note_refused(&d, &rel, &why, &by_text);
+                }
+                return Err(CloudErrorKind::AccessDenied);
+            }
+            tracing::info!("downloading {} ({size} bytes): requested by {by_text}", path.display());
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.inner.cancels.lock().unwrap().insert(req.file_id(), cancel.clone());
         let located = self.inner.locate(&path);
@@ -217,7 +242,7 @@ impl SyncFilter for Filter {
         match r {
             Ok(()) => {
                 if let (None, Some((d, rel))) = (staged, located) {
-                    self.report_hydrated(path, d.id, rel);
+                    self.report_hydrated(path, d.id, rel, by);
                 }
                 Ok(())
             }

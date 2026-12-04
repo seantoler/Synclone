@@ -48,6 +48,9 @@ pub enum ProviderEvent {
         path: RelPath,
         size: i64,
         mtime_ns: i64,
+        /// The program that opened it, as Windows reported it (finding 7
+        /// of the 4 Dec retest), for the log and Recent activity.
+        by: Option<String>,
     },
     /// "Save to device" / "Always keep on this device".
     PinRequested {

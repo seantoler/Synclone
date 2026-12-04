@@ -214,7 +214,8 @@ impl Engine {
                 path,
                 size,
                 mtime_ns,
-            } => self.on_hydrated(drive, &path, LocalFingerprint { size, mtime_ns })?,
+                by,
+            } => self.on_hydrated(drive, &path, LocalFingerprint { size, mtime_ns }, by.as_deref())?,
             // A file that is never synced (desktop.ini, Thumbs.db): "Free
             // up space" or "Always keep" on its folder reached it too; it
             // goes back to showing no sync status.
@@ -321,7 +322,7 @@ impl Engine {
     /// is still exactly what the placeholder described, and that is the
     /// cloud version on record, it is now a downloaded copy of that version.
     /// Anything else is left to a normal reconcile, which re-derives it.
-    fn on_hydrated(&self, drive: DriveId, p: &RelPath, served: LocalFingerprint) -> Result<()> {
+    fn on_hydrated(&self, drive: DriveId, p: &RelPath, served: LocalFingerprint, by: Option<&str>) -> Result<()> {
         let d = self.drive(drive)?;
         let local = self.provider.local_status(&d, p)?;
         let item = self.db.item(drive, p)?;
@@ -347,8 +348,15 @@ impl Engine {
         self.provider.set_state(&d, p, LocalState::Downloaded)?;
         // A "hydrate" op queued for the same open is now done.
         self.db.cancel_ops(drive, "hydrate", p)?;
-        self.db
-            .log_activity(Some(drive), Some(p), "download", &format!("Downloaded {p}"), false);
+        let details = by.map(|b| format!("Opened by {b}"));
+        self.db.log_activity_with(
+            Some(drive),
+            Some(p),
+            "download",
+            &format!("Downloaded {p}"),
+            details.as_deref(),
+            false,
+        );
         Ok(())
     }
 
