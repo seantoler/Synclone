@@ -260,6 +260,23 @@ impl Daemon {
                 "first run: waiting for the Synclone folder to be chosen before connecting anything ({} suggested)",
                 config.sync_root.display()
             );
+            // A registration an uninstall left behind leaves its folder
+            // unusable ("The cloud file provider is not running"): with
+            // nothing registered until the folder is chosen, release it now
+            // (finding 3 of the 4 Dec retest).
+            #[cfg(windows)]
+            if config.provider == ProviderKind::Native {
+                match synclone_provider_windows::uninstall::release_own(&config.sync_root_account) {
+                    Ok(Some((p, r))) => tracing::info!(
+                        "released a Synclone folder left registered by an earlier install: {} ({} file(s) kept, {} cloud-only placeholder(s) removed)",
+                        p.display(),
+                        r.kept.len(),
+                        r.placeholders_removed
+                    ),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("releasing a Synclone folder left registered by an earlier install: {e:#}"),
+                }
+            }
         }
         if let Some(rate) = db.setting("bandwidth_limit")? {
             if let Err(e) = rclone.client().bwlimit(&rate).await {
@@ -335,6 +352,13 @@ impl Daemon {
                 let _ = self.engine.provider.register_drive(&d);
                 // Changes made while Synclone was not running.
                 let _ = self.engine.scan_drive(d.id);
+            }
+        }
+        // Drives an uninstall released, keeping Synclone's data: connect
+        // them again (finding 1 of the 4 Dec retest).
+        if !self.config.first_run {
+            if let Err(e) = self.engine.resume_after_uninstall().await {
+                tracing::warn!("connecting drives again after an uninstall: {e:#}");
             }
         }
         let mut tasks = Vec::new();

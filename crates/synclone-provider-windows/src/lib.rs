@@ -22,6 +22,8 @@ mod provider;
 #[cfg(windows)]
 pub mod recycle_bin;
 #[cfg(windows)]
+mod reg;
+#[cfg(windows)]
 pub mod requester;
 #[cfg(windows)]
 pub mod testing;

@@ -479,8 +479,101 @@ async fn a_first_run_with_existing_sign_ins_asks_for_the_folder_first() {
     call("shutdown", json!({})).await.unwrap();
     let r = tokio::time::timeout(Duration::from_secs(30), service).await;
     assert!(matches!(r, Ok(Ok(Ok(())))), "the service did not stop cleanly: {r:?}");
-    for k in ["SYNCLONE_DEFAULT_ROOT"] {
-        std::env::remove_var(k);
+    std::env::remove_var("SYNCLONE_DEFAULT_ROOT");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Finding 3, recovery: an uninstall left this person's registration behind
+/// (`Synclone!<SID>!default` on a folder Windows then could not open: "The
+/// cloud file provider is not running"). A start on another folder already
+/// replaced it; a first run, which registers nothing until the folder is
+/// chosen (finding 2), releases it at once: the files are usable and the
+/// cloud-only ones gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_registration_is_released_on_a_first_run() {
+    if !supported() {
+        return;
     }
+    let _one = ONE_AT_A_TIME.lock().await;
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let tag = format!("{}-{n}", std::process::id());
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("svc{tag}"));
+    let _ = std::fs::remove_dir_all(&base);
+    let account = format!("test-{tag}");
+    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
+    // What the uninstall left: a registered folder with a cloud-only file
+    // in it, from a service that stopped without releasing it.
+    let stale = base.join("old").join("Synclone");
+    std::fs::create_dir_all(base.join("cloud")).unwrap();
+    std::fs::write(base.join("cloud").join("cloud-only.txt"), b"in the cloud").unwrap();
+    std::fs::write(
+        base.join("rclone.conf"),
+        format!(
+            "[cloud]
+type = alias
+remote = {}
+",
+            base.join("cloud").display()
+        ),
+    )
+    .unwrap();
+    let placeholder = stale.join("cloud").join("cloud-only.txt");
+    {
+        let old = Daemon::start(config(&base, &stale, &account))
+            .await
+            .expect("the old service starts");
+        let run = tokio::spawn(old.clone().run());
+        let t = Instant::now();
+        while old.engine.drives().unwrap().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let t = Instant::now();
+        while !placeholder.exists() {
+            let _ = ps(&format!(
+                "Get-ChildItem -LiteralPath {} | Out-Null",
+                q(&stale.join("cloud"))
+            ));
+            assert!(t.elapsed() < Duration::from_secs(20), "the old folder was never listed");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        old.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(20), run).await;
+    }
+    assert!(synclone_provider_windows::is_dehydrated(&placeholder));
+    assert_eq!(
+        synclone_provider_windows::WindowsProvider::registered_path(&account)
+            .unwrap()
+            .as_deref(),
+        Some(stale.as_path())
+    );
+    // The old service's records went with what the uninstall deleted.
+    std::fs::remove_dir_all(base.join("state")).unwrap();
+    // A first run (the uninstall deleted Synclone's data), suggesting the
+    // same folder: nothing is registered until the folder step, so the
+    // stale registration must not wait for it.
+    let mut c = config(&base, &stale, &account);
+    c.first_run = true;
+    let d = Daemon::start(c).await.expect("the service starts");
+    assert_eq!(
+        synclone_provider_windows::WindowsProvider::registered_path(&account).unwrap(),
+        None,
+        "the stale registration is removed at once"
+    );
+    // Listed as a person would see it: the old folder opens, and the drive
+    // folder that held only a cloud-only file went with it.
+    let listing = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "dir", "/b", "/a"])
+        .arg(stale.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(listing.status.success(), "{}", String::from_utf8_lossy(&listing.stderr));
+    assert!(!stale.join("cloud").exists(), "the emptied drive folder is removed");
+    assert!(
+        !synclone_provider_windows::uninstall::is_placeholder(&stale).unwrap_or(false),
+        "the stale folder is an ordinary folder"
+    );
+    d.shutdown();
+    d.release();
     let _ = std::fs::remove_dir_all(&base);
 }

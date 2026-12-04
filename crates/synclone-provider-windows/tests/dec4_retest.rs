@@ -131,3 +131,63 @@ async fn a_leftover_probe_registration_is_swept() {
         "a running test's own registration is never swept"
     );
 }
+
+/// Finding 3: the all-users uninstall ran as an administrator who was not
+/// the person whose folder it was, and left that person's registration and
+/// an unusable folder ("The cloud file provider is not running"). As
+/// administrator, Synclone now releases each person's registered folder
+/// itself: usable files stay, cloud-only placeholders go, and Windows'
+/// record and the Explorer entry are removed. Here on this user's own
+/// registration, through the administrator's path (needs elevation: CI).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_release_leaves_a_usable_folder_and_no_registration() {
+    require_cloud_files!();
+    if !synclone_provider_windows::uninstall::is_elevated() {
+        eprintln!("SKIPPED: releasing as administrator needs an elevated test run (CI runs elevated)");
+        return;
+    }
+    let mut h = harness_with(|c| {
+        std::fs::write(c.join("kept.txt"), b"downloaded").unwrap();
+        std::fs::write(c.join("cloud-only.txt"), b"in the cloud").unwrap();
+    })
+    .await;
+    h.poll().await;
+    ps(&format!("Get-ChildItem -LiteralPath {} | Out-Null", q(&h.local(""))));
+    assert_eq!(std::fs::read(h.local("kept.txt")).unwrap(), b"downloaded");
+    wait_for("downloaded", 15, || {
+        h.item("kept.txt").map(|i| i.local_state) == Some(LocalState::Downloaded)
+    })
+    .await;
+    h.stop();
+    let reg = synclone_provider_windows::uninstall::registrations()
+        .into_iter()
+        .find(|r| r.account == h.account)
+        .expect("the test's registration is listed");
+    assert_eq!(reg.path.as_deref(), Some(h.root.as_path()));
+    let clsid = reg.namespace_clsid.clone().expect("an Explorer entry");
+    let entry = format!(r"HKCU:\Software\Classes\CLSID\{clsid}");
+    assert_eq!(ps(&format!("Test-Path '{entry}'")), "True");
+
+    let r = synclone_provider_windows::uninstall::release_as_administrator(&reg);
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    assert_eq!(std::fs::read(h.local("kept.txt")).unwrap(), b"downloaded");
+    assert!(!synclone_provider_windows::uninstall::is_placeholder(&h.local("kept.txt")).unwrap());
+    assert!(!h.local("cloud-only.txt").exists());
+    assert!(synclone_provider_windows::uninstall::registrations()
+        .iter()
+        .all(|x| x.id != reg.id));
+    assert_eq!(
+        ps(&format!("Test-Path '{entry}'")),
+        "False",
+        "the Explorer entry is gone"
+    );
+    // The folder is an ordinary folder again: listing it works.
+    names_of(&h.local(""));
+}
+
+fn names_of(dir: &Path) -> String {
+    ps(&format!(
+        "((Get-ChildItem -LiteralPath {} -Force).Name | Sort-Object) -join ','",
+        q(dir)
+    ))
+}

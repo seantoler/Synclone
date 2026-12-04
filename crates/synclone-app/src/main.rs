@@ -15,13 +15,22 @@ fn main() {
         }
         return;
     }
-    // The Windows uninstaller runs `Synclone --uninstall` first (D-036).
+    // The Windows uninstaller runs `Synclone --uninstall` first (D-036),
+    // with `--delete-data` when its box is ticked and `--all-users` for the
+    // copy installed for everyone (D-044).
     if std::env::args().any(|a| a == "--uninstall") {
         synclone_daemon::init_logging();
+        let opts = synclone_app::uninstall::Options::from_args(std::env::args());
         let rt = tokio::runtime::Runtime::new().expect("starting the uninstall runtime");
-        let out = rt.block_on(synclone_app::uninstall::run(&synclone_daemon::Config::from_env()));
+        let out = rt.block_on(synclone_app::uninstall::run(&synclone_daemon::Config::from_env(), opts));
         tracing::info!("uninstall: {out:?}");
-        // Never block the uninstaller; problems are in the log above.
+        // What needs the person's attention, said plainly; never in a
+        // silent uninstall.
+        if let Some(m) = &out.message {
+            if !std::env::args().any(|a| a == "--quiet") {
+                synclone_app::uninstall::tell(m);
+            }
+        }
         return;
     }
     #[cfg(any(windows, target_os = "macos"))]
