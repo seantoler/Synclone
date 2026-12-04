@@ -24,6 +24,8 @@ pub mod recycle_bin;
 #[cfg(windows)]
 pub mod requester;
 #[cfg(windows)]
+pub mod testing;
+#[cfg(windows)]
 pub mod uninstall;
 #[cfg(windows)]
 mod win;

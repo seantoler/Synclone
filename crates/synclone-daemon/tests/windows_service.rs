@@ -27,7 +27,8 @@ struct S {
     cloud: PathBuf,
     d: Arc<Daemon>,
     run: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
-    account: String,
+    /// Unregisters the test's sync root last, also after a failure.
+    _unregister: synclone_provider_windows::testing::UnregisterOnDrop,
 }
 
 fn supported() -> bool {
@@ -74,6 +75,11 @@ async fn service(setup_cloud: impl FnOnce(&Path)) -> S {
     )
     .unwrap();
     let account = format!("test-{tag}");
+    if n == 0 {
+        // What killed earlier runs left behind (finding 11).
+        synclone_provider_windows::testing::sweep_test_registrations();
+    }
+    let unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     // The first registration on GitHub's Dev Drive can be refused for a
     // while (0x801F000F, "do not attach the filter at this time"), longer
     // than the service's own retries. Only that is waited out, up to a
@@ -101,7 +107,7 @@ async fn service(setup_cloud: impl FnOnce(&Path)) -> S {
         cloud,
         d,
         run,
-        account,
+        _unregister: unregister,
     }
 }
 
@@ -144,7 +150,6 @@ impl Drop for S {
             r.abort();
         }
         self.d.release();
-        let _ = synclone_provider_windows::WindowsProvider::unregister_account(&self.account);
         let _ = std::fs::remove_dir_all(&self.base);
     }
 }
@@ -299,6 +304,8 @@ async fn choosing_the_folder_on_first_run_moves_the_running_service() {
     let chosen = base.join("D-drive").join("Synclone");
     std::fs::write(synclone_daemon::location_file(&state), first.display().to_string()).unwrap();
     let account = format!("test-{tag}");
+    // Unregistered when the test ends, passed or failed (finding 11).
+    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     let pipe = format!(r"\\.\pipe\synclone-test-{account}");
     for (k, v) in [
         ("SYNCLONE_STATE_DIR", state.display().to_string()),
@@ -356,6 +363,5 @@ async fn choosing_the_folder_on_first_run_moves_the_running_service() {
     call("shutdown", json!({})).await.unwrap();
     let r = tokio::time::timeout(Duration::from_secs(30), service).await;
     assert!(matches!(r, Ok(Ok(Ok(())))), "the service did not stop cleanly: {r:?}");
-    let _ = synclone_provider_windows::WindowsProvider::unregister_account(&account);
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -97,3 +97,37 @@ async fn background_readers_do_not_download_and_downloads_name_who_asked() {
     })
     .await;
 }
+
+/// Finding 11: a probe left `Synclone!<SID>!test-exitprobe` registered (and
+/// a trial `...!trial`). Tests and probes unregister in a `Drop`; what a
+/// killed process leaves (any `test-*` account without a live process) is
+/// removed by the next run's sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leftover_probe_registration_is_swept() {
+    require_cloud_files!();
+    let h = harness().await;
+    let root = h.base.join("probe").join("Synclone");
+    std::fs::create_dir_all(&root).unwrap();
+    let account = format!("test-probe{}", std::process::id());
+    let mut cfg = synclone_provider_windows::WindowsProviderConfig::new(&root);
+    cfg.account = account.clone();
+    let db = std::sync::Arc::new(synclone_core::db::Db::open(&h.base.join("probe").join("state.db")).unwrap());
+    let p = synclone_provider_windows::WindowsProvider::start(cfg, db, h.rclone.endpoint().clone()).unwrap();
+    // The probe "is killed": its connection goes, its registration stays.
+    p.disconnect();
+    drop(p);
+    let registered = || {
+        synclone_provider_windows::WindowsProvider::registered_path(&account)
+            .ok()
+            .flatten()
+            .is_some()
+    };
+    assert!(registered(), "the probe's registration is there to sweep");
+    let gone = synclone_provider_windows::testing::sweep_test_registrations();
+    assert!(gone.contains(&account), "swept {gone:?}");
+    assert!(!registered());
+    assert!(
+        !gone.contains(&h.account),
+        "a running test's own registration is never swept"
+    );
+}

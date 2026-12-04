@@ -167,21 +167,9 @@ pub async fn harness_with(setup_cloud: impl FnOnce(&Path)) -> H {
 fn sweep_leftovers(tmp: &Path) {
     let dead = |pid: u32| pid != std::process::id() && !process_alive(pid);
     let pid_of = |s: &str| s.split('-').next().and_then(|p| p.parse::<u32>().ok());
-    if let Ok(roots) = cloud_filter::root::active_roots() {
-        for r in roots {
-            let id = r.id();
-            // `provider!sid!account`; other apps' roots may use any format.
-            let s = id.to_os_string().to_string_lossy().to_string();
-            let mut parts = s.split('!');
-            let (provider, account) = (parts.next().unwrap_or(""), parts.nth(1).unwrap_or(""));
-            if provider == APP_NAME {
-                if let Some(pid) = account.strip_prefix("test-").and_then(pid_of) {
-                    if dead(pid) {
-                        let _ = id.unregister();
-                    }
-                }
-            }
-        }
+    // Registrations: `test-*` accounts with no live process (D-044).
+    for a in synclone_provider_windows::testing::sweep_test_registrations() {
+        eprintln!("removed a leftover test registration: {a}");
     }
     if let Ok(rd) = std::fs::read_dir(tmp) {
         for e in rd.flatten() {
@@ -256,19 +244,7 @@ fn started_after(pid: u32, filetime: i64) -> bool {
     }
 }
 
-fn process_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
-        let mut code = 0u32;
-        let ok = GetExitCodeProcess(h, &mut code).is_ok();
-        let _ = CloseHandle(h);
-        ok && code == STILL_ACTIVE.0 as u32
-    }
-}
+use synclone_provider_windows::testing::process_alive;
 
 impl Drop for H {
     fn drop(&mut self) {
