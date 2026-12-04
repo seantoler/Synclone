@@ -56,7 +56,7 @@ jobs:
       ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
       ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -81,7 +81,7 @@ jobs:
         run: cargo tauri --version 2>/dev/null || cargo install tauri-cli --version 2.13.0 --locked
       - name: Sign in to Azure (OIDC, for code signing)
         if: env.SIGN == 'true'
-        uses: azure/login@v2
+        uses: azure/login@v3
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
@@ -216,7 +216,7 @@ jobs:
           }
           if ($signers.Count -ne 1) { throw "more than one signer: $($signers.Keys -join ' / ')" }
           "::notice::Signed with Artifact Signing."
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: synclone-windows-installer
           path: dist/*
