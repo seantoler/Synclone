@@ -1,6 +1,32 @@
 # Progress
 
-_Last updated: 2026-12-03 (Windows 11 PC session; the sign command fixes, D-040 to D-043)._
+_Last updated: 2026-12-04 (Windows 11 PC session; what the 4 Dec retest found, D-044)._
+
+## Current work: what the 4 Dec retest found (D-044)
+
+The owner retested release run #25 (6964694) in the trial account test_user_01. The version stays `0.1.0-alpha.1`; no tag, nothing published. One PR on branch `dec4-retest-fixes`. Each item's test failed before its fix.
+
+- [x] 1. "Just for me" uninstall deleted settings, the DB and logs with the box unticked. Program in `%LOCALAPPDATA%\Programs\Synclone`, data stays; data deleted only when the box is ticked; upgrades always uninstall with `/UPDATE`; an old copy in the data folder is moved out. Tests: `synclone-app` `tests/uninstall.rs` `uninstalling_keeps_synclones_data_unless_asked_to_delete_it`; `scripts/installer-test.ps1` in the release workflow (CI only: install, reinstall, uninstall keeping data, move from the data folder, uninstall deleting data); drives reconnect after a reinstall: `synclone-provider-stub` `tests/uninstall_resume.rs`.
+- [x] 2. First run with existing sign-ins skipped the folder step. Nothing is registered, imported or connected until the folder is chosen. Tests: `synclone-daemon` `windows_service` `a_first_run_with_existing_sign_ins_asks_for_the_folder_first`, `tests/first_run.rs`.
+- [x] 3. All-users uninstall by another administrator left the registration and an unusable folder. Released as administrator for every registered user (hives loaded when signed out); failures named in plain words; a stale own registration is released on a first run. Tests: `dec4_retest` `an_administrator_release_leaves_a_usable_folder_and_no_registration` (elevated only: **skipped locally, runs in CI**), `windows_service` `a_stale_registration_is_released_on_a_first_run`, `tests/uninstall.rs` `a_folder_that_is_not_registered_is_never_touched`. The cross-account case is manual (checklist 30).
+- [x] 4. Generic navigation pane icon after installing over a stale registration. Explorer is told after registering. Test: `dec4_retest` `registering_over_a_stale_registration_updates_the_icon_and_tells_explorer`.
+- [x] 5. Sign-in page opened twice; rclone's success text. Test: `synclone-rclone` `sign_in_opens_the_page_once_and_ends_on_a_synclone_page`.
+- [x] 6. Wizard to the front after sign-in. Not testable automatically (foreground rules depend on a real person's input); checklist 31.
+- [x] 7. Files downloaded by themselves. Each download logs and shows who asked; Windows' background readers are refused. Test: `dec4_retest` `background_readers_do_not_download_and_downloads_name_who_asked`. Which program caused the retest's downloads is **not known** (the retest build did not log it); checklist 32 checks it with this build.
+- [x] 8. Rename right after creating left two cloud files. Tests: `synclone-provider-stub` `tests/rename_races.rs`.
+- [x] 9. Uninstaller checkbox wording (NSIS; checked in the local build, checklist 28).
+- [x] 10. Start at sign-in on by default for new installs. Test: `gui.rs` `autostart_entry_wanted` unit test.
+- [x] 11. Leftover registrations. Tests unregister in a `Drop`; each run sweeps stale `test-*` registrations, and orphaned records when elevated. Test: `dec4_retest` `a_leftover_probe_registration_is_swept`. `test-exitprobe` and `trial` are gone from this PC; four orphaned `test-*` records need an administrator (HUMAN_TODO 4).
+- [x] 12. Logging: the sign-in page opening, each download with its requester, how each rename ended, the uninstall release steps (`uninstall.log`). No passwords or tokens.
+- [x] 13. Actions on Node.js 24.
+- [x] 14. A folder made beside the drives showed sync arrows for 2 s. Test: `dec4_retest` `a_folder_made_in_the_synclone_folder_shows_no_status_icon`.
+- [x] Also: OneDrive's locked Personal Vault failed every full check (round 2 logs). Test: `synclone-provider-stub` `tests/unlistable_folder.rs`.
+- [x] README (SmartScreen, install folder, uninstall, Troubleshooting with the manual `Unregister`), `docs/MANUAL_CHECKLIST.md` items 28 to 33.
+- [ ] CI on the PR (including the elevated administrator-release test and the installer test), then the owner's retest (HUMAN_TODO 6).
+
+Known: during this session the old elevated uninstall code, run by hand, walked `C:\Users\talle\Synclone` (this repository) as if it were a Synclone folder: it removed the empty `.git\refs\tags` folder (there were no tags) and wrote `Read me - Synclone was removed.txt` in the repository root. Nothing else was lost. The new code touches only registered folders, and a test covers it.
+
+Recorded local run (2026-12-04): the installer built locally with tauri-cli 2.13.0 and NSIS 3.13 (`Synclone_0.1.0-alpha.1_x64-setup.exe`, 26.64 MiB). The full workspace test run is in the PR.
 
 ## Current work: the first signed build (D-040)
 

@@ -33,7 +33,12 @@ Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRoot
   Remove-Item -Recurse
 ```
 
-Only keys whose account starts with `test-` are touched; the real app uses the account `default`.
+Only keys whose account starts with `test-` are touched; the real app uses the account `default`. On 2026-12-04 four were left on this PC (`test-19736-0`, `test-19736-1`, `test-42828-1`, `test-42828-3`): test services killed while connected leave records Windows no longer lists, which only an administrator can delete. The test sweep now removes them when tests run as administrator (CI does).
+
+Also left on this PC by the 4 Dec work (D-044), to delete yourself:
+- `C:\Users\talle\Synclone-trial` (the trial script's folder) and `C:\Users\talle\Synclone\target\tmp\exitprobe`;
+- `Read me - Synclone was removed.txt` in the repository root: the old uninstall code, run by hand as administrator, took the repository for a Synclone folder (it is at `%USERPROFILE%\Synclone`, Synclone's default folder). It also removed the empty `.git\refs\tags`; nothing else was lost. The new code only touches registered folders, but consider moving the repository elsewhere (for example `C:\src\Synclone`), so a Synclone install on this PC never shares a path with it.
+- In the trial account test_user_01: the stale registration `Synclone!S-1-5-21-...-1003!default` from the retest. Installing this build there releases it on the first run (finding 3). Or, signed in as test_user_01, in Windows PowerShell 5.1: `[Windows.Storage.Provider.StorageProviderSyncRootManager,Windows.Storage.Provider,ContentType=WindowsRuntime]::Unregister('Synclone!S-1-5-21-3051942367-504229228-1428283970-1003!default')`.
 
 ## 5. Give the release workflow Synclone's Google client (before the first release build)
 
@@ -48,20 +53,20 @@ The release workflow (`.github/workflows/release.yml`) reads the Google OAuth cl
    (If you set them for the machine rather than your user, use `'Machine'`.)
 5. Check: **Actions**, then **Windows release**, then **Run workflow** on `main`. The run's summary says "Built with Synclone's Google client." (and not the warning). Its artifact is a test installer you can ignore.
 
-## 6. Rebuild 0.1.0-alpha.1 and retest (the PR #9 retest fixes, D-039), then publish
+## 6. Rebuild 0.1.0-alpha.1 and retest (the 4 Dec retest fixes, D-044), then publish
 
 Nothing has been published, so the version stays 0.1.0-alpha.1. **Do not push a tag yet.**
 
-1. **Actions**, then **Windows release**, then **Run workflow** on `main`. Its summary must say "Built with Synclone's Google client." If item 8 is done it also says "Signed with Artifact Signing."; until then it warns that the build is unsigned. Download the installer from the run's artifacts.
-2. In the trial account, as last time: uninstall Synclone, delete `%LOCALAPPDATA%\Synclone` and the old Synclone folder, and rename `%APPDATA%\rclone` aside. If Defender still has the old `Synclone.exe` in quarantine, leave it there (Windows Security, then Protection history); do not restore it. Then install the new one, choosing **Just for me**.
-3. Retest, in this order (`docs/MANUAL_CHECKLIST.md` has the details; the reasons are in D-039):
-   1. Defender: no detection during install, first run and the folder step. If it flags again, note the time and send Microsoft the new sample (item 1a);
-   2. first run: choose `D:\Synclone`, and once `D:\Documents` (a folder with files). The wizard shows "Your Synclone folder will be: D:\Documents\Synclone" before Next. Next goes on within a few seconds, with no sign-out (item 22);
-   3. if you have a USB **hard disk** (not a stick), try a folder on it: it must be refused as removable (item 22);
-   4. pause Drime from the tray. Save a file in Notepad and check Drime's version history: nothing new until you resume. Then the conflict test (item 10) (items 10 and 27);
-   5. drag a file in from the Desktop or Documents, and make a new one in Explorer: after uploading both show the **outlined** tick, not "Always keep on this device" (item 6);
-   6. without pressing F5: a folder made directly in the Synclone folder shows no icon within a few seconds; Disconnect, then Connect again, changes the drive folder's icon by itself (items 11, 23);
-   7. installer: uninstall, then install again choosing **Anyone who uses this computer** (one administrator prompt): it lands in Program Files; start at login, Disconnect and uninstall work. Then back to **Just for me** (item 26).
+1. After merging the `dec4-retest-fixes` pull request: **Actions**, then **Windows release**, then **Run workflow** on `main`. Its summary must say "Built with Synclone's Google client." If item 8 is done it also says "Signed with Artifact Signing."; until then it warns that the build is unsigned. Download the installer from the run's artifacts.
+2. In the trial account test_user_01, **first install the new build over the one already there** (do not uninstall first): Synclone keeps the same folder, drives and Settings, and the stale registration from the last round goes (findings 1, 3, 4; checklist 28).
+3. Then retest, in this order (`docs/MANUAL_CHECKLIST.md` has the details; the reasons are in D-044):
+   1. uninstall with the box unticked, install again: everything comes back; uninstall with the box ticked: the data is gone (item 28);
+   2. delete `%LOCALAPPDATA%\Synclone`, keep `%APPDATA%\rclone` with a cloud in it, install: the folder step comes first and nothing is connected before it (item 29);
+   3. Google Drive sign-in: one browser tab, a "go back to Synclone" page, the wizard in front (item 31);
+   4. leave a drive with many cloud-only files idle for 30 minutes, then open one file in Notepad; send `daemon.log` either way, since it now names the program behind every download (item 32);
+   5. create a file and rename it at once, five times (item 33);
+   6. install for **Anyone who uses this computer** as one account, use Synclone as another, and uninstall as the administrator (item 30);
+   7. the installer's Uninstall page shows "Also delete Synclone's settings and sync history. Files in your Synclone folder are kept." on two lines; new installs have "Start Synclone when I sign in to this computer" ticked (items 12, 28).
 4. If all is well: create and push the tag from an up-to-date `main` (`git checkout main; git pull; git tag v0.1.0-alpha.1; git push origin v0.1.0-alpha.1`). Wait for **Windows release** (15 to 25 minutes): it creates a **draft** pre-release.
 5. If something is wrong: tell the agent, with item 7's logs.
 6. Read the draft's release notes (from `.github/release-notes.md`), keep **"Set as a pre-release"** ticked, then **Publish release**. Reply on issue #5 yourself.
