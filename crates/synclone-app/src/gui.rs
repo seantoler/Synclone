@@ -98,6 +98,25 @@ pub fn run() {
                     .await
                     .map(|v| v.as_array().map(|a| a.is_empty()).unwrap_or(false))
                     .unwrap_or(false);
+                // A new install (no Synclone folder chosen yet): start at
+                // sign-in by default (finding 10 of the 4 Dec retest); the
+                // Settings window turns it off. An existing choice is kept,
+                // with the entry pointing at this copy of the program (an
+                // update can move it, D-044).
+                let new_install = st
+                    .client
+                    .call("settings.get", json!({}))
+                    .await
+                    .map(|s| s["first_run"] == true)
+                    .unwrap_or(false);
+                let al = handle.autolaunch();
+                if autostart_entry_wanted(new_install, al.is_enabled().unwrap_or(false)) {
+                    if let Err(e) = al.enable() {
+                        tracing::warn!("starting Synclone at sign-in: {e}");
+                    } else if new_install {
+                        tracing::info!("new install: Synclone starts when you sign in to this computer");
+                    }
+                }
                 match open_at_start {
                     // `--open=disconnect?id=3` takes a query too.
                     Some(p) => match p.split_once('?') {
@@ -430,8 +449,64 @@ async fn sign_in(
         let _ = w.set_always_on_top(true);
         let _ = w.set_focus();
         let _ = w.set_always_on_top(false);
+        // Windows refuses to bring a background program's window forward
+        // (finding 6 of the 4 Dec retest: the wizard stayed behind the
+        // browser); joining the input of the window in front lets it.
+        #[cfg(windows)]
+        {
+            let w2 = w.clone();
+            let _ = app2.run_on_main_thread(move || force_foreground(&w2));
+        }
+        tracing::info!(
+            "sign-in finished ({}); the window is brought to the front",
+            if r.is_ok() { "signed in" } else { "not signed in" }
+        );
     }
     r
+}
+
+/// Whether to write the start-at-sign-in entry at start: on by default for
+/// a new install (finding 10), and rewritten when it is on so it points at
+/// this copy of the program. Off stays off.
+fn autostart_entry_wanted(new_install: bool, enabled: bool) -> bool {
+    new_install || enabled
+}
+
+/// Bring `w` in front of the window that has the keyboard (the browser,
+/// after a sign-in): Windows allows `SetForegroundWindow` to a thread that
+/// shares the foreground thread's input for the moment.
+#[cfg(windows)]
+fn force_foreground(w: &WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    let Ok(h) = w.hwnd() else { return };
+    let hwnd = HWND(h.0 as _);
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return;
+        }
+        let fg_thread = GetWindowThreadProcessId(fg, None);
+        let me = GetCurrentThreadId();
+        let attached = fg_thread != 0
+            && fg_thread != me
+            && windows::Win32::System::Threading::AttachThreadInput(me, fg_thread, true).as_bool();
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = BringWindowToTop(hwnd);
+        let ok = SetForegroundWindow(hwnd).as_bool();
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = windows::Win32::System::Threading::AttachThreadInput(me, fg_thread, false);
+        }
+        tracing::info!(
+            "bringing the window to the front: {}",
+            if ok { "done" } else { "Windows refused" }
+        );
+    }
 }
 
 #[tauri::command]
@@ -521,4 +596,16 @@ async fn close_self(window: WebviewWindow) {
 #[tauri::command]
 fn advanced_mode() -> bool {
     synclone_core::dev_env("SYNCLONE_ADVANCED").as_deref() == Some("1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_at_sign_in_is_on_for_new_installs_and_off_stays_off() {
+        assert!(autostart_entry_wanted(true, false), "a new install starts at sign-in");
+        assert!(autostart_entry_wanted(false, true), "kept on, pointing at this copy");
+        assert!(!autostart_entry_wanted(false, false), "turned off stays off");
+    }
 }
