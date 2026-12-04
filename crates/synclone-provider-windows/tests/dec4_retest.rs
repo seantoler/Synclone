@@ -191,3 +191,51 @@ fn names_of(dir: &Path) -> String {
         q(dir)
     ))
 }
+
+/// Finding 4: after installing over a registration an uninstall left
+/// behind, Explorer's left pane showed a generic icon: the registration
+/// still named the removed program for its icon, and Explorer was not told
+/// to redraw. Registering again takes the running program's icon and tells
+/// Explorer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registering_over_a_stale_registration_updates_the_icon_and_tells_explorer() {
+    require_cloud_files!();
+    let h = harness().await;
+    let base = h.base.join("icon");
+    let root = base.join("Synclone");
+    std::fs::create_dir_all(&root).unwrap();
+    let account = format!("test-icon{}", std::process::id());
+    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
+    let db = std::sync::Arc::new(synclone_core::db::Db::open(&base.join("state.db")).unwrap());
+    let icon_of = |account: &str| {
+        let id = format!(
+            "{APP_NAME}!{}!{account}",
+            synclone_provider_windows::uninstall::current_user_sid().unwrap()
+        );
+        ps(&format!(
+            r"(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\{id}').IconResource"
+        ))
+    };
+    // The earlier install's registration: its program is gone.
+    {
+        let mut cfg = synclone_provider_windows::WindowsProviderConfig::new(&root);
+        cfg.account = account.clone();
+        cfg.icon = base.join("removed").join("Synclone.exe").display().to_string() + ",0";
+        let p =
+            synclone_provider_windows::WindowsProvider::start(cfg, db.clone(), h.rclone.endpoint().clone()).unwrap();
+        p.disconnect();
+    }
+    assert!(icon_of(&account).contains("removed"), "{}", icon_of(&account));
+    let listener = ShellListener::start(&base);
+    let mut cfg = synclone_provider_windows::WindowsProviderConfig::new(&root);
+    cfg.account = account.clone();
+    let p = synclone_provider_windows::WindowsProvider::start(cfg, db, h.rclone.endpoint().clone()).unwrap();
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    assert!(
+        icon_of(&account).to_lowercase().starts_with(&exe.to_lowercase()),
+        "the icon is the running program's: {}",
+        icon_of(&account)
+    );
+    wait_for("Explorer told about the folder", 5, || listener.told(&root)).await;
+    p.disconnect();
+}

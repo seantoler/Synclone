@@ -493,6 +493,12 @@ impl WindowsProvider {
                 Err(e) => return Err(anyhow!(e).context("registering the Synclone folder with Windows")),
             }
         }
+        // Explorer keeps the icon it drew last (a generic one, after an
+        // install over a registration whose program was removed: finding 4
+        // of the 4 Dec retest): tell it to draw the folder again.
+        win::notify_shell(&root);
+        win::notify_icons_changed();
+        tracing::info!("registered the Synclone folder {} ({})", root.display(), cfg.account);
         let (tx, rx) = unbounded_channel();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
