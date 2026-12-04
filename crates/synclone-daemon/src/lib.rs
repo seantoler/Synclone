@@ -50,6 +50,12 @@ pub struct Config {
     /// to use. Tests and trials register their own and never touch the
     /// user's, [`DEFAULT_SYNC_ROOT_ACCOUNT`].
     pub sync_root_account: String,
+    /// No Synclone folder chosen yet (no `folder.txt`, no `SYNCLONE_ROOT`):
+    /// nothing is registered with the OS and no cloud is connected until
+    /// the wizard's folder step answers (finding 2 of the 4 Dec retest).
+    /// An install from before `folder.txt` existed, with drives, is not a
+    /// first run: [`Daemon::start`] writes the file for it.
+    pub first_run: bool,
     pub settings: EngineSettings,
 }
 
@@ -63,9 +69,9 @@ impl Config {
         let state_dir = env("SYNCLONE_STATE_DIR")
             .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join(APP_NAME));
         // The folder chosen on first run (retest item 8), else the default.
-        let sync_root = env("SYNCLONE_ROOT")
-            .or_else(|| chosen_location(&state_dir))
-            .unwrap_or_else(default_sync_root);
+        let given = env("SYNCLONE_ROOT").or_else(|| chosen_location(&state_dir));
+        let first_run = given.is_none();
+        let sync_root = given.unwrap_or_else(default_sync_root);
         let socket = synclone_core::dev_env("SYNCLONE_SOCKET").unwrap_or_else(|| default_socket(&state_dir));
         let provider = match synclone_core::dev_env("SYNCLONE_PROVIDER").as_deref() {
             Some("stub") => ProviderKind::Stub,
@@ -115,13 +121,18 @@ impl Config {
             socket,
             sync_root_account: synclone_core::dev_env("SYNCLONE_SYNC_ROOT_ACCOUNT")
                 .unwrap_or_else(|| DEFAULT_SYNC_ROOT_ACCOUNT.to_string()),
+            first_run,
             settings,
         }
     }
 }
 
-/// `%USERPROFILE%\Synclone` (PLAN.md §3.1).
+/// `%USERPROFILE%\Synclone` (PLAN.md §3.1). `SYNCLONE_DEFAULT_ROOT`
+/// replaces it in tests, so a first-run test never touches the real one.
 pub fn default_sync_root() -> PathBuf {
+    if let Some(p) = synclone_core::dev_env_os("SYNCLONE_DEFAULT_ROOT") {
+        return PathBuf::from(p);
+    }
     dirs::home_dir().unwrap_or_else(std::env::temp_dir).join(APP_NAME)
 }
 
@@ -238,12 +249,31 @@ impl Daemon {
         if let Some(secs) = db.setting("poll_interval_secs")?.and_then(|s| s.parse().ok()) {
             config.settings.default_poll_secs = secs;
         }
+        if config.first_run && !db.drives()?.is_empty() {
+            // Installed before the folder was written down, and in use: its
+            // folder is the one it has (an upgrade, not a first run).
+            std::fs::write(location_file(&config.state_dir), config.sync_root.display().to_string())?;
+            config.first_run = false;
+        }
+        if config.first_run {
+            tracing::info!(
+                "first run: waiting for the Synclone folder to be chosen before connecting anything ({} suggested)",
+                config.sync_root.display()
+            );
+        }
         if let Some(rate) = db.setting("bandwidth_limit")? {
             if let Err(e) = rclone.client().bwlimit(&rate).await {
                 tracing::warn!("could not apply the bandwidth limit {rate}: {e}");
             }
         }
         let provider: Arc<dyn Provider> = match config.provider {
+            // First run: nothing on disk and nothing registered yet; a stub
+            // in the state folder stands in until the folder is chosen
+            // (it never has a drive: adding one is refused meanwhile).
+            _ if config.first_run => Arc::new(StubProvider::new(
+                config.state_dir.join("not-chosen-yet"),
+                config.state_dir.join("recycle"),
+            )),
             ProviderKind::Stub => Arc::new(StubProvider::new(&config.sync_root, config.state_dir.join("recycle"))),
             #[cfg(windows)]
             ProviderKind::Native => Arc::new(
@@ -294,8 +324,11 @@ impl Daemon {
 
     /// Run until `shutdown`: background loops plus the RPC server.
     pub async fn run(self: Arc<Self>) -> Result<()> {
-        if let Err(e) = self.engine.import_remotes().await {
-            tracing::warn!("could not read the rclone config: {e:#}");
+        // Clouds already signed in become drives once the folder is chosen.
+        if !self.config.first_run {
+            if let Err(e) = self.engine.import_remotes().await {
+                tracing::warn!("could not read the rclone config: {e:#}");
+            }
         }
         for d in self.engine.drives()? {
             if d.state == DriveState::Connected {
@@ -511,7 +544,9 @@ impl Daemon {
             "builtin_ignore": synclone_core::ignore::DEFAULT_PATTERNS,
             "sync_root": self.config.sync_root,
             // Chosen on first run only, before any cloud is added (item 8).
-            "sync_root_can_change": self.engine.drives()?.is_empty(),
+            "sync_root_can_change": self.config.first_run || self.engine.drives()?.is_empty(),
+            // The wizard starts with the folder step (finding 2).
+            "first_run": self.config.first_run,
             // The folder chosen on first run could not be connected (D-039).
             "location_error": location_error(&self.config.state_dir),
             "state_dir": self.config.state_dir,
@@ -552,6 +587,11 @@ impl Daemon {
     /// One RPC method. `events` receives notifications for the caller.
     pub async fn dispatch(&self, method: &str, p: Value, events: mpsc::UnboundedSender<Value>) -> Result<Value> {
         let e = &self.engine;
+        // Nothing is connected before the Synclone folder is chosen
+        // (finding 2 of the 4 Dec retest).
+        if self.config.first_run && matches!(method, "drive.add" | "drive.sign_in" | "drive.connect" | "drive.import") {
+            bail!("Choose where your Synclone folder goes first.");
+        }
         Ok(match method {
             "status" => {
                 let drives = e.drives()?;
@@ -1026,12 +1066,24 @@ impl Daemon {
                         == b.display().to_string().trim_end_matches(['\\', '/']).to_lowercase()
                 };
                 let current = self.config.sync_root.clone();
-                if same(Path::new(path), &current) {
+                let keep = same(Path::new(path), &current);
+                // On a first run even the suggested folder is checked (it may
+                // already hold other files) and then written down.
+                if keep && !self.config.first_run {
                     return Ok(json!({ "ok": true, "path": current, "changed": false }));
                 }
-                let checked = match check_location(Path::new(path), &current) {
-                    Ok(p) => p,
-                    Err(reason) => return Ok(json!({ "ok": false, "reason": reason })),
+                let checked = if keep {
+                    // First run, the suggested folder kept: it is checked
+                    // like any other (nothing is there yet).
+                    match check_location(Path::new(path), &self.config.state_dir.join("not-chosen-yet")) {
+                        Ok(p) => p,
+                        Err(reason) => return Ok(json!({ "ok": false, "reason": reason })),
+                    }
+                } else {
+                    match check_location(Path::new(path), &current) {
+                        Ok(p) => p,
+                        Err(reason) => return Ok(json!({ "ok": false, "reason": reason })),
+                    }
                 };
                 if method == "location.check" {
                     return Ok(json!({ "ok": true, "path": checked, "changed": true }));

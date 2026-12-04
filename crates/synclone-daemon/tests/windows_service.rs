@@ -52,6 +52,7 @@ fn config(base: &Path, root: &Path, account: &str) -> Config {
     c.scan_interval = Duration::from_secs(60);
     c.provider = ProviderKind::Native;
     c.sync_root_account = account.to_string();
+    c.first_run = false;
     c.settings.debounce_ms = 300;
     c.settings.open_retry_ms = 500;
     c.settings.backoff_base_ms = 300;
@@ -363,5 +364,123 @@ async fn choosing_the_folder_on_first_run_moves_the_running_service() {
     call("shutdown", json!({})).await.unwrap();
     let r = tokio::time::timeout(Duration::from_secs(30), service).await;
     assert!(matches!(r, Ok(Ok(Ok(())))), "the service did not stop cleanly: {r:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Finding 2 of the 4 Dec retest: a first start with no settings, on a
+/// computer that already had cloud sign-ins in its rclone config, made
+/// %USERPROFILE%\Synclone, registered it and imported every cloud as a
+/// whole-cloud drive, so the wizard never asked where the folder goes. On
+/// any first run nothing is connected and no folder is made or registered
+/// until the folder is chosen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_run_with_existing_sign_ins_asks_for_the_folder_first() {
+    if !supported() {
+        return;
+    }
+    let _one = ONE_AT_A_TIME.lock().await;
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let tag = format!("{}-{n}", std::process::id());
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("svc{tag}"));
+    let _ = std::fs::remove_dir_all(&base);
+    let state = base.join("state");
+    let cloud = base.join("cloud");
+    std::fs::create_dir_all(&cloud).unwrap();
+    std::fs::write(cloud.join("hello.txt"), b"hi").unwrap();
+    // A sign-in made before Synclone ever ran (no settings, no state).
+    std::fs::write(
+        base.join("rclone.conf"),
+        format!("[onedrive]\ntype = alias\nremote = {}\n", cloud.display()),
+    )
+    .unwrap();
+    // The default folder, in the test's own space (never the user's).
+    let default = base.join("home").join("Synclone");
+    let chosen = base.join("D-drive").join("Synclone");
+    let account = format!("test-{tag}");
+    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
+    let pipe = format!(r"\\.\pipe\synclone-test-{account}");
+    for (k, v) in [
+        ("SYNCLONE_STATE_DIR", state.display().to_string()),
+        ("SYNCLONE_SOCKET", pipe.clone()),
+        ("SYNCLONE_RCLONE_CONFIG", base.join("rclone.conf").display().to_string()),
+        ("SYNCLONE_SYNC_ROOT_ACCOUNT", account.clone()),
+        ("SYNCLONE_PROVIDER", "native".into()),
+        ("SYNCLONE_DEFAULT_ROOT", default.display().to_string()),
+    ] {
+        std::env::set_var(k, v);
+    }
+    std::env::remove_var("SYNCLONE_ROOT");
+    std::env::remove_var("SYNCLONE_ONLY_REMOTES");
+    let service = tokio::spawn(synclone_daemon::run_from_env());
+    let call = |m: &'static str, p: Value| {
+        let pipe = pipe.clone();
+        async move { synclone_daemon::rpc::call(&pipe, m, p, &mut |_| {}).await }
+    };
+    let t = Instant::now();
+    while call("status", json!({})).await.is_err() {
+        if service.is_finished() {
+            panic!("the service stopped: {:#}", service.await.unwrap().unwrap_err());
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "the service never answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Give a start-up import every chance to happen.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let registered_at = || {
+        synclone_provider_windows::WindowsProvider::registered_path(&account)
+            .ok()
+            .flatten()
+    };
+    let drives = call("drive.list", json!({})).await.unwrap();
+    let s = call("settings.get", json!({})).await.unwrap();
+    let early = (drives.clone(), registered_at(), default.exists());
+    assert_eq!(
+        early,
+        (json!([]), None, false),
+        "before the folder is chosen: no drive, no registration, no folder (settings {s})"
+    );
+    assert_eq!(s["first_run"], true, "{s}");
+    assert_eq!(s["sync_root_can_change"], true, "{s}");
+    // Adding a cloud is refused until the folder is chosen.
+    assert!(call("drive.import", json!({})).await.is_err());
+    // The wizard's folder step: another folder.
+    let r = call("location.set", json!({ "path": chosen.display().to_string() }))
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let t = Instant::now();
+    loop {
+        if let Ok(s) = call("settings.get", json!({})).await {
+            if s["sync_root"].as_str() == Some(&chosen.display().to_string()) && s["first_run"] == false {
+                break;
+            }
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(40),
+            "the service did not move to the chosen folder"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(registered_at().as_deref(), Some(chosen.as_path()));
+    assert!(!default.exists(), "the default folder was never made");
+    // Clouds signed in before are connected now, in the chosen folder.
+    let t = Instant::now();
+    loop {
+        let d = call("drive.list", json!({})).await.unwrap();
+        if d.as_array().map(|a| a.len()) == Some(1) {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the existing sign-in was not connected: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    call("shutdown", json!({})).await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(30), service).await;
+    assert!(matches!(r, Ok(Ok(Ok(())))), "the service did not stop cleanly: {r:?}");
+    for k in ["SYNCLONE_DEFAULT_ROOT"] {
+        std::env::remove_var(k);
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
