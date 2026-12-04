@@ -33,7 +33,7 @@ Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRoot
   Remove-Item -Recurse
 ```
 
-Only keys whose account starts with `test-` are touched; the real app uses the account `default`. On 2026-12-04 four were left on this PC (`test-19736-0`, `test-19736-1`, `test-42828-1`, `test-42828-3`): test services killed while connected leave records Windows no longer lists, which only an administrator can delete. The test sweep now removes them when tests run as administrator (CI does).
+Only keys whose account starts with `test-` are touched; the real app uses the account `default`. On 2026-12-04 six were left on this PC (`test-19736-0`, `test-19736-1`, `test-42828-1`, `test-42828-3`; then `test-41960-2` and `test-41960-3`): the daemon's service tests deleted their folder before unregistering (fixed), which leaves records Windows no longer lists, which only an administrator can delete. The test sweep now removes them when tests run as administrator (CI does).
 
 Also left on this PC by the 4 Dec work (D-044), to delete yourself:
 - `C:\Users\talle\Synclone-trial` (the trial script's folder) and `C:\Users\talle\Synclone\target\tmp\exitprobe`;

@@ -22,7 +22,14 @@ The owner retested release run #25 (6964694) in the trial account test_user_01. 
 - [x] 14. A folder made beside the drives showed sync arrows for 2 s. Test: `dec4_retest` `a_folder_made_in_the_synclone_folder_shows_no_status_icon`.
 - [x] Also: OneDrive's locked Personal Vault failed every full check (round 2 logs). Test: `synclone-provider-stub` `tests/unlistable_folder.rs`.
 - [x] README (SmartScreen, install folder, uninstall, Troubleshooting with the manual `Unregister`), `docs/MANUAL_CHECKLIST.md` items 28 to 33.
-- [ ] CI on the PR (including the elevated administrator-release test and the installer test), then the owner's retest (HUMAN_TODO 6).
+- [x] CI on PR #16 passes on all three systems, including the elevated administrator-release test (it ran, not skipped) and every step of the installer test.
+- [ ] The owner's retest (HUMAN_TODO 6).
+
+Found by CI on the PR, and fixed:
+- The daemon's service tests deleted their folder before unregistering. Windows then forgets the sync root but keeps its HKLM record (an orphan only an administrator can remove; pinned down by `dec4_retest` `a_deleted_folder_leaves_an_orphan_record_and_registering_again_works`). That is where this PC's orphaned `test-*` records came from. They now unregister first.
+- While such orphans were present, CI's elevated run ended the provider unit tests with an access violation in `this_users_registrations_are_listed_with_their_folders`. It does not happen without orphans and was never reproduced here (not elevated), so **the faulting call is not known**. The test prints each registration before querying Windows; if it comes back, the log names the record.
+- The finding-5 test's stand-in browser could sign in before Synclone offered the page (a race in the test only). It now waits for the offer.
+- `deleting_the_drive_folder_disconnects_without_touching_the_cloud` timed out once in CI (10 of 10 passed here, then passed in CI). Not explained; it now says whether the delete itself failed, if it happens again.
 
 Known: during this session the old elevated uninstall code, run by hand, walked `C:\Users\talle\Synclone` (this repository) as if it were a Synclone folder: it removed the empty `.git\refs\tags` folder (there were no tags) and wrote `Read me - Synclone was removed.txt` in the repository root. Nothing else was lost. The new code touches only registered folders, and a test covers it.
 
