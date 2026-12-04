@@ -168,6 +168,40 @@ impl Engine {
             // The folder vanished since its parent was listed: the parent's
             // next listing reports it.
             Err(e) if e.is_not_found() && !task.path.is_root() => return Ok(Vec::new()),
+            // One folder the cloud will not list (OneDrive's locked
+            // Personal Vault: "ObjectHandle is Invalid", 4 Dec retest
+            // logs): check the rest. Nothing under it is compared, so
+            // nothing there can be read as deleted. Network trouble and
+            // rate limits still stop the check, to be retried as usual.
+            Err(e)
+                if !task.path.is_root()
+                    && matches!(&e, super::cloud::CloudError::Rclone(_))
+                    && !matches!(
+                        e.kind(),
+                        Some(synclone_rclone::ErrorKind::Network | synclone_rclone::ErrorKind::RateLimited)
+                    ) =>
+            {
+                tracing::warn!(
+                    "{}: could not list {}, skipped this time: {e:#}",
+                    drive.display_name,
+                    task.path
+                );
+                let key = format!("unlistable:{}:{}", drive.id, task.path);
+                if self.db.setting(&key)?.is_none() {
+                    self.db.set_setting(&key, "1")?;
+                    self.db.log_activity(
+                        Some(drive.id),
+                        Some(&task.path),
+                        "poll",
+                        &format!(
+                            "{}: the cloud did not let Synclone read the folder \u{201c}{}\u{201d}; the rest is checked as usual",
+                            drive.display_name, task.path
+                        ),
+                        false,
+                    );
+                }
+                return Ok(Vec::new());
+            }
             Err(e) => return Err(e.into()),
         };
         report.listed_dirs += 1;
