@@ -383,12 +383,20 @@ mod tests {
             assert!(r.id.starts_with(&format!("{APP_NAME}!")));
             assert_eq!(r.id, format!("{APP_NAME}!{}!{}", r.sid, r.account));
             if r.sid == me {
-                assert_eq!(
-                    WindowsProvider::registered_path(&r.account).unwrap(),
-                    r.path,
-                    "{}",
-                    r.id
-                );
+                let known = WindowsProvider::registered_path(&r.account).unwrap();
+                // Windows knows it: the same folder. Or the record is an
+                // orphan Windows no longer lists (a killed test service's;
+                // only an administrator can remove it, HUMAN_TODO 4): then
+                // it is not among Windows' sync roots at all.
+                if known.is_some() {
+                    assert_eq!(known, r.path, "{}", r.id);
+                } else {
+                    let listed = cloud_filter::root::active_roots()
+                        .unwrap()
+                        .iter()
+                        .any(|x| x.id().to_os_string().to_string_lossy() == r.id);
+                    assert!(!listed, "{} is a sync root, yet has no folder", r.id);
+                }
             }
         }
     }

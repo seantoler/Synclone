@@ -49,6 +49,26 @@ pub fn sweep_test_registrations() -> Vec<String> {
             gone.push(account.to_string());
         }
     }
+    // Orphans: a registry record Windows no longer lists as a sync root,
+    // so `Unregister` cannot reach it (seen after test services were
+    // killed while connected). Only an administrator can delete the record
+    // (CI runs elevated); elsewhere HUMAN_TODO 4 has the command.
+    if crate::uninstall::is_elevated() {
+        let me = crate::uninstall::current_user_sid().unwrap_or_default();
+        for r in crate::uninstall::registrations() {
+            if r.sid == me
+                && is_stale_test_account(&r.account, process_alive)
+                && !gone.contains(&r.account)
+                && crate::WindowsProvider::registered_path(&r.account)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                && crate::uninstall::release_as_administrator(&r).problems.is_empty()
+            {
+                gone.push(r.account.clone());
+            }
+        }
+    }
     gone
 }
 
