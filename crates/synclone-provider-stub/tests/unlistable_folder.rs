@@ -6,7 +6,6 @@
 mod common;
 
 use common::*;
-use synclone_core::*;
 
 #[tokio::test]
 async fn a_folder_that_cannot_be_listed_does_not_stop_the_check() {
