@@ -1,7 +1,9 @@
 ; Synclone's copy of Tauri's pages\uninstall-confirm.nsh (tauri-bundler
 ; 2.11.0), included by installer.nsi. One change, marked "Synclone:"
 ; (finding 9 of the 4 Dec retest; D-044): the checkbox says what it deletes
-; and what it keeps, on two lines.
+; and what it keeps, on two lines. The text is passed to the call that
+; makes the checkbox in a register, so that no character in it can break
+; the call (F11 of the 5 Dec retest; D-045).
 ; When tauri-cli is updated, copy the new file and apply it again.
 
 ; Synclone: the checkbox text.
@@ -51,7 +53,17 @@ Function un.ConfirmShow ; Add a `Delete app data` check box
   ; Synclone: two lines (BS_MULTILINE) for the longer text.
   ${ScaleToDpi} 40 $ConfirmPageDpi $CheckboxHeight
 
-  System::Call 'user32::CreateWindowExW(i $CheckboxExStyle, w "${__NSD_CheckBox_CLASS}", w "${SYNCLONE_DELETE_DATA_TEXT}", i ${__NSD_CheckBox_STYLE}|0x2000, i $CheckboxX, i $CheckboxY, i $CheckboxWidth, i $CheckboxHeight, p $ConfirmPageDialog, p0, p0, p0) p .s'
+  ; Synclone: the text goes to the call in a register ($R0), never inside
+  ; the call's own quotes. In run #31 it was written into the single-quoted
+  ; call, and the apostrophe in "Synclone's" ended that string early: the
+  ; System plug-in crashed on what was left, before the page was drawn, so
+  ; the uninstaller did nothing at all unless run with /S (F11 of the 5 Dec
+  ; retest; D-045).
+  Push $R0
+  StrCpy $R0 "${SYNCLONE_DELETE_DATA_TEXT}"
+  System::Call `user32::CreateWindowExW(i $CheckboxExStyle, w "${__NSD_CheckBox_CLASS}", w R0, i ${__NSD_CheckBox_STYLE}|0x2000, i $CheckboxX, i $CheckboxY, i $CheckboxWidth, i $CheckboxHeight, p $ConfirmPageDialog, p0, p0, p0) p .s`
+  Exch
+  Pop $R0
   Pop $DeleteAppDataCheckbox
 
   SendMessage $HWNDPARENT ${WM_GETFONT} 0 0 $ConfirmPageFont

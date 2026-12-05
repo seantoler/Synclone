@@ -5,12 +5,14 @@
 ; MultiUser.nsh, which asks for administrator rights as soon as the
 ; installer starts (for any administrator account) and then offers "for
 ; all users" first. Synclone's own page below offers:
-;   - Just for me (the default): %LOCALAPPDATA%\Programs\Synclone, apart
+;   - Just for me (always the choice to begin with): %LOCALAPPDATA%\Programs\Synclone, apart
 ;     from Synclone's data in %LOCALAPPDATA%\Synclone (D-044), with no
 ;     administrator prompt (D-035);
 ;   - Anyone who uses this computer: Program Files. The installer starts
 ;     itself again with administrator rights (one UAC prompt) and /ALLUSERS.
 ; The uninstaller of an all-users copy asks for administrator rights itself.
+; Installing over a copy of Synclone asks nothing: same place, same mode,
+; no "Already Installed" page (F1 of the 5 Dec retest; D-045).
 ; Also: Synclone's own copies of pages\reinstall.nsh and
 ; pages\uninstall-confirm.nsh (in windows\, D-044).
 ; Everything else is Tauri's template unchanged; when tauri-cli is updated,
@@ -137,6 +139,10 @@ Var ExistingVersion
 ; 0 if equal, 1 if we are upgrading and -1 if we are downgrading
 Var VersionCompareResult
 
+; Synclone: how the copy already on this computer was installed, "AllUsers"
+; or "CurrentUser"; empty when there is none (F1 and F12 of the 5 Dec retest).
+Var SyncloneExistingMode
+
 ; Macros and variables only, with no instructions and no dependency on installer
 ; state, so that they stay safe to include from anywhere in a template
 !include "console.nsh"
@@ -220,14 +226,49 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
     ${EndIf}
   !macroend
 
-  ; Installer start: all users only when started with /ALLUSERS and
-  ; administrator rights (the relaunch below); otherwise just this user.
+  ; The copy of Synclone already installed, by its entry in "Installed
+  ; apps": this person's own copy first, then one for everyone. (Not the
+  ; "Software\<publisher>" key: that one stays after an uninstall that keeps
+  ; settings, and made the installer offer "Anyone who uses this computer"
+  ; on a computer that once had such a copy; F12 of the 5 Dec retest.)
+  !macro SYNCLONE_FIND_EXISTING
+    StrCpy $SyncloneExistingMode ""
+    ReadRegStr $R9 HKCU "${UNINSTKEY}" "UninstallString"
+    ${If} $R9 != ""
+      StrCpy $SyncloneExistingMode "CurrentUser"
+    ${Else}
+      ReadRegStr $R9 HKLM "${UNINSTKEY}" "UninstallString"
+      ${If} $R9 != ""
+        StrCpy $SyncloneExistingMode "AllUsers"
+      ${EndIf}
+    ${EndIf}
+  !macroend
+
+  ; Installer start. Installing over a copy keeps how it was installed (F1):
+  ; a copy for everyone is upgraded for everyone, which needs administrator
+  ; rights, so the installer starts itself again with them (one UAC prompt)
+  ; before it shows anything. Otherwise all users only when started with
+  ; /ALLUSERS and administrator rights (the relaunch from the page below),
+  ; and just this user in every other case.
   !macro MULTIUSER_INIT
     !insertmacro SYNCLONE_CHECK_ADMIN
+    !insertmacro SYNCLONE_FIND_EXISTING
     ${GetOptions} $CMDLINE "/ALLUSERS" $R9
     ${IfNot} ${Errors}
     ${AndIf} $SyncloneIsAdmin == "Admin"
       !insertmacro SYNCLONE_SET_ALLUSERS
+    ${ElseIf} $SyncloneExistingMode == "AllUsers"
+    ${AndIf} $SyncloneIsAdmin == "Admin"
+      !insertmacro SYNCLONE_SET_ALLUSERS
+    ${ElseIf} $SyncloneExistingMode == "AllUsers"
+    ${AndIfNot} ${Silent}
+      ${GetParameters} $R7
+      ClearErrors
+      ExecShell "runas" "$EXEPATH" "/ALLUSERS $R7"
+      ${If} ${Errors}
+        MessageBox MB_ICONEXCLAMATION "Synclone is installed for everyone who uses this computer, so updating it needs administrator rights. Nothing was changed."
+      ${EndIf}
+      Quit
     ${Else}
       !insertmacro SYNCLONE_SET_CURRENTUSER
     ${EndIf}
@@ -241,8 +282,18 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
     ReadRegStr $R8 HKLM "${MANUPRODUCTKEY}" ""
     ${If} $R8 == $INSTDIR
       ${If} $SyncloneIsAdmin != "Admin"
+        ; The folder is passed on (_?=, which must come last): this is
+        ; usually the copy of the uninstaller that Windows runs from the
+        ; temp folder, which would otherwise take the temp folder for the
+        ; place Synclone is installed in. If the rights are refused, say
+        ; so; do not just close (D-045).
         ${GetParameters} $R7
-        ExecShell "runas" "$EXEPATH" "$R7"
+        ClearErrors
+        ExecShell "runas" "$EXEPATH" "$R7 _?=$INSTDIR"
+        ${If} ${Errors}
+        ${AndIfNot} ${Silent}
+          MessageBox MB_ICONEXCLAMATION "Synclone is installed for everyone who uses this computer, so removing it needs administrator rights. Nothing was removed."
+        ${EndIf}
         Quit
       ${EndIf}
       !insertmacro SYNCLONE_SET_ALLUSERS
@@ -316,7 +367,8 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 Page custom PageReinstall PageLeaveReinstall
 
 ; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+; Synclone: not when installing over a copy, which stays where it is (F1).
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassiveOrUpgrade
 !insertmacro MUI_PAGE_DIRECTORY
 
 ; 6. Start menu shortcut page
@@ -751,12 +803,14 @@ SectionEnd
 !if "${INSTALLMODE}" == "both"
 ; Synclone: "Who should Synclone be installed for?"
 Function SyncloneInstallModePage
-  ; Not asked when installing without questions, when updating, or when
-  ; this is already the relaunch for all users.
+  ; Not asked when installing without questions, when updating, when this
+  ; is already the relaunch for all users, or when installing over a copy
+  ; (which keeps how it was installed; F1 of the 5 Dec retest).
   ${If} ${Silent}
   ${OrIf} $PassiveMode = 1
   ${OrIf} $UpdateMode = 1
   ${OrIf} $MultiUser.InstallMode == "AllUsers"
+  ${OrIf} $SyncloneExistingMode != ""
     Abort
   ${EndIf}
   !insertmacro MUI_HEADER_TEXT "Who should Synclone be installed for?" "You can change this only by uninstalling and installing again."
@@ -770,13 +824,9 @@ Function SyncloneInstallModePage
   Pop $SyncloneRadioAll
   ${NSD_CreateLabel} 12u 64u -12u 30u "Installs in Program Files and needs administrator rights. Each person still adds their own cloud storage and has their own Synclone folder."
   Pop $0
-  ; Preselect all users if Synclone is already installed that way.
-  ReadRegStr $R0 HKLM "${MANUPRODUCTKEY}" ""
-  ${If} $R0 != ""
-    ${NSD_Check} $SyncloneRadioAll
-  ${Else}
-    ${NSD_Check} $SyncloneRadioMe
-  ${EndIf}
+  ; Always "Just for me" to begin with (F12 of the 5 Dec retest). A copy
+  ; already installed for everyone never gets here: it is upgraded as it is.
+  ${NSD_Check} $SyncloneRadioMe
   nsDialogs::Show
 FunctionEnd
 
@@ -821,6 +871,11 @@ FunctionEnd
 
 Function SkipIfPassive
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}
+FunctionEnd
+; Synclone: the location page, skipped when installing over a copy (F1).
+Function SkipIfPassiveOrUpgrade
+  ${IfThen} $PassiveMode = 1  ${|} Abort ${|}
+  ${IfThen} $SyncloneExistingMode != ""  ${|} Abort ${|}
 FunctionEnd
 Function un.SkipIfPassive
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}

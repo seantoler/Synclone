@@ -1,5 +1,7 @@
 ; Synclone's copy of Tauri's pages\reinstall.nsh (tauri-bundler 2.11.0),
-; included by installer.nsi. Two changes, marked "Synclone:" (D-044):
+; included by installer.nsi. Since D-045 the page is shown only for a copy
+; installed by a WiX (.msi) installer, which Synclone never had: see the
+; "Synclone:" note in PageReinstall. Earlier changes, also marked (D-044):
 ;   - the previous copy's uninstaller always runs with /UPDATE: an install
 ;     follows, so Synclone's folder, its registration and Synclone's data
 ;     stay (finding 1 of the 4 Dec retest: an upgrade ran a full uninstall);
@@ -102,6 +104,14 @@ Function PageReinstall
     StrCpy $WixUninstallKey "$WixSearchResult"
     Goto compare_version
   ${EndIf}
+
+  ; Synclone: installing over a copy of Synclone is a one-step upgrade (F1 of
+  ; the 5 Dec retest; D-045). No "Already Installed" page and no choice to
+  ; uninstall first: the new files replace the old ones where they are,
+  ; uninstall.exe included, and the previous copy's uninstaller is never
+  ; run (run #31's cannot show a window, F11). A copy in Synclone's data
+  ; folder is moved out by NSIS_HOOK_PREINSTALL.
+  Abort
 
   ; Check if there is an existing installation, if not, abort the reinstall page
   ReadRegStr $ExistingUninstallKeyValue SHCTX "${UNINSTKEY}" ""

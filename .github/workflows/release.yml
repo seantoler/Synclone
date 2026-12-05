@@ -27,6 +27,8 @@ on:
       - 'crates/synclone-app/windows/**'
       - 'scripts/third-party-licenses.py'
       - 'scripts/installer-test.ps1'
+      - 'scripts/installer-gui.ps1'
+      - 'scripts/uninstaller-window-check.ps1'
       - 'scripts/sign-windows.ps1'
       - 'scripts/set-windows-sign-command.ps1'
       - 'scripts/rclone-*.txt'
@@ -160,7 +162,9 @@ jobs:
         shell: pwsh
         # D-044: findings 1 and 9 of the 4 Dec retest. Silent installs on
         # this runner's account; scripts/installer-test.ps1 refuses to run
-        # anywhere else.
+        # anywhere else. D-045 (5 Dec retest): then the same through the
+        # installer's and the uninstaller's real windows, because /S shows
+        # no pages and run #31's uninstaller crashed on its first one.
         run: ./scripts/installer-test.ps1 -Setup (Get-ChildItem dist/*-setup.exe)[0].FullName
       - name: Check the installer's contents
         shell: pwsh
