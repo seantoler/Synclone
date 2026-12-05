@@ -83,6 +83,9 @@ th { color: var(--muted); font-weight: 600; font-size: 12.5px; }
 td.num { text-align: right; white-space: nowrap; }
 .empty { color: var(--muted); padding: 24px 0; text-align: center; }
 details { margin-top: 12px; }
+/* Long lines (paths, what the cloud answered) wrap; no sideways scrolling. */
+.wrap { overflow-wrap: anywhere; }
+.wrap pre { white-space: pre-wrap; }
 summary { cursor: pointer; color: var(--muted); }
 .note { background: var(--panel); border-radius: 8px; padding: 10px 12px; margin-top: 16px; font-size: 12.5px; color: var(--muted); }
 .confirm { border: 1px solid var(--danger); border-radius: 8px; padding: 12px 14px; margin-top: 14px; }

@@ -716,3 +716,116 @@ async fn quit_asks_first_and_disconnect_shows_progress() {
     .await;
     let _ = c.close().await;
 }
+
+/// F4 of the 5 Dec retest: an entry opened in Recent activity or in What
+/// needs attention closed again a few seconds later (both windows redraw
+/// every 5 seconds), and a long line in Recent activity needed a horizontal
+/// scrollbar. Opened entries stay open across a refresh, also when the list
+/// changes; long lines wrap. Run alone:
+/// `cargo test -p synclone-app --test webdriver opened_entries -- --test-threads 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opened_entries_stay_open_and_long_lines_wrap() {
+    if !enabled() || std::env::var("SYNCLONE_WEBDRIVER_ENTRIES").as_deref() != Ok("1") {
+        return;
+    }
+    let d = daemon().await;
+    std::fs::write(d.cloud().join("notes.txt"), b"v1").unwrap();
+    let added = d
+        .client
+        .add_drive(
+            json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let id = added["id"].as_i64().unwrap();
+    d.client.ui_call("sync", json!({})).await.unwrap();
+    let db = &d.daemon.engine.db;
+    let rel = |p: &str| synclone_core::RelPath::new(p).unwrap();
+    // One line with no place to break it, as a long path has none.
+    let long = format!(
+        "operations/copyfile failed: {}New-Text-Document.txt: object not found",
+        "a-very-long-folder-name-without-spaces\\".repeat(12)
+    );
+    db.log_activity_with(
+        Some(id),
+        Some(&rel("notes.txt")),
+        "upload",
+        "Could not upload notes.txt yet. Synclone will try again.",
+        Some(&long),
+        true,
+    );
+    let op = db
+        .enqueue_op("hydrate", id, &rel("notes.txt"), &json!({}), i64::MAX)
+        .unwrap();
+    db.fail_op(op, &long).unwrap();
+    let driver = start_driver(&d);
+
+    // The page is wider than its window when anything needs a horizontal
+    // scrollbar.
+    let no_sideways_scroll = "const e = document.documentElement; \
+        return e.scrollWidth <= e.clientWidth && \
+        [...document.querySelectorAll('details pre, details p')].every((p) => p.scrollWidth <= p.clientWidth);";
+    let open_count = "return document.querySelectorAll('details[open]').length;";
+
+    // ---- Recent activity.
+    let c = session(&driver, "activity").await;
+    click(&c, "#list details summary").await;
+    assert_eq!(c.execute(open_count, vec![]).await.unwrap(), json!(1));
+    assert_eq!(
+        c.execute(no_sideways_scroll, vec![]).await.unwrap(),
+        json!(true),
+        "a long line in Recent activity needs a horizontal scrollbar"
+    );
+    shot(&c, "activity-open").await;
+    // Across two refreshes, the second with a new line above it.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        c.execute(open_count, vec![]).await.unwrap(),
+        json!(1),
+        "the opened entry closed when Recent activity refreshed"
+    );
+    db.log_activity(Some(id), Some(&rel("other.txt")), "upload", "Uploaded other.txt", false);
+    wait_for("the new line", 15, || async {
+        c.find(Locator::Css("#list"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("Uploaded other.txt")
+    })
+    .await;
+    assert_eq!(
+        c.execute(open_count, vec![]).await.unwrap(),
+        json!(1),
+        "the opened entry closed when a new line arrived"
+    );
+    let opened = c
+        .find(Locator::Css("#list details[open] summary"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(opened.contains("Could not upload notes.txt"), "{opened}");
+    c.close().await.unwrap();
+
+    // ---- What needs attention.
+    let c = session(&driver, "attention").await;
+    click(&c, "section[data-kind='failed'] details summary").await;
+    assert_eq!(c.execute(open_count, vec![]).await.unwrap(), json!(1));
+    assert_eq!(
+        c.execute(no_sideways_scroll, vec![]).await.unwrap(),
+        json!(true),
+        "a long line in What needs attention needs a horizontal scrollbar"
+    );
+    shot(&c, "attention-open").await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(
+        c.execute(open_count, vec![]).await.unwrap(),
+        json!(1),
+        "the opened Details closed when What needs attention refreshed"
+    );
+    c.close().await.unwrap();
+}

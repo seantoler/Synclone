@@ -9,7 +9,7 @@
 <main>
   <h1>What needs attention</h1>
   <p class="lead">Synclone needs you to look at these. Nothing has been deleted from the cloud.</p>
-  <div id="items"></div>
+  <div id="items" class="wrap"></div>
   <div id="empty" class="empty hidden">Nothing needs attention right now.</div>
   <div id="error" class="error hidden"></div>
   <div class="actions">
@@ -34,7 +34,7 @@ function item(a) {
   if (a.kind === 'conflicts') buttons.push(el('button', { onclick: () => invoke('open_window', { page: 'conflicts' }), text: 'Open Conflicts' }));
   const parts = [el('h2', { text: a.title }), el('p', { text: a.text || '' })];
   if (a.details) {
-    parts.push(el('details', {}, el('summary', { text: 'Details' }), el('p', { class: 'muted', text: a.details })));
+    parts.push(el('details', { 'data-key': `${a.kind}-${a.id}` }, el('summary', { text: 'Details' }), el('p', { class: 'muted', text: a.details })));
   }
   if (buttons.length) parts.push(el('div', { class: 'actions' }, ...buttons));
   return el('section', { 'data-kind': a.kind }, ...parts);
@@ -49,7 +49,7 @@ async function load() {
     return;
   }
   show('error', false);
-  $('items').replaceChildren(...r.items.map(item));
+  replaceKeepingOpen($('items'), r.items.map(item));
   show('empty', r.items.length === 0);
   show('retry-all', r.items.filter((a) => a.kind === 'failed').length > 1);
 }
