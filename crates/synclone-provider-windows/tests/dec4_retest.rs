@@ -297,8 +297,49 @@ async fn a_deleted_folder_leaves_an_orphan_record_and_registering_again_works() 
     let base = h.base.join("gone");
     let root = base.join("Synclone");
     std::fs::create_dir_all(&root).unwrap();
-    let account = format!("test-gone{}", std::process::id());
+    // Named so that the sweep of leftovers knows this process owns it: a
+    // name it cannot read a process from counts as nobody's, and another
+    // test starting in parallel then unregistered it in the middle of this
+    // one (seen in CI on 5 Dec).
+    let account = format!("test-{}-gone", std::process::id());
     let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
+    // If this test stops between deleting the folder and registering again,
+    // the record it leaves can only be removed by an administrator, or by
+    // registering once more (which is how `test-gone13812` stayed on the
+    // development PC; F2 of the 5 Dec retest). Declared after the guard
+    // above, so it runs first: the folder is put back and registered, and
+    // the guard above can then unregister it.
+    struct Reregister(String, PathBuf, PathBuf, synclone_rclone::Endpoint);
+    impl Drop for Reregister {
+        fn drop(&mut self) {
+            let orphan = synclone_provider_windows::WindowsProvider::registered_path(&self.0)
+                .ok()
+                .flatten()
+                .is_none()
+                && synclone_provider_windows::uninstall::registrations()
+                    .iter()
+                    .any(|r| r.account == self.0);
+            if !orphan || std::fs::create_dir_all(&self.1).is_err() {
+                return;
+            }
+            let Ok(db) = synclone_core::db::Db::open(&self.2) else {
+                return;
+            };
+            let mut cfg = synclone_provider_windows::WindowsProviderConfig::new(&self.1);
+            cfg.account = self.0.clone();
+            if let Ok(p) =
+                synclone_provider_windows::WindowsProvider::start(cfg, std::sync::Arc::new(db), self.3.clone())
+            {
+                p.disconnect();
+            }
+        }
+    }
+    let _reregister = Reregister(
+        account.clone(),
+        root.clone(),
+        h.base.join("gone-cleanup.db"),
+        h.rclone.endpoint().clone(),
+    );
     let db = std::sync::Arc::new(synclone_core::db::Db::open(&h.base.join("gone.db")).unwrap());
     let mut cfg = synclone_provider_windows::WindowsProviderConfig::new(&root);
     cfg.account = account.clone();

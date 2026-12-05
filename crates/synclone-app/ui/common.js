@@ -21,6 +21,18 @@ function el(tag, attrs, ...children) {
   return e;
 }
 
+// Replace a list's rows on a refresh without closing what the person
+// opened: every <details> carries a data-key, and those that were open
+// stay open (F4 of the 5 Dec retest).
+function replaceKeepingOpen(container, nodes) {
+  const open = new Set([...container.querySelectorAll('details[open]')].map((d) => d.dataset.key));
+  for (const n of nodes) {
+    const all = n.matches('details') ? [n] : [...n.querySelectorAll('details')];
+    for (const d of all) if (open.has(d.dataset.key)) d.open = true;
+  }
+  container.replaceChildren(...nodes);
+}
+
 function show(id, on) {
   $(id).classList.toggle('hidden', !on);
 }

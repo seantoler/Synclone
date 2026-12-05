@@ -1034,15 +1034,7 @@ impl Daemon {
                     }
                 }
                 for op in e.db.ops(Some("failed"))? {
-                    let what = match op.kind.as_str() {
-                        "reconcile" => "sync",
-                        "hydrate" | "recover" => "download",
-                        "pin" => "save to this device",
-                        "move" => "rename or move",
-                        "empty_trash" => "delete from the cloud",
-                        "list" => "list",
-                        _ => "sync",
-                    };
+                    let what = synclone_core::engine::ops::failed_action(&op.kind);
                     let shown = if op.path.is_root() {
                         name(op.drive_id)
                     } else {

@@ -310,10 +310,33 @@ async fn a_conflict_on_a_drime_like_drive_ends_in_sync() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     h.poll().await;
     let _ = reader.wait();
-    wait_for("the cloud version takes the name", 30, || {
-        std::fs::read(&file).ok().as_deref() == Some(b"cloud v2, edited on the website".as_slice())
-    })
-    .await;
+    // As `wait_for`, but saying what the engine was doing if it times out
+    // (it did once in CI on 5 Dec, with nothing to go on).
+    let waiting = std::time::Instant::now();
+    while std::fs::read(&file).ok().as_deref() != Some(b"cloud v2, edited on the website".as_slice()) {
+        assert!(
+            waiting.elapsed() < Duration::from_secs(30),
+            "timed out waiting for: the cloud version takes the name. The file holds {:?}; the cloud holds {:?}; steps: {:?}; Recent activity: {:?}",
+            std::fs::read(&file).map(|b| String::from_utf8_lossy(&b).to_string()),
+            h.cloud_file("Test file for Synclone.txt").map(|b| String::from_utf8_lossy(&b).to_string()),
+            h.eng
+                .db
+                .ops(None)
+                .unwrap()
+                .iter()
+                .map(|o| format!("{} {} {} tries {} {:?}", o.kind, o.path, o.state, o.attempts, o.last_error))
+                .collect::<Vec<_>>(),
+            h.eng
+                .db
+                .activity(50)
+                .unwrap()
+                .iter()
+                .rev()
+                .map(|a| (a.message.clone(), a.details.clone()))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let copy = std::fs::read_dir(h.local(""))
         .unwrap()
         .flatten()

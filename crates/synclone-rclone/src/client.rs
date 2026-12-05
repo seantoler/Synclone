@@ -360,7 +360,15 @@ impl RcloneApi for RcClient {
     }
 
     async fn copyfile(&self, src_fs: &str, src_remote: &str, dst_fs: &str, dst_remote: &str) -> Result<()> {
-        let p = json!({ "srcFs": src_fs, "srcRemote": src_remote, "dstFs": dst_fs, "dstRemote": dst_remote });
+        // Synclone decides what to copy; rclone must not decide again. Left
+        // to itself it skips a copy when size and modification time match
+        // (and by size alone where the service keeps no times, as Drime),
+        // so an edit that kept the size would be reported as uploaded
+        // without being sent. `IgnoreTimes` is rclone's --ignore-times.
+        let p = json!({
+            "srcFs": src_fs, "srcRemote": src_remote, "dstFs": dst_fs, "dstRemote": dst_remote,
+            "_config": { "IgnoreTimes": true },
+        });
         self.call_async("operations/copyfile", p).await.map(|_| ())
     }
 

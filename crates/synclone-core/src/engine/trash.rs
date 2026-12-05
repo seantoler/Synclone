@@ -219,6 +219,28 @@ impl Engine {
         Ok(s)
     }
 
+    /// Emptying the Trash is the one thing that deletes from the cloud, so
+    /// every item it deletes is in the log and in Recent activity (F7 of the
+    /// 5 Dec retest: a file was deleted from OneDrive with no line for it).
+    fn log_emptied(&self, d: &Drive, p: &RelPath, is_dir: bool) {
+        tracing::info!(
+            "emptied from the trash: deleted {} {p} from the cloud ({})",
+            if is_dir { "the folder" } else { "the file" },
+            d.display_name
+        );
+        self.db.log_activity_with(
+            Some(d.id),
+            Some(p),
+            "trash",
+            &format!(
+                "Deleted {p}{} from the cloud (Synclone's Trash was emptied)",
+                if is_dir { " and everything in it" } else { "" }
+            ),
+            Some("Most cloud services keep deleted files in their own trash for a while; look there if this was a mistake."),
+            false,
+        );
+    }
+
     /// Delete one trash entry from the cloud. Uses the provider's trash
     /// (no hard-delete flags). Anything that changed since the local delete
     /// is kept and restored instead.
@@ -251,6 +273,7 @@ impl Engine {
                     }
                     report.deleted.push(t.path.to_string());
                     self.db.set_trash_status(id, "emptied", None)?;
+                    self.log_emptied(&d, &t.path, false);
                 }
                 Some(_) => {
                     self.restore_trash(id, Some("it changed in the cloud after you deleted it"))?;
@@ -305,6 +328,7 @@ impl Engine {
             self.cloud(&d).purge(&t.path).await?;
             report.deleted.push(t.path.to_string());
             self.db.set_trash_status(id, "emptied", None)?;
+            self.log_emptied(&d, &t.path, true);
             self.finish_trash_rows(&d, &t)?;
             return Ok(report);
         }
