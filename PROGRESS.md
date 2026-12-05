@@ -19,6 +19,11 @@ The owner retested the signed release run #31 in the trial account test_user_01.
 - [x] F0. HUMAN_TODO 6 rewritten for the next retest; paths say `C:\Users\talle\dev\Synclone`; `docs/MANUAL_CHECKLIST.md` items 34 to 40.
 - [ ] The owner's retest (HUMAN_TODO 6), which starts by installing over run #31.
 
+Recorded runs (2026-12-05):
+- Local, Windows 11 (26300): `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace`: 246 passed, 0 failed (layer 3 included; WebDriver tests are opt-in and were run for F4 alone).
+- Local: the installer built with tauri-cli 2.13.0 and NSIS 3.13; `scripts/uninstaller-window-check.ps1` fails on run #31's installer ("ended without showing a window", exit code -1073741819) and passes on the new one.
+- CI on PR #17: "Windows release" (unsigned, as for every pull request) passed with all ten installer test steps, steps 6 to 10 through the real windows. Its first run failed in step 8 on the test's own mistake (it asked for the exit code of a process Windows had started), which is fixed. One macOS job failed once before running anything (the runner could not download an action; a network error on GitHub's side) and was run again. The final state of the checks is on the PR.
+
 Not verified: the Drime upload after a same-size edit (no Drime test account on this PC); every administrator prompt (CI is already an administrator); installing over the real run #31 in the trial account (the agent does not install on the owner's accounts; CI installs over a copy whose uninstaller was replaced by a broken file).
 
 ## Current work: what the 4 Dec retest found (D-044)
