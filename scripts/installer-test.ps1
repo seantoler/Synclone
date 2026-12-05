@@ -218,7 +218,10 @@ function UninstallThroughItsWindow([string]$key, [bool]$deleteData) {
         Start-Sleep -Milliseconds 300
     }
     Check $closed 'the uninstaller ran to its last page'
-    Check ($u.Process.ExitCode -eq 0) "the uninstaller exits with 0 (got $($u.Process.ExitCode))"
+    # No exit code to read: Windows started this copy of the uninstaller
+    # (from the temp folder), not this script. What it did is checked by
+    # the caller; that it crashed would have shown above as a window that
+    # never came or a last page never reached.
 }
 
 function CheckOneStep($pages, [string]$what) {
@@ -226,7 +229,7 @@ function CheckOneStep($pages, [string]$what) {
         $hit = $pages | Where-Object { $_ -like "*$bad*" }
         Check (-not $hit) "$what`: no page says '$bad'"
     }
-    Check ($pages.Count -eq 3) "$what`: three pages (welcome, installing, done), not $($pages.Count)"
+    Check ($pages.Count -eq 3) "$what`: three pages (welcome, installing, done); it showed $($pages.Count)"
     Check ($pages[0] -like '*Welcome*') "$what`: the first page is the welcome"
 }
 
