@@ -523,7 +523,7 @@ impl Engine {
         if let (Err(e), LocalStatus::File(_)) = (&r, local) {
             // The file was renamed, moved, deleted or saved again while this
             // ran (typing a name for a new file takes longer than the wait
-            // before its first upload): not a failure. Look again at once:
+            // before its first upload): not a failure. Look again shortly:
             // what is there now decides, and a file that is gone needs
             // nothing (F6 of the 5 Dec retest: "Failed: uploading New Text
             // Document.txt ... object not found", and "Attention needed").
@@ -533,10 +533,10 @@ impl Engine {
                     "{p} in {} changed or went away while it was being synced ({now:?}); looking again: {e:#}",
                     d.display_name
                 );
-                return Ok(Outcome::Defer {
-                    ms: 0,
-                    why: "changed here meanwhile".into(),
-                });
+                // After the usual short wait, not at once: a file that a
+                // program keeps writing would otherwise be tried again and
+                // again without a pause.
+                return Ok(self.defer("changed here meanwhile"));
             }
         }
         r
