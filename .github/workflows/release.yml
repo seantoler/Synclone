@@ -26,6 +26,7 @@ on:
       - 'crates/synclone-app/tauri*.json'
       - 'crates/synclone-app/windows/**'
       - 'scripts/third-party-licenses.py'
+      - 'scripts/installer-test.ps1'
       - 'scripts/sign-windows.ps1'
       - 'scripts/set-windows-sign-command.ps1'
       - 'scripts/rclone-*.txt'
@@ -55,7 +56,7 @@ jobs:
       ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
       ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -80,7 +81,7 @@ jobs:
         run: cargo tauri --version 2>/dev/null || cargo install tauri-cli --version 2.13.0 --locked
       - name: Sign in to Azure (OIDC, for code signing)
         if: env.SIGN == 'true'
-        uses: azure/login@v2
+        uses: azure/login@v3
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
@@ -155,6 +156,12 @@ jobs:
           [IO.File]::WriteAllText("$PWD/dist/$name.sha256", "$hash  $name`n")
           Get-Content "dist/$name.sha256"
           "name=$name" >> $env:GITHUB_OUTPUT
+      - name: Install, upgrade and uninstall (data kept unless asked)
+        shell: pwsh
+        # D-044: findings 1 and 9 of the 4 Dec retest. Silent installs on
+        # this runner's account; scripts/installer-test.ps1 refuses to run
+        # anywhere else.
+        run: ./scripts/installer-test.ps1 -Setup (Get-ChildItem dist/*-setup.exe)[0].FullName
       - name: Check the installer's contents
         shell: pwsh
         run: |
@@ -209,7 +216,7 @@ jobs:
           }
           if ($signers.Count -ne 1) { throw "more than one signer: $($signers.Keys -join ' / ')" }
           "::notice::Signed with Artifact Signing."
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: synclone-windows-installer
           path: dist/*

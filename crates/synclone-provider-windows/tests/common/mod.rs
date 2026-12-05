@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
@@ -167,21 +167,9 @@ pub async fn harness_with(setup_cloud: impl FnOnce(&Path)) -> H {
 fn sweep_leftovers(tmp: &Path) {
     let dead = |pid: u32| pid != std::process::id() && !process_alive(pid);
     let pid_of = |s: &str| s.split('-').next().and_then(|p| p.parse::<u32>().ok());
-    if let Ok(roots) = cloud_filter::root::active_roots() {
-        for r in roots {
-            let id = r.id();
-            // `provider!sid!account`; other apps' roots may use any format.
-            let s = id.to_os_string().to_string_lossy().to_string();
-            let mut parts = s.split('!');
-            let (provider, account) = (parts.next().unwrap_or(""), parts.nth(1).unwrap_or(""));
-            if provider == APP_NAME {
-                if let Some(pid) = account.strip_prefix("test-").and_then(pid_of) {
-                    if dead(pid) {
-                        let _ = id.unregister();
-                    }
-                }
-            }
-        }
+    // Registrations: `test-*` accounts with no live process (D-044).
+    for a in synclone_provider_windows::testing::sweep_test_registrations() {
+        eprintln!("removed a leftover test registration: {a}");
     }
     if let Ok(rd) = std::fs::read_dir(tmp) {
         for e in rd.flatten() {
@@ -256,19 +244,7 @@ fn started_after(pid: u32, filetime: i64) -> bool {
     }
 }
 
-fn process_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
-        let mut code = 0u32;
-        let ok = GetExitCodeProcess(h, &mut code).is_ok();
-        let _ = CloseHandle(h);
-        ok && code == STILL_ACTIVE.0 as u32
-    }
-}
+use synclone_provider_windows::testing::process_alive;
 
 impl Drop for H {
     fn drop(&mut self) {
@@ -450,5 +426,166 @@ pub fn explorer_icon(p: &Path) -> Icon {
         "4" | "5" | "6" => Icon::Syncing,
         "7" => Icon::Error,
         other => Icon::Other(other.parse().unwrap_or(u32::MAX)),
+    }
+}
+
+// ------------------------------------------------------------------
+
+/// Listens for the Shell's change notifications under a folder, as an open
+/// Explorer window does: only what programs announce with `SHChangeNotify`
+/// (Shell level), not raw file system events. Explorer redraws a status
+/// icon when it is told; otherwise only F5 does it.
+pub struct ShellListener {
+    pub seen: Arc<Mutex<Vec<(u32, PathBuf)>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ShellListener {
+    pub fn start(folder: &Path) -> Self {
+        use std::sync::atomic::AtomicBool;
+        let seen: Arc<Mutex<Vec<(u32, PathBuf)>>> = Default::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s2, st2, folder) = (seen.clone(), stop.clone(), folder.to_path_buf());
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || listen(&folder, s2, st2, ready_tx));
+        ready_rx.recv_timeout(Duration::from_secs(10)).expect("listener ready");
+        Self {
+            seen,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Whether Explorer was told about `p` (an update of the item or of the
+    /// folder holding it, or an attribute change).
+    pub fn told(&self, p: &Path) -> bool {
+        let key = |p: &Path| p.display().to_string().replace('/', "\\").to_lowercase();
+        let want = key(p);
+        self.seen.lock().unwrap().iter().any(|(_, s)| key(s) == want)
+    }
+
+    pub fn dump(&self) -> String {
+        format!("{:?}", self.seen.lock().unwrap())
+    }
+}
+
+impl Drop for ShellListener {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn listen(
+    folder: &Path,
+    seen: Arc<Mutex<Vec<(u32, PathBuf)>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    ready: std::sync::mpsc::Sender<()>,
+) {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        ILCreateFromPathW, SHCNRF_NewDelivery, SHCNRF_ShellLevel, SHChangeNotification_Lock,
+        SHChangeNotification_Unlock, SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister,
+        SHGetPathFromIDListW, SHCNE_ATTRIBUTES, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW, PeekMessageW,
+        RegisterClassW, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, PM_REMOVE,
+        WINDOW_EX_STYLE, WM_USER, WNDCLASSW, WS_OVERLAPPED,
+    };
+    const WM_SHELL: u32 = WM_USER + 7;
+
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == WM_SHELL {
+            let seen = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<Vec<(u32, PathBuf)>>;
+            let mut pidls: *mut *mut ITEMIDLIST = std::ptr::null_mut();
+            let mut event = 0i32;
+            let lock = SHChangeNotification_Lock(
+                windows::Win32::Foundation::HANDLE(wp.0 as _),
+                lp.0 as u32,
+                Some(&mut pidls),
+                Some(&mut event),
+            );
+            if !lock.is_invalid() && !pidls.is_null() && !seen.is_null() {
+                for i in 0..2 {
+                    let pidl = *pidls.add(i);
+                    if pidl.is_null() {
+                        continue;
+                    }
+                    let mut buf = [0u16; 260];
+                    if SHGetPathFromIDListW(pidl, &mut buf).as_bool() {
+                        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                        let p = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+                        (*seen).lock().unwrap().push((event as u32, p));
+                    }
+                }
+            }
+            if !lock.is_invalid() {
+                let _ = SHChangeNotification_Unlock(lock);
+            }
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+
+    unsafe {
+        let class = w!("SyncloneTestShellListener");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            PCWSTR::null(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+        .expect("a message window");
+        let raw = Arc::into_raw(seen.clone());
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        let wide: Vec<u16> = folder.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
+        let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        let entry = SHChangeNotifyEntry {
+            pidl,
+            fRecursive: true.into(),
+        };
+        let id = SHChangeNotifyRegister(
+            hwnd,
+            SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+            (SHCNE_UPDATEITEM.0 | SHCNE_UPDATEDIR.0 | SHCNE_ATTRIBUTES.0) as i32,
+            WM_SHELL,
+            1,
+            &entry,
+        );
+        assert!(id != 0, "SHChangeNotifyRegister");
+        let _ = ready.send(());
+        let mut msg = MSG::default();
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = SHChangeNotifyDeregister(id);
+        let _ = DestroyWindow(hwnd);
+        drop(Arc::from_raw(raw));
+        CoTaskMemFree(Some(pidl as *const _));
     }
 }

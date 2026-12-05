@@ -331,9 +331,11 @@ async fn wizard_connects_one_folder_and_reuses_the_account() {
 }
 
 /// `Synclone --uninstall` (what the Windows uninstaller runs, D-036): it
-/// stops the service, keeps every file with content and the Recovered
-/// folder, deletes Synclone's own state, leaves the rclone config and the
-/// cloud exactly as they were, and works without rclone at all.
+/// stops the service, keeps every file with content, keeps Synclone's own
+/// state unless `--delete-data` is given (the uninstaller's box; finding 1
+/// of the 4 Dec retest, D-044), always keeps the Recovered folder, leaves
+/// the rclone config and the cloud exactly as they were, and works without
+/// rclone at all.
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uninstall_mode_stops_the_service_and_keeps_files_and_sign_ins() {
@@ -398,6 +400,16 @@ async fn uninstall_mode_stops_the_service_and_keeps_files_and_sign_ins() {
     let log = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(log.contains("service_stopped: true"), "{log}");
     assert!(!synclone_app::daemon::is_running(&c).await);
+    assert!(state.join("state.db").exists(), "Synclone's state is kept: {log}");
+    assert_eq!(std::fs::read(state.join("Recovered/kept.txt")).unwrap(), b"recovered");
+    // The box ticked: Synclone's state goes, Recovered stays.
+    let mut un = std::process::Command::new(env!("CARGO_BIN_EXE_Synclone"));
+    un.args(["--uninstall", "--delete-data"])
+        .env("SYNCLONE_RCLONE", tmp.path().join("no-rclone.exe"));
+    env(&mut un);
+    let out = un.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let log = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(!state.join("state.db").exists(), "Synclone's state is gone: {log}");
     assert_eq!(std::fs::read(state.join("Recovered/kept.txt")).unwrap(), b"recovered");
     assert_eq!(

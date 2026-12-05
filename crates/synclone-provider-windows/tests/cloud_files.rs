@@ -371,10 +371,12 @@ async fn deleting_the_drive_folder_disconnects_without_touching_the_cloud() {
     names(&h.local("d"));
     assert_eq!(read(&h.local("y.txt")), "y");
     let before = h.cloud_snapshot();
-    ps(&format!(
+    let out = ps(&format!(
         "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory({}, 'OnlyErrorDialogs', 'SendToRecycleBin')",
         q(&h.local(""))
     ));
+    // If the delete itself failed, say so (CI once timed out below).
+    assert!(!h.local("").exists(), "the folder was not deleted: {out}");
     wait_for("drive disconnected", 20, || {
         h.eng.drive(h.d.id).unwrap().state == DriveState::Disconnected
     })

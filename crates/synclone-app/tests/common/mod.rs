@@ -60,6 +60,7 @@ pub async fn daemon_with(change: impl FnOnce(&mut Config)) -> D {
         scan_interval: Duration::from_millis(500),
         provider: ProviderKind::Stub,
         sync_root_account: "test-unused".into(),
+        first_run: false,
         settings: EngineSettings {
             debounce_ms: 200,
             ..Default::default()

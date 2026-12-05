@@ -5,7 +5,7 @@
 //! faults can be injected per call, and OAuth sign-in is simulated so the
 //! drive wizard's state machine can be tested without a browser.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -57,6 +57,9 @@ struct Inner {
     fail_after: HashMap<String, VecDeque<RcloneError>>,
     /// Extra latency for listings of one remote (`fs` → ms).
     list_latency: HashMap<String, u64>,
+    /// Folders (`fs`, path) whose listing always fails, like OneDrive's
+    /// locked Personal Vault.
+    unlistable: HashSet<(String, String)>,
     /// Every cloud call fails as a network error (no network).
     offline: bool,
 }
@@ -430,6 +433,16 @@ impl MockRclone {
         self.inner.lock().unwrap().offline = on;
     }
 
+    /// Listing folder `path` of `fs` always fails, as OneDrive's locked
+    /// Personal Vault does ("ObjectHandle is Invalid").
+    pub fn set_unlistable(&self, fs: &str, path: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .unlistable
+            .insert((fs.to_string(), path.trim_matches('/').to_string()));
+    }
+
     /// Make every listing of `fs` take `ms` (a slow or very large cloud).
     pub fn set_list_latency(&self, fs: &str, ms: u64) {
         self.inner.lock().unwrap().list_latency.insert(fs.to_string(), ms);
@@ -650,7 +663,12 @@ impl RcloneApi for MockRclone {
         self.enter("config/create")?;
         {
             let mut g = self.inner.lock().unwrap();
-            let mut m = parameters.clone();
+            // Like rclone: `config_` settings steer the flow and are never stored.
+            let mut m: Map<String, Value> = parameters
+                .iter()
+                .filter(|(k, _)| !k.starts_with("config_"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             m.insert("type".into(), Value::String(kind.into()));
             g.config.insert(name.to_string(), m);
             g.stores.entry(format!("{name}:")).or_default();
@@ -682,7 +700,7 @@ impl RcloneApi for MockRclone {
                     "remote not found",
                 ));
             };
-            for (k, v) in parameters {
+            for (k, v) in parameters.into_iter().filter(|(k, _)| !k.starts_with("config_")) {
                 m.insert(k, v);
             }
         }
@@ -851,6 +869,18 @@ impl RcloneApi for MockRclone {
         }
         self.store_for(fs)?;
         let g = self.inner.lock().unwrap();
+        if g.unlistable
+            .contains(&(fs.to_string(), remote.trim_matches('/').to_string()))
+        {
+            return Err(RcloneError {
+                kind: ErrorKind::Other,
+                path: "operations/list".into(),
+                status: Some(500),
+                message:
+                    "error in ListJSON: couldn't list files: invalidRequest: invalidResourceId: ObjectHandle is Invalid"
+                        .into(),
+            });
+        }
         let empty = MockStore::default();
         let s = g.stores.get(fs).unwrap_or(&empty);
         let base = remote.trim_matches('/');

@@ -14,19 +14,19 @@ You need Windows 10 version 22H2 or Windows 11. Nothing else needs to be install
 
 1. On the [Releases page](https://github.com/seantoler/Synclone/releases), download `Synclone-<version>-windows-x64-setup.exe`.
    To check the download (optional), open PowerShell in your Downloads folder and run `Get-FileHash .\Synclone-<version>-windows-x64-setup.exe`. The value must match the `.sha256` file next to the installer on the Releases page.
-2. Run the installer. If it is not signed yet, or the signature is new, Windows SmartScreen may say **"Windows protected your PC"**. Click **More info**, then **Run anyway**.
-3. The installer asks who Synclone is for. **Just for me** (the default) does not ask for administrator rights and puts Synclone in `%LOCALAPPDATA%\Synclone`. **Anyone who uses this computer** asks for administrator rights once and puts it in `C:\Program Files\Synclone`; each person still adds their own cloud storage and has their own Synclone folder. If Microsoft Edge WebView2 is missing (rare on Windows 10, built into Windows 11), the installer downloads it.
-4. Synclone starts. Its icon (a white cloud on blue) is in the system tray, at the bottom right of the screen; it may be hidden under the **^** arrow. The **Add cloud storage** window opens.
+2. Run the installer. The first time, Windows SmartScreen says **"Windows protected your PC"**: Synclone's signature is new, and SmartScreen warns until enough people have installed it. Click **More info**. It shows **Publisher: US, al, Foley, Sean Toler, Sean Toler** (the signature of Synclone's developer). Then click **Run anyway**.
+3. The installer asks who Synclone is for. **Just for me** (the default) does not ask for administrator rights and puts Synclone in `%LOCALAPPDATA%\Programs\Synclone`. **Anyone who uses this computer** asks for an administrator (Windows shows **Verified publisher: Sean Toler**) and puts it in `C:\Program Files\Synclone`; each person still adds their own cloud storage and has their own Synclone folder. Either way, Synclone's settings and sync history are kept in `%LOCALAPPDATA%\Synclone`, apart from the program, so installing a newer version keeps your Synclone folder, its location and your cloud drives. If Microsoft Edge WebView2 is missing (rare on Windows 10, built into Windows 11), the installer downloads it.
+4. Synclone starts. Its icon (a white cloud on blue) is in the system tray, at the bottom right of the screen; it may be hidden under the **^** arrow. The **Add cloud storage** window opens and first asks where your Synclone folder should be (`%USERPROFILE%\Synclone` unless you choose another place). Nothing is connected before you choose, not even sign-ins you already have. Synclone starts by itself when you sign in to this computer; you can turn that off in Settings.
 
 ## First steps: connect one test folder
 
 1. In **Add cloud storage**, pick your service (Google Drive, OneDrive, Drime, or **Other services**) and sign in:
-   - Google Drive and OneDrive open your web browser. Sign in there and allow access, then come back.
+   - Google Drive and OneDrive open your web browser once. Sign in there and allow access; the page then says to go back to Synclone, and the **Add cloud storage** window comes to the front by itself.
    - Drime asks for an access token. Create one in Drime's web settings and paste it.
 2. **What should Synclone sync?** Choose **Just one folder**, then open the folder you want (or type its path, such as `Work/Test`). Start with a folder that holds a few test files. Nothing outside that folder is shown, downloaded, uploaded or deleted.
 3. Keep or change the name, then **Finish**. **Open folder** on the last page opens it in Explorer; it is also under **Synclone** in the navigation pane (`%USERPROFILE%\Synclone`).
 
-If you already use rclone, the remotes in your rclone configuration appear as cloud drives by themselves, each showing its whole cloud (as placeholders; nothing downloads until you open it). Disconnect any you do not want (tray menu, the drive, then **Disconnect…**). The same happens after uninstalling and installing again, because uninstalling keeps your sign-ins.
+If you already use rclone, the remotes in your rclone configuration appear as cloud drives by themselves once the Synclone folder is chosen, each showing its whole cloud (as placeholders; nothing downloads until you open it). Disconnect any you do not want (tray menu, the drive, then **Disconnect…**). The same happens after uninstalling and installing again, because uninstalling keeps your sign-ins.
 
 To connect another folder of the same account later, run **Add cloud storage** again and pick the same service: "The account used by …" connects it without signing in again. Two cloud drives can never show the same files: Synclone refuses a folder that is inside an already connected one, or that contains one.
 
@@ -65,10 +65,28 @@ Open **Settings** (Windows), then **Apps**, then **Installed apps**, find **Sync
 - **never deletes anything in the cloud**: it does not even start rclone;
 - **keeps every file that is on this computer**: files you downloaded, and files you saved there that were not uploaded yet. They stay in `%USERPROFILE%\Synclone` as ordinary files that no longer sync. A note there explains this. Copy what you need, then delete the folder yourself;
 - removes the cloud-only placeholders (their content is in the cloud) and the **Synclone** entry in Explorer's navigation pane;
-- keeps your sign-ins: your rclone configuration file (`%APPDATA%\rclone\rclone.conf`) is not touched, so a later install, or the rclone command line, can use them. To revoke Synclone's access, use your account's security page (for Google: <https://myaccount.google.com/permissions>; for Microsoft: <https://account.live.com/consent/Manage>), or, before uninstalling, run `& "$env:LOCALAPPDATA\Synclone\rclone.exe" config delete <name>` in PowerShell (`listremotes` instead of `config delete <name>` shows the names);
-- keeps `%LOCALAPPDATA%\Synclone\Recovered`, if Synclone saved files there, and deletes the rest of Synclone's own data.
+- keeps your sign-ins: your rclone configuration file (`%APPDATA%\rclone\rclone.conf`) is not touched, so a later install, or the rclone command line, can use them. To revoke Synclone's access, use your account's security page (for Google: <https://myaccount.google.com/permissions>; for Microsoft: <https://account.live.com/consent/Manage>), or, before uninstalling, run `& "$env:LOCALAPPDATA\Programs\Synclone\rclone.exe" config delete <name>` in PowerShell (`C:\Program Files\Synclone\rclone.exe` for a copy installed for everyone; `listremotes` instead of `config delete <name>` shows the names);
+- keeps Synclone's settings and sync history (`%LOCALAPPDATA%\Synclone`), so installing again picks up where you left off: the same Synclone folder, and your cloud drives reconnect. To delete them, tick **Also delete Synclone's settings and sync history. Files in your Synclone folder are kept.** in the uninstaller. `%LOCALAPPDATA%\Synclone\Recovered`, if Synclone saved files there, is kept even then.
+
+For a copy installed for **anyone who uses this computer**, the uninstaller runs as administrator and releases every person's Synclone folder the same way, also for people who are not signed in. If it cannot release someone's folder, it says so at the end and names the person; see Troubleshooting.
 
 Items still in Synclone's Trash were never deleted from the cloud, so they are still there after uninstalling.
+
+## Troubleshooting
+
+### "The cloud file provider is not running" after uninstalling
+
+The Synclone folder is still registered with Windows, but Synclone is gone, so the folder cannot be opened. This can happen when an administrator removed a copy installed for everyone and could not release your folder. Installing Synclone again also fixes it. To fix it without installing:
+
+1. Sign in to Windows as the person whose folder it is (not as the administrator).
+2. Open **Windows PowerShell** (version 5.1, the one built into Windows; not PowerShell 7). Find your account's security ID (SID) with `whoami /user`.
+3. Run, with your SID in place of `<SID>`:
+
+   ```powershell
+   [Windows.Storage.Provider.StorageProviderSyncRootManager,Windows.Storage.Provider,ContentType=WindowsRuntime]::Unregister('Synclone!<SID>!default')
+   ```
+
+The folder becomes an ordinary folder again. Files that were downloaded stay; cloud-only files, whose content is in the cloud, are removed. The Synclone entry in Explorer's navigation pane goes after Explorer restarts (or after signing out and in).
 
 ## Reporting problems
 

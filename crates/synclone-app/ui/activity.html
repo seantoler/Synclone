@@ -28,8 +28,12 @@ async function load() {
     ...list.map((a) => {
       const line = `${when(a.at)} — ${a.message}`;
       if (a.is_error) {
-        const detail = [a.path ? `File: ${a.path}` : '', `What: ${a.kind}`, a.message].filter(Boolean).join('\n');
+        const detail = [a.path ? `File: ${a.path}` : '', `What: ${a.kind}`, a.message, a.details || ''].filter(Boolean).join('\n');
         return el('details', {}, el('summary', { class: 'error', text: line }), el('pre', { class: 'muted', text: detail }));
+      }
+      // Which program asked for a download, for example (finding 7).
+      if (a.details) {
+        return el('details', {}, el('summary', { text: line }), el('pre', { class: 'muted', text: a.details }));
       }
       return el('div', { class: 'row', text: line });
     })

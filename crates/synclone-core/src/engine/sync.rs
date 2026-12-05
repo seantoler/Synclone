@@ -214,7 +214,8 @@ impl Engine {
                 path,
                 size,
                 mtime_ns,
-            } => self.on_hydrated(drive, &path, LocalFingerprint { size, mtime_ns })?,
+                by,
+            } => self.on_hydrated(drive, &path, LocalFingerprint { size, mtime_ns }, by.as_deref())?,
             // A file that is never synced (desktop.ini, Thumbs.db): "Free
             // up space" or "Always keep" on its folder reached it too; it
             // goes back to showing no sync status.
@@ -245,10 +246,29 @@ impl Engine {
                 // Remember which cloud object (if any) was at `from` when the
                 // user renamed it: by the time the move runs, a cloud rename
                 // may have put a different item's record there.
-                let was = self
-                    .db
-                    .item(drive, &from)?
-                    .map(|i| (i.synced, i.remote.and_then(|r| r.id)));
+                //
+                // Renamed again before an earlier rename of the same file ran
+                // (or finished): nothing is recorded at `from` yet, but it is
+                // the item that earlier rename carries. Take what that one
+                // remembered; `run_due` runs the two one after the other
+                // (finding 8 of the 4 Dec retest: the second rename was
+                // uploaded as a new file and both names stayed in the cloud).
+                let was = match self.db.item(drive, &from)? {
+                    Some(i) => Some((i.synced, i.remote.and_then(|r| r.id))),
+                    None => self
+                        .db
+                        .ops_for(drive)?
+                        .into_iter()
+                        .filter(|o| o.kind == "move" && o.state != "failed" && o.path == from)
+                        .max_by_key(|o| o.id)
+                        .and_then(|o| o.payload.get("was").cloned())
+                        .and_then(|w| serde_json::from_value::<Option<(Option<RemoteMeta>, Option<String>)>>(w).ok())
+                        .flatten(),
+                };
+                tracing::info!(
+                    "renamed here: {from} to {to} in drive {drive}{}",
+                    if was.is_some() { "" } else { " (not in the cloud yet)" }
+                );
                 self.db.enqueue_op(
                     "move",
                     drive,
@@ -302,7 +322,7 @@ impl Engine {
     /// is still exactly what the placeholder described, and that is the
     /// cloud version on record, it is now a downloaded copy of that version.
     /// Anything else is left to a normal reconcile, which re-derives it.
-    fn on_hydrated(&self, drive: DriveId, p: &RelPath, served: LocalFingerprint) -> Result<()> {
+    fn on_hydrated(&self, drive: DriveId, p: &RelPath, served: LocalFingerprint, by: Option<&str>) -> Result<()> {
         let d = self.drive(drive)?;
         let local = self.provider.local_status(&d, p)?;
         let item = self.db.item(drive, p)?;
@@ -328,8 +348,15 @@ impl Engine {
         self.provider.set_state(&d, p, LocalState::Downloaded)?;
         // A "hydrate" op queued for the same open is now done.
         self.db.cancel_ops(drive, "hydrate", p)?;
-        self.db
-            .log_activity(Some(drive), Some(p), "download", &format!("Downloaded {p}"), false);
+        let details = by.map(|b| format!("Opened by {b}"));
+        self.db.log_activity_with(
+            Some(drive),
+            Some(p),
+            "download",
+            &format!("Downloaded {p}"),
+            details.as_deref(),
+            false,
+        );
         Ok(())
     }
 
@@ -1308,6 +1335,10 @@ impl Engine {
     ) -> Result<Outcome> {
         let Some(it) = self.db.item(d.id, from)? else {
             // Never synced: the new name is just a new local item.
+            tracing::info!(
+                "rename {from} to {to} in {}: not in the cloud yet; uploading {to}",
+                d.display_name
+            );
             return self.reconcile(d, to, Want::Sync).await;
         };
         // The new name is gone again already: nothing to rename in the
@@ -1343,15 +1374,32 @@ impl Engine {
         if let Some(was) = was {
             let now = (it.synced.clone(), it.remote.as_ref().and_then(|r| r.id.clone()));
             let same = match was {
-                None => false,
+                // Nothing was recorded at `from` when the user renamed it.
+                // The record there now is still this file if it was made by
+                // uploading exactly the file now at `to`: renamed while its
+                // first upload was on its way (finding 8). A cloud item renamed
+                // onto `from` meanwhile has another file's fingerprint.
+                None => {
+                    it.synced.is_some()
+                        && !it.is_dir
+                        && matches!(self.provider.local_status(d, to)?, LocalStatus::File(fp) if it.local_base == Some(fp))
+                }
                 Some((synced, id)) => id == now.1 && (id.is_some() || synced == now.0),
             };
             if !same {
+                tracing::info!(
+                    "rename {from} to {to} in {}: {from} is now a different cloud item; {to} is uploaded as a new file",
+                    d.display_name
+                );
                 self.restore_placeholder_at(d, &it)?;
                 return self.reconcile(d, to, Want::Sync).await;
             }
         }
         if it.synced.is_none() && it.remote.is_none() {
+            tracing::info!(
+                "rename {from} to {to} in {}: {from} was never in the cloud; {to} is uploaded",
+                d.display_name
+            );
             self.db.delete_subtree(d.id, from)?;
             return self.reconcile(d, to, Want::Sync).await;
         }
@@ -1366,11 +1414,19 @@ impl Engine {
             it.synced.is_some() || (it.local_state == LocalState::Placeholder && to_status == LocalStatus::Placeholder)
         };
         if !corresponds {
+            tracing::info!(
+                "rename {from} to {to} in {}: {to} is not the cloud item at {from}; {to} is uploaded as a new file",
+                d.display_name
+            );
             self.restore_placeholder_at(d, &it)?;
             return self.reconcile(d, to, Want::Sync).await;
         }
         // Never move onto something that exists in the cloud.
         if self.stat_remote(d, to).await?.is_some() {
+            tracing::info!(
+                "rename {from} to {to} in {}: {to} already exists in the cloud; not renamed there",
+                d.display_name
+            );
             self.restore_placeholder_at(d, &it)?;
             return self.reconcile(d, to, Want::Sync).await;
         }
@@ -1404,6 +1460,10 @@ impl Engine {
                 }
             }
             // Deleted remotely: keep the local item and upload it as new.
+            tracing::info!(
+                "rename {from} to {to} in {}: {from} was deleted in the cloud; {to} is uploaded as a new file",
+                d.display_name
+            );
             self.db.delete_subtree(d.id, from)?;
             return self.reconcile(d, to, Want::Sync).await;
         }
@@ -1423,6 +1483,7 @@ impl Engine {
                 self.db.upsert_item(&moved)?;
             }
         }
+        tracing::info!("renamed {from} to {to} in {}", d.display_name);
         self.db.log_activity(
             Some(d.id),
             Some(to),

@@ -32,7 +32,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Property test, fresh seed
@@ -44,7 +44,7 @@ jobs:
         run: cargo test --release -p synclone-provider-stub --test property no_content_is_ever_lost -- --nocapture
       - name: Keep the report and the new regression seed
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: property-failure-${{ matrix.os }}
           path: |
@@ -61,7 +61,7 @@ jobs:
       issues: write
       actions: read
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: property-failure-*
           path: reports

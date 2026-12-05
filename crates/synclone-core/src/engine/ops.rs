@@ -57,6 +57,25 @@ impl Engine {
                     .iter()
                     .any(|m| m.drive_id == op.drive_id && move_involves(m, &op.path))
         });
+        // Renames of the same item run one after the other, oldest first: a
+        // file renamed twice is moved A to B, then B to C. Run side by side,
+        // the second finds nothing at B yet and uploads C as a new file
+        // (finding 8 of the 4 Dec retest).
+        let held: std::collections::HashSet<i64> = due
+            .iter()
+            .filter(|op| op.kind == "move")
+            .filter(|op| {
+                let from = move_from(op);
+                moves.iter().any(|m| {
+                    m.id != op.id
+                        && m.drive_id == op.drive_id
+                        && (m.state == "running" || m.id < op.id)
+                        && (move_involves(m, &op.path) || from.as_ref().map(|f| move_involves(m, f)).unwrap_or(false))
+                })
+            })
+            .map(|op| op.id)
+            .collect();
+        due.retain(|op| !held.contains(&op.id));
         let mut report = RunReport::default();
         let results: Vec<Result<OpResult>> = stream::iter(due.into_iter().map(|op| self.run_op(op)))
             .buffer_unordered(self.settings.concurrency.max(1))
@@ -259,8 +278,11 @@ impl Engine {
 /// Whether the move op `m` covers `p`: its source or destination, or
 /// anything beneath either (the same test as `pending_move_involving`).
 fn move_involves(m: &Op, p: &RelPath) -> bool {
-    let from = m.payload.get("from").and_then(|f| f.as_str()).and_then(RelPath::new);
-    p.starts_with(&m.path) || from.map(|f| p.starts_with(&f)).unwrap_or(false)
+    p.starts_with(&m.path) || move_from(m).map(|f| p.starts_with(&f)).unwrap_or(false)
+}
+
+fn move_from(m: &Op) -> Option<RelPath> {
+    m.payload.get("from").and_then(|f| f.as_str()).and_then(RelPath::new)
 }
 
 enum OpResult {

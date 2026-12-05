@@ -73,6 +73,13 @@ pub fn notify_shell(path: &Path) {
     };
 }
 
+/// Tell Explorer that icons may have changed (its navigation pane caches
+/// the Synclone folder's icon). Returns at once.
+pub fn notify_icons_changed() {
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_FLUSHNOWAIT, SHCNF_IDLIST};
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, None, None) };
+}
+
 pub fn is_pinned(path: &Path) -> bool {
     attributes(path).map(Attr::pinned).unwrap_or(false)
 }

@@ -894,3 +894,94 @@ pub fn sanitize_folder_name(s: &str) -> String {
         t
     }
 }
+
+/// Setting: drives an uninstall released while keeping Synclone's data
+/// (finding 1 of the 4 Dec retest); the next start connects them again.
+pub const RESUME_AFTER_UNINSTALL: &str = "resume_after_uninstall";
+
+/// What an uninstall that keeps Synclone's data records (no engine, no
+/// rclone: the service is stopped). Every connected drive becomes
+/// disconnected, as Disconnect leaves it: queued work is dropped (it is
+/// re-derived on reconnect) and the files the uninstall removed (cloud-only
+/// placeholders, `removed`, inside the Synclone folder `root`) are recorded
+/// as cloud-only. The drives are listed for [`Engine::resume_after_uninstall`].
+pub fn mark_released_by_uninstall(
+    db: &crate::db::Db,
+    root: &std::path::Path,
+    removed: &[PathBuf],
+) -> Result<Vec<DriveId>> {
+    let mut ids = Vec::new();
+    for mut d in db.drives()? {
+        if d.state != DriveState::Connected {
+            continue;
+        }
+        let folder = root.join(&d.display_name);
+        for p in removed {
+            let Ok(rel) = p.strip_prefix(&folder) else { continue };
+            let rel = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            let Some(rel) = RelPath::new(&rel) else { continue };
+            if let Some(mut it) = db.item(d.id, &rel)? {
+                if it.local_state != LocalState::Placeholder && it.local_state != LocalState::Trashed {
+                    it.local_state = LocalState::Placeholder;
+                    it.local_base = None;
+                    it.dirty = false;
+                    db.upsert_item(&it)?;
+                }
+            }
+        }
+        d.state = DriveState::Disconnected;
+        db.update_drive(&d)?;
+        db.clear_ops(d.id)?;
+        ids.push(d.id);
+    }
+    let mut all: Vec<DriveId> = db
+        .setting(RESUME_AFTER_UNINSTALL)?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    all.extend(ids.iter().copied());
+    all.sort();
+    all.dedup();
+    db.set_setting(RESUME_AFTER_UNINSTALL, &serde_json::to_string(&all)?)?;
+    Ok(ids)
+}
+
+impl Engine {
+    /// After an uninstall that kept Synclone's data, and a new install:
+    /// connect the drives it released again, resuming each with the usual
+    /// rules (placeholders come back; downloads still as recorded are in
+    /// sync again). A drive that cannot be connected now stays
+    /// disconnected, with a note in Recent activity.
+    pub async fn resume_after_uninstall(&self) -> Result<Vec<Drive>> {
+        let ids: Vec<DriveId> = self
+            .db
+            .setting(RESUME_AFTER_UNINSTALL)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        tracing::info!("connecting {} drive(s) released by an uninstall again", ids.len());
+        let mut done = Vec::new();
+        for id in ids {
+            match self.reconnect(id).await {
+                Ok(d) => done.push(d),
+                Err(e) => {
+                    tracing::warn!("connecting drive {id} again after an uninstall: {e:#}");
+                    self.db.log_activity(
+                        Some(id),
+                        None,
+                        "drive",
+                        &format!("Could not connect this drive again after reinstalling: {e}"),
+                        true,
+                    );
+                }
+            }
+        }
+        self.db.set_setting(RESUME_AFTER_UNINSTALL, "[]")?;
+        Ok(done)
+    }
+}

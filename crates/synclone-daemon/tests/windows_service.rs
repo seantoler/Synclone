@@ -27,7 +27,10 @@ struct S {
     cloud: PathBuf,
     d: Arc<Daemon>,
     run: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
-    account: String,
+    /// Unregisters the test's sync root, also after a failure, before its
+    /// folder is deleted (a deleted folder leaves an orphaned record only
+    /// an administrator can remove, D-044).
+    unregister: Option<synclone_provider_windows::testing::UnregisterOnDrop>,
 }
 
 fn supported() -> bool {
@@ -51,6 +54,7 @@ fn config(base: &Path, root: &Path, account: &str) -> Config {
     c.scan_interval = Duration::from_secs(60);
     c.provider = ProviderKind::Native;
     c.sync_root_account = account.to_string();
+    c.first_run = false;
     c.settings.debounce_ms = 300;
     c.settings.open_retry_ms = 500;
     c.settings.backoff_base_ms = 300;
@@ -74,6 +78,11 @@ async fn service(setup_cloud: impl FnOnce(&Path)) -> S {
     )
     .unwrap();
     let account = format!("test-{tag}");
+    if n == 0 {
+        // What killed earlier runs left behind (finding 11).
+        synclone_provider_windows::testing::sweep_test_registrations();
+    }
+    let unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     // The first registration on GitHub's Dev Drive can be refused for a
     // while (0x801F000F, "do not attach the filter at this time"), longer
     // than the service's own retries. Only that is waited out, up to a
@@ -101,7 +110,7 @@ async fn service(setup_cloud: impl FnOnce(&Path)) -> S {
         cloud,
         d,
         run,
-        account,
+        unregister: Some(unregister),
     }
 }
 
@@ -144,7 +153,7 @@ impl Drop for S {
             r.abort();
         }
         self.d.release();
-        let _ = synclone_provider_windows::WindowsProvider::unregister_account(&self.account);
+        drop(self.unregister.take());
         let _ = std::fs::remove_dir_all(&self.base);
     }
 }
@@ -299,6 +308,8 @@ async fn choosing_the_folder_on_first_run_moves_the_running_service() {
     let chosen = base.join("D-drive").join("Synclone");
     std::fs::write(synclone_daemon::location_file(&state), first.display().to_string()).unwrap();
     let account = format!("test-{tag}");
+    // Unregistered when the test ends, passed or failed (finding 11).
+    let unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     let pipe = format!(r"\\.\pipe\synclone-test-{account}");
     for (k, v) in [
         ("SYNCLONE_STATE_DIR", state.display().to_string()),
@@ -356,6 +367,221 @@ async fn choosing_the_folder_on_first_run_moves_the_running_service() {
     call("shutdown", json!({})).await.unwrap();
     let r = tokio::time::timeout(Duration::from_secs(30), service).await;
     assert!(matches!(r, Ok(Ok(Ok(())))), "the service did not stop cleanly: {r:?}");
-    let _ = synclone_provider_windows::WindowsProvider::unregister_account(&account);
+    // Unregistered before the folder goes: a deleted folder leaves an
+    // orphaned record only an administrator can remove (D-044).
+    drop(unregister);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Finding 2 of the 4 Dec retest: a first start with no settings, on a
+/// computer that already had cloud sign-ins in its rclone config, made
+/// %USERPROFILE%\Synclone, registered it and imported every cloud as a
+/// whole-cloud drive, so the wizard never asked where the folder goes. On
+/// any first run nothing is connected and no folder is made or registered
+/// until the folder is chosen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_run_with_existing_sign_ins_asks_for_the_folder_first() {
+    if !supported() {
+        return;
+    }
+    let _one = ONE_AT_A_TIME.lock().await;
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let tag = format!("{}-{n}", std::process::id());
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("svc{tag}"));
+    let _ = std::fs::remove_dir_all(&base);
+    let state = base.join("state");
+    let cloud = base.join("cloud");
+    std::fs::create_dir_all(&cloud).unwrap();
+    std::fs::write(cloud.join("hello.txt"), b"hi").unwrap();
+    // A sign-in made before Synclone ever ran (no settings, no state).
+    std::fs::write(
+        base.join("rclone.conf"),
+        format!("[onedrive]\ntype = alias\nremote = {}\n", cloud.display()),
+    )
+    .unwrap();
+    // The default folder, in the test's own space (never the user's).
+    let default = base.join("home").join("Synclone");
+    let chosen = base.join("D-drive").join("Synclone");
+    let account = format!("test-{tag}");
+    let unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
+    let pipe = format!(r"\\.\pipe\synclone-test-{account}");
+    for (k, v) in [
+        ("SYNCLONE_STATE_DIR", state.display().to_string()),
+        ("SYNCLONE_SOCKET", pipe.clone()),
+        ("SYNCLONE_RCLONE_CONFIG", base.join("rclone.conf").display().to_string()),
+        ("SYNCLONE_SYNC_ROOT_ACCOUNT", account.clone()),
+        ("SYNCLONE_PROVIDER", "native".into()),
+        ("SYNCLONE_DEFAULT_ROOT", default.display().to_string()),
+    ] {
+        std::env::set_var(k, v);
+    }
+    std::env::remove_var("SYNCLONE_ROOT");
+    std::env::remove_var("SYNCLONE_ONLY_REMOTES");
+    let service = tokio::spawn(synclone_daemon::run_from_env());
+    let call = |m: &'static str, p: Value| {
+        let pipe = pipe.clone();
+        async move { synclone_daemon::rpc::call(&pipe, m, p, &mut |_| {}).await }
+    };
+    let t = Instant::now();
+    while call("status", json!({})).await.is_err() {
+        if service.is_finished() {
+            panic!("the service stopped: {:#}", service.await.unwrap().unwrap_err());
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "the service never answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Give a start-up import every chance to happen.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let registered_at = || {
+        synclone_provider_windows::WindowsProvider::registered_path(&account)
+            .ok()
+            .flatten()
+    };
+    let drives = call("drive.list", json!({})).await.unwrap();
+    let s = call("settings.get", json!({})).await.unwrap();
+    let early = (drives.clone(), registered_at(), default.exists());
+    assert_eq!(
+        early,
+        (json!([]), None, false),
+        "before the folder is chosen: no drive, no registration, no folder (settings {s})"
+    );
+    assert_eq!(s["first_run"], true, "{s}");
+    assert_eq!(s["sync_root_can_change"], true, "{s}");
+    // Adding a cloud is refused until the folder is chosen.
+    assert!(call("drive.import", json!({})).await.is_err());
+    // The wizard's folder step: another folder.
+    let r = call("location.set", json!({ "path": chosen.display().to_string() }))
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let t = Instant::now();
+    loop {
+        if let Ok(s) = call("settings.get", json!({})).await {
+            if s["sync_root"].as_str() == Some(&chosen.display().to_string()) && s["first_run"] == false {
+                break;
+            }
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(40),
+            "the service did not move to the chosen folder"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(registered_at().as_deref(), Some(chosen.as_path()));
+    assert!(!default.exists(), "the default folder was never made");
+    // Clouds signed in before are connected now, in the chosen folder.
+    let t = Instant::now();
+    loop {
+        let d = call("drive.list", json!({})).await.unwrap();
+        if d.as_array().map(|a| a.len()) == Some(1) {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the existing sign-in was not connected: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    call("shutdown", json!({})).await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(30), service).await;
+    assert!(matches!(r, Ok(Ok(Ok(())))), "the service did not stop cleanly: {r:?}");
+    std::env::remove_var("SYNCLONE_DEFAULT_ROOT");
+    drop(unregister);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Finding 3, recovery: an uninstall left this person's registration behind
+/// (`Synclone!<SID>!default` on a folder Windows then could not open: "The
+/// cloud file provider is not running"). A start on another folder already
+/// replaced it; a first run, which registers nothing until the folder is
+/// chosen (finding 2), releases it at once: the files are usable and the
+/// cloud-only ones gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_registration_is_released_on_a_first_run() {
+    if !supported() {
+        return;
+    }
+    let _one = ONE_AT_A_TIME.lock().await;
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let tag = format!("{}-{n}", std::process::id());
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("svc{tag}"));
+    let _ = std::fs::remove_dir_all(&base);
+    let account = format!("test-{tag}");
+    let unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
+    // What the uninstall left: a registered folder with a cloud-only file
+    // in it, from a service that stopped without releasing it.
+    let stale = base.join("old").join("Synclone");
+    std::fs::create_dir_all(base.join("cloud")).unwrap();
+    std::fs::write(base.join("cloud").join("cloud-only.txt"), b"in the cloud").unwrap();
+    std::fs::write(
+        base.join("rclone.conf"),
+        format!(
+            "[cloud]
+type = alias
+remote = {}
+",
+            base.join("cloud").display()
+        ),
+    )
+    .unwrap();
+    let placeholder = stale.join("cloud").join("cloud-only.txt");
+    {
+        let old = Daemon::start(config(&base, &stale, &account))
+            .await
+            .expect("the old service starts");
+        let run = tokio::spawn(old.clone().run());
+        let t = Instant::now();
+        while old.engine.drives().unwrap().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let t = Instant::now();
+        while !placeholder.exists() {
+            let _ = ps(&format!(
+                "Get-ChildItem -LiteralPath {} | Out-Null",
+                q(&stale.join("cloud"))
+            ));
+            assert!(t.elapsed() < Duration::from_secs(20), "the old folder was never listed");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        old.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(20), run).await;
+    }
+    assert!(synclone_provider_windows::is_dehydrated(&placeholder));
+    assert_eq!(
+        synclone_provider_windows::WindowsProvider::registered_path(&account)
+            .unwrap()
+            .as_deref(),
+        Some(stale.as_path())
+    );
+    // The old service's records went with what the uninstall deleted.
+    std::fs::remove_dir_all(base.join("state")).unwrap();
+    // A first run (the uninstall deleted Synclone's data), suggesting the
+    // same folder: nothing is registered until the folder step, so the
+    // stale registration must not wait for it.
+    let mut c = config(&base, &stale, &account);
+    c.first_run = true;
+    let d = Daemon::start(c).await.expect("the service starts");
+    assert_eq!(
+        synclone_provider_windows::WindowsProvider::registered_path(&account).unwrap(),
+        None,
+        "the stale registration is removed at once"
+    );
+    // Listed as a person would see it: the old folder opens, and the drive
+    // folder that held only a cloud-only file went with it.
+    let listing = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "dir", "/b", "/a"])
+        .arg(stale.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(listing.status.success(), "{}", String::from_utf8_lossy(&listing.stderr));
+    assert!(!stale.join("cloud").exists(), "the emptied drive folder is removed");
+    assert!(
+        !synclone_provider_windows::uninstall::is_placeholder(&stale).unwrap_or(false),
+        "the stale folder is an ordinary folder"
+    );
+    d.shutdown();
+    d.release();
+    drop(unregister);
     let _ = std::fs::remove_dir_all(&base);
 }

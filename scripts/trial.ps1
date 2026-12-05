@@ -11,7 +11,10 @@
     folder (%USERPROFILE%\Synclone-trial) and its own Explorer entry
     (sync root account "trial").
   Quit from the tray menu stops it. -Reset deletes the trial's state and
-  folder first (nothing in the cloud is touched by that).
+  folder first (nothing in the cloud is touched by that). -Remove ends a
+  trial: it takes the "trial" entry out of Explorer (unregisters it) and
+  starts nothing; the folder and state stay unless -Reset is given too.
+  (A trial left that entry behind: finding 11 of the 4 Dec retest.)
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts/trial.ps1
@@ -19,7 +22,8 @@
 param(
     [string[]]$Remotes = @('gdrive-test1', 'gdrive-test2', 'onedrive-test', 'drime-test'),
     [switch]$Release,
-    [switch]$Reset
+    [switch]$Reset,
+    [switch]$Remove
 )
 $ErrorActionPreference = 'Stop'
 
@@ -30,6 +34,24 @@ $source = Join-Path $env:USERPROFILE '.synclone-live-test\rclone.conf'
 $conf = Join-Path $trial 'rclone.conf'
 $exe = Join-Path $repo $(if ($Release) { 'target\release\Synclone.exe' } else { 'target\debug\Synclone.exe' })
 
+if ($Remove) {
+    if (Get-Process Synclone -ErrorAction SilentlyContinue) { throw 'Quit Synclone from the tray first.' }
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $id = "Synclone!$sid!trial"
+    $mgr = [Windows.Storage.Provider.StorageProviderSyncRootManager, Windows.Storage.Provider, ContentType = WindowsRuntime]
+    try {
+        $mgr::Unregister($id)
+        Write-Host "Removed the trial's Explorer entry ($id)."
+    } catch {
+        Write-Host "The trial's Explorer entry was not registered ($($_.Exception.Message))."
+    }
+    if ($Reset) {
+        Remove-Item -Recurse -Force (Join-Path $trial 'state') -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
+        Write-Host 'Trial state and folder removed.'
+    }
+    return
+}
 if (-not (Test-Path $exe)) { throw "$exe is not built; run: cargo build -p synclone-app $(if ($Release) { '--release' })" }
 if ($Reset) {
     if (Get-Process Synclone -ErrorAction SilentlyContinue) { throw 'Quit Synclone from the tray first.' }
