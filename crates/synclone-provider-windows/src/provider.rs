@@ -830,8 +830,22 @@ impl Provider for WindowsProvider {
                 if now.is_none() || now != recorded {
                     bail!("not freeing {path}: it has changes that are not uploaded yet");
                 }
-                ph.update(UpdateOptions::default().mark_in_sync().dehydrate(), None)
-                    .with_context(|| format!("freeing {path}"))?;
+                // Say how large the file is now. Without it Windows keeps the
+                // size the placeholder was made with, and bytes beyond that
+                // size are not asked of Synclone when the file is opened
+                // again: they read as zeros (F9 of the 5 Dec retest).
+                let md = Metadata::file()
+                    .size(fp.size.max(0) as u64)
+                    .written(paths::file_time(fp.mtime_ns));
+                ph.update(
+                    UpdateOptions::default()
+                        .metadata(md)
+                        .blob(&self.inner.blob(drive, fp.size, fp.mtime_ns))
+                        .mark_in_sync()
+                        .dehydrate(),
+                    None,
+                )
+                .with_context(|| format!("freeing {path}"))?;
                 drop(ph);
                 win::notify_shell(&full);
                 Ok(())
