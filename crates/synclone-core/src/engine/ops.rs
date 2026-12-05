@@ -174,22 +174,31 @@ impl Engine {
                     }
                     let delay = delay.min(self.settings.backoff_max_ms);
                     self.db.retry_op(op.id, &msg, self.now() + delay)?;
-                    self.db.log_activity(
+                    tracing::info!("{} {} will be tried again: {msg}", op.kind, op.path);
+                    // Plain words in the list; rclone's wording and paths
+                    // only when the entry is opened (F6 of the 5 Dec retest).
+                    self.db.log_activity_with(
                         Some(op.drive_id),
                         Some(&op.path),
                         &op.kind,
-                        &format!("Will retry: {msg}"),
+                        &format!("Could not {} yet. Synclone will try again.", failed_step(op)),
+                        Some(&msg),
                         true,
                     );
                     Ok(OpResult::Deferred)
                 } else {
                     // Kept in the journal as failed and shown to the user.
                     self.db.fail_op(op.id, &msg)?;
-                    self.db.log_activity(
+                    tracing::warn!("{} {} failed: {msg}", op.kind, op.path);
+                    self.db.log_activity_with(
                         Some(op.drive_id),
                         Some(&op.path),
                         &op.kind,
-                        &format!("Failed: {msg}"),
+                        &format!(
+                            "Could not {}. Synclone stopped trying; see \u{201c}What needs attention\u{201d} to try again.",
+                            failed_step(op)
+                        ),
+                        Some(&msg),
                         true,
                     );
                     Ok(OpResult::Failed)
@@ -272,6 +281,27 @@ impl Engine {
         self.scan_drive(drive_id)?;
         self.poll_drive(drive_id).await?;
         self.run_until_idle(true, 100).await
+    }
+}
+
+/// What a step was doing, in plain words, for "Could not ...".
+pub fn failed_action(kind: &str) -> &'static str {
+    match kind {
+        "hydrate" | "recover" => "download",
+        "pin" => "save to this device",
+        "move" => "rename or move",
+        "empty_trash" => "delete from the cloud",
+        "list" => "list",
+        "copyin" => "copy",
+        _ => "sync",
+    }
+}
+
+fn failed_step(op: &Op) -> String {
+    if op.path.is_root() {
+        format!("{} this cloud drive", failed_action(&op.kind))
+    } else {
+        format!("{} {}", failed_action(&op.kind), op.path)
     }
 }
 

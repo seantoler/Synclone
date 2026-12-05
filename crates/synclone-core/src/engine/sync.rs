@@ -519,7 +519,27 @@ impl Engine {
         if is_dir {
             return self.reconcile_dir(d, p, item, local, remote).await;
         }
-        self.reconcile_file(d, p, item, local, remote, want).await
+        let r = self.reconcile_file(d, p, item, local, remote, want).await;
+        if let (Err(e), LocalStatus::File(_)) = (&r, local) {
+            // The file was renamed, moved, deleted or saved again while this
+            // ran (typing a name for a new file takes longer than the wait
+            // before its first upload): not a failure. Look again at once:
+            // what is there now decides, and a file that is gone needs
+            // nothing (F6 of the 5 Dec retest: "Failed: uploading New Text
+            // Document.txt ... object not found", and "Attention needed").
+            let now = self.provider.local_status(d, p)?;
+            if now != local {
+                tracing::info!(
+                    "{p} in {} changed or went away while it was being synced ({now:?}); looking again: {e:#}",
+                    d.display_name
+                );
+                return Ok(Outcome::Defer {
+                    ms: 0,
+                    why: "changed here meanwhile".into(),
+                });
+            }
+        }
+        r
     }
 
     async fn reconcile_file(
@@ -686,6 +706,44 @@ impl Engine {
                     return self.keep_both(d, p, Some(it), fp, r).await;
                 };
                 let remote_changed = !rules.same(&base, &r);
+                // Cloud-only on record (freed), and now a file of exactly the
+                // freed size and time, with no download through Synclone:
+                // nobody edited it, the OS made it a file again. That is all
+                // an empty file needs; for anything else the bytes on disk
+                // are only trusted once they are checked against the cloud.
+                // They are never uploaded: Windows once handed back zeros
+                // for such a file (F9 of the 5 Dec retest).
+                if it.local_state == LocalState::Placeholder && !local_changed && !remote_changed {
+                    if self.verified_same(d, p, fp, &r).await? {
+                        let mut it = it;
+                        it.local_state = LocalState::Downloaded;
+                        it.dirty = false;
+                        it.remote = Some(r);
+                        self.db.upsert_item(&it)?;
+                        self.db.clear_freed(d.id, p)?;
+                        self.provider.set_state(d, p, LocalState::Downloaded)?;
+                        return Ok(Outcome::Done);
+                    }
+                    if self.provider.is_open(d, p)? {
+                        return Ok(self.defer("open"));
+                    }
+                    tracing::warn!(
+                        "{p} in {} was freed and is a file again whose content is not the cloud's; downloading it again, uploading nothing",
+                        d.display_name
+                    );
+                    self.db.log_activity_with(
+                        Some(d.id),
+                        Some(p),
+                        "download",
+                        &format!("Fetched {p} again from the cloud"),
+                        Some("The copy on this device did not match the cloud although nothing had edited it. It was replaced with the cloud's copy; nothing was uploaded."),
+                        false,
+                    );
+                    let mut it = it;
+                    it.remote = Some(r);
+                    self.db.upsert_item(&it)?;
+                    return self.download(d, p, &it, LocalStatus::File(fp), Want::Sync).await;
+                }
                 match (remote_changed, local_changed) {
                     (false, false) => {
                         let mut it = it;
@@ -704,6 +762,29 @@ impl Engine {
                     // Rule 5.
                     (false, true) => {
                         let mut it = it;
+                        // Saved again with the same bytes, or only its time
+                        // changed (one save in Notepad touched the file
+                        // twice): nothing to upload. Each needless upload is
+                        // one more version of the file in the cloud (F10 of
+                        // the 5 Dec retest).
+                        if it.local_state == LocalState::Downloaded
+                            && fp.size == r.size
+                            && self.cheap_to_verify(d, &r)
+                            && !self.provider.is_open(d, p)?
+                            && self.verified_same(d, p, fp, &r).await?
+                            && self.provider.local_status(d, p)? == LocalStatus::File(fp)
+                        {
+                            tracing::info!(
+                                "{p} in {}: touched, same content as the cloud's; not uploaded again",
+                                d.display_name
+                            );
+                            it.local_base = Some(fp);
+                            it.dirty = false;
+                            it.remote = Some(r);
+                            self.db.upsert_item(&it)?;
+                            self.provider.set_state(d, p, LocalState::Downloaded)?;
+                            return Ok(Outcome::Done);
+                        }
                         it.dirty = true;
                         self.db.upsert_item(&it)?;
                         self.upload(d, p, fp, Some(&base)).await
@@ -948,6 +1029,33 @@ impl Engine {
         // conflict copy of an unchanged file (bug 4 of the alpha.1 trial).
         // Compare the bytes instead.
         self.same_bytes(d, p, r).await
+    }
+
+    /// Whether the local file really holds the cloud's bytes: by the
+    /// cloud's hash where it has one (rclone hashes the local file), else
+    /// byte for byte. Unlike [`Self::same_content`], equal sizes and times
+    /// are not taken as proof.
+    async fn verified_same(&self, d: &Drive, p: &RelPath, fp: LocalFingerprint, r: &RemoteMeta) -> Result<bool> {
+        if fp.size != r.size {
+            return Ok(false);
+        }
+        if fp.size == 0 {
+            return Ok(true);
+        }
+        if let (Some(ht), Some(rh)) = (&d.hash_type, &r.hash) {
+            let path = self.provider.content_path(d, p);
+            let (dir, name) = split_local(&path)?;
+            if let Some(lh) = self.api.hashsum_file(&dir, &name, ht).await? {
+                return Ok(lh.eq_ignore_ascii_case(rh));
+            }
+        }
+        self.same_bytes(d, p, r).await
+    }
+
+    /// Whether [`Self::verified_same`] costs little next to an upload: a
+    /// hash to compare with, or a file small enough to fetch.
+    fn cheap_to_verify(&self, d: &Drive, r: &RemoteMeta) -> bool {
+        (d.hash_type.is_some() && r.hash.is_some()) || r.size <= 8 * 1024 * 1024
     }
 
     /// Download the cloud copy of `p` to staging and compare it with the
@@ -1290,8 +1398,11 @@ impl Engine {
                 self.db.upsert_item(&t)?;
                 continue;
             }
+            // `local_base` stays: it is the size and time of the version
+            // this placeholder now stands for. A file found here later with
+            // exactly that size and time was filled in by the OS, not
+            // edited (F9 of the 5 Dec retest).
             t.local_state = LocalState::Placeholder;
-            t.local_base = None;
             self.db.upsert_item(&t)?;
             if self.pinned(d.id, &t.path)? {
                 // Inside a folder kept on this device: this file stays free.

@@ -434,3 +434,35 @@ async fn open_read_streams_objects_with_ranges() {
     assert_eq!(e.kind, ErrorKind::NotFound, "{e}");
     d.shutdown().await;
 }
+
+/// Synclone decides when a file is uploaded; rclone must then send it. Left
+/// to its own check it skips a copy whose destination has the same size and
+/// modification time, whatever the bytes are (seen in the 5 Dec retest's
+/// rclone log, where it happened to keep zeros out of the cloud; on a
+/// service that keeps no times it would also drop an edit that keeps the
+/// size).
+#[tokio::test]
+async fn copyfile_sends_the_file_even_when_size_and_time_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = start(&dir).await;
+    let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(src.join("a.txt"), b"the edited text!").unwrap();
+    std::fs::write(dst.join("a.txt"), b"the earlier text").unwrap();
+    let t = std::time::SystemTime::now() - Duration::from_secs(3600);
+    for f in [src.join("a.txt"), dst.join("a.txt")] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(f)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+    d.client()
+        .copyfile(&src.display().to_string(), "a.txt", &dst.display().to_string(), "a.txt")
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"the edited text!");
+    d.shutdown().await;
+}
