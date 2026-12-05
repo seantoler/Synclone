@@ -297,7 +297,11 @@ async fn a_deleted_folder_leaves_an_orphan_record_and_registering_again_works() 
     let base = h.base.join("gone");
     let root = base.join("Synclone");
     std::fs::create_dir_all(&root).unwrap();
-    let account = format!("test-gone{}", std::process::id());
+    // Named so that the sweep of leftovers knows this process owns it: a
+    // name it cannot read a process from counts as nobody's, and another
+    // test starting in parallel then unregistered it in the middle of this
+    // one (seen in CI on 5 Dec).
+    let account = format!("test-{}-gone", std::process::id());
     let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     // If this test stops between deleting the folder and registering again,
     // the record it leaves can only be removed by an administrator, or by

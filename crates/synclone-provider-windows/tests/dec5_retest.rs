@@ -234,13 +234,26 @@ async fn a_rename_or_delete_before_the_first_upload_is_not_an_error() {
         .map(|o| format!("{} {}", o.kind, o.path))
         .collect();
     assert!(failed.is_empty(), "steps that need attention: {failed:?}");
+    let trash: Vec<String> = h
+        .eng
+        .db
+        .trash(None)
+        .unwrap()
+        .iter()
+        .map(|t| t.path.to_string())
+        .collect();
     assert!(
         h.cloud_file("New Text Document.txt").is_none(),
-        "the old name in the cloud"
+        "the old name in the cloud (Synclone's Trash: {trash:?}): {:?}",
+        activity.iter().rev().map(|a| a.message.clone()).collect::<Vec<_>>()
     );
+    // A file deleted before it went up is in no cloud. One that went up
+    // first (it was there for up to half a second) is deleted like any
+    // other: its cloud copy waits in Synclone's Trash.
     assert!(
-        h.cloud_file("New Bitmap Image.bmp").is_none(),
-        "the deleted file in the cloud"
+        h.cloud_file("New Bitmap Image.bmp").is_none() || trash.iter().any(|p| p == "New Bitmap Image.bmp"),
+        "the deleted file is in the cloud and not in Synclone's Trash: {:?}",
+        activity.iter().rev().map(|a| a.message.clone()).collect::<Vec<_>>()
     );
     for round in 0..4 {
         assert_eq!(explorer_icon(&h.local(&format!("renamed {round}.txt"))), Icon::Tick);
@@ -285,6 +298,12 @@ async fn a_folder_made_in_the_synclone_folder_loses_its_arrows_at_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_explorer_window_with_thumbnails_downloads_nothing() {
     require_cloud_files!();
+    // Opens Explorer windows on the desktop for half a minute: opt-in, as
+    // `folders_open_in_explorer_are_checked_often` is.
+    if std::env::var("SYNCLONE_EXPLORER_WINDOW_TEST").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: set SYNCLONE_EXPLORER_WINDOW_TEST=1 to open an Explorer window for this test");
+        return;
+    }
     let h = harness_with(|cloud| {
         let pics = cloud.join("Pics");
         std::fs::create_dir_all(&pics).unwrap();
