@@ -275,3 +275,106 @@ async fn a_folder_made_in_the_synclone_folder_loses_its_arrows_at_once() {
         "marked as not synced"
     );
 }
+
+/// F3: pictures downloaded with nobody opening them, asked for by
+/// explorer.exe. An Explorer window showing a folder of pictures as large
+/// thumbnails downloads none of them: not the ones never opened, and not
+/// the ones downloaded once and freed (whose thumbnails Windows has). The
+/// retest's case (Home > Recent in the test account) did not reproduce on
+/// the development PC and is on the manual checklist (D-045).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explorer_window_with_thumbnails_downloads_nothing() {
+    require_cloud_files!();
+    let h = harness_with(|cloud| {
+        let pics = cloud.join("Pics");
+        std::fs::create_dir_all(&pics).unwrap();
+        // Real pictures, about 280 KB each.
+        ps(&format!(
+            "Add-Type -AssemblyName System.Drawing; 1..3 | ForEach-Object {{ $b = New-Object Drawing.Bitmap 1600,1200; \
+             $g = [Drawing.Graphics]::FromImage($b); $g.Clear([Drawing.Color]::FromArgb(40*$_, 200, 90)); $r = New-Object Random $_; \
+             1..400 | ForEach-Object {{ $g.FillEllipse((New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb($r.Next(255),$r.Next(255),$r.Next(255)))), $r.Next(1600), $r.Next(1200), 80, 80) }}; \
+             $b.Save((Join-Path {} \"p$_.jpg\"), [Drawing.Imaging.ImageFormat]::Jpeg); $g.Dispose(); $b.Dispose() }}",
+            q(&pics)
+        ));
+    })
+    .await;
+    let dir = h.local("Pics");
+    ps(&format!(
+        "Get-ChildItem -LiteralPath {} | Out-Null; Get-ChildItem -LiteralPath {} | Out-Null",
+        q(&h.local("")),
+        q(&dir)
+    ));
+    let pic = |i: u32| dir.join(format!("p{i}.jpg"));
+    wait_for("cloud-only pictures", 30, || (1..=3).all(|i| is_dehydrated(&pic(i)))).await;
+    // An Explorer window on the folder, large thumbnails, for `secs`
+    // seconds. Returns how many windows showed it (none without a desktop).
+    let show = |secs: u32| -> u32 {
+        ps(&format!(
+            "Start-Process explorer.exe -ArgumentList '\"{0}\"'; Start-Sleep 4; \
+             $sh = New-Object -ComObject Shell.Application; \
+             $w = @($sh.Windows() | Where-Object {{ $_.Document.Folder.Self.Path -eq '{0}' }}); \
+             foreach ($x in $w) {{ $x.Document.CurrentViewMode = 1; $x.Document.IconSize = 256 }}; \
+             Start-Sleep {1}; foreach ($x in $w) {{ $x.Quit() }}; $w.Count",
+            dir.display(),
+            secs
+        ))
+        .trim()
+        .parse()
+        .unwrap_or(0)
+    };
+    // Two of them downloaded, shown (so Windows has their thumbnails), freed.
+    for i in [1, 3] {
+        assert!(!read_from_another_process(&pic(i)).is_empty());
+    }
+    wait_for("downloaded", 20, || {
+        [1, 3]
+            .iter()
+            .all(|i| h.item(&format!("Pics/p{i}.jpg")).map(|x| x.local_state) == Some(LocalState::Downloaded))
+    })
+    .await;
+    if show(5) == 0 {
+        eprintln!("SKIPPED: no Explorer window could be opened here (no desktop)");
+        return;
+    }
+    for i in [1, 3] {
+        ps(&format!("attrib +U -P {}", q(&pic(i))));
+    }
+    wait_for("freed", 20, || {
+        [1, 3]
+            .iter()
+            .all(|i| h.item(&format!("Pics/p{i}.jpg")).map(|x| x.local_state) == Some(LocalState::Placeholder))
+    })
+    .await;
+    wait_for("cloud-only on disk", 10, || (1..=3).all(|i| is_dehydrated(&pic(i)))).await;
+    let downloads = |h: &H| {
+        (1..=3)
+            .map(|i| downloads_of(h, &format!("Pics/p{i}.jpg")))
+            .sum::<usize>()
+    };
+    let before = downloads(&h);
+    assert_eq!(before, 2, "the two that were opened");
+
+    assert_eq!(show(10), 1, "one Explorer window on the folder");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for i in 1..=3 {
+        assert!(
+            is_dehydrated(&pic(i)),
+            "p{i}.jpg was downloaded by opening an Explorer window"
+        );
+    }
+    assert_eq!(
+        downloads(&h),
+        before,
+        "{:?}",
+        h.eng
+            .db
+            .activity(50)
+            .unwrap()
+            .iter()
+            .map(|a| (a.message.clone(), a.details.clone()))
+            .collect::<Vec<_>>()
+    );
+    // Opening one still downloads it.
+    assert!(!read_from_another_process(&pic(2)).is_empty());
+    wait_for("downloaded on demand", 20, || !is_dehydrated(&pic(2))).await;
+}

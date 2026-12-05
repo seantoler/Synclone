@@ -202,7 +202,7 @@ fn kind(e: &anyhow::Error) -> CloudErrorKind {
 }
 
 impl SyncFilter for Filter {
-    fn fetch_data(&self, req: Request, ticket: ticket::FetchData, _info: info::FetchData) -> CResult<()> {
+    fn fetch_data(&self, req: Request, ticket: ticket::FetchData, info: info::FetchData) -> CResult<()> {
         let path = req.path();
         let size = req.file_size();
         let key = paths::key(&path);
@@ -228,7 +228,19 @@ impl SyncFilter for Filter {
                 }
                 return Err(CloudErrorKind::AccessDenied);
             }
-            tracing::info!("downloading {} ({size} bytes): requested by {by_text}", path.display());
+            // How it was asked, for telling one kind of request from
+            // another in the log (F3 of the 5 Dec retest): Windows' priority
+            // for the read (0 to 15), whether a program asked for the whole
+            // file by name (CfHydratePlaceholder), and the bytes wanted.
+            let range = info.required_file_range();
+            tracing::info!(
+                "downloading {} ({size} bytes): requested by {by_text} (priority {}, {}bytes {}..{})",
+                path.display(),
+                req.priority_hint(),
+                if info.explicit_hydration() { "explicit, " } else { "" },
+                range.start,
+                range.end
+            );
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.inner.cancels.lock().unwrap().insert(req.file_id(), cancel.clone());
