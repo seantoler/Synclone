@@ -1,6 +1,25 @@
 # Progress
 
-_Last updated: 2026-12-04 (Windows 11 PC session; what the 4 Dec retest found, D-044)._
+_Last updated: 2026-12-05 (Windows 11 PC session; what the 5 Dec retest found, D-045)._
+
+## Current work: what the 5 Dec retest found (D-045)
+
+The owner retested the signed release run #31 in the trial account test_user_01. The version stays `0.1.0-alpha.1`; no tag, nothing published. One PR (#17) on branch `dec5-retest-fixes`; **not to be merged without the owner's yes**. Each item's test failed before its fix unless it says otherwise.
+
+- [x] F9 (blocker). A file made here, uploaded and freed read back as zeros. Freeing restates the file's size to Windows; a freed file that shows up with content is checked against the cloud and fetched, never uploaded; `copyfile` never skips. Older than PR #16. In the trial no zero-filled upload was sent (`rclone.log` has no transfer at those times). Tests: layer 3 `dec5_retest` `a_small_file_made_here_and_freed_comes_back_with_its_bytes`, `an_empty_file_made_here_and_freed_is_not_uploaded_again`, `a_large_file_made_here_and_freed_comes_back_with_its_bytes`; engine (`synclone-provider-stub` `tests/dec5_retest.rs`) `a_freed_file_that_reappears_with_other_bytes_is_fetched_not_uploaded`, `a_freed_file_that_reappears_unchanged_is_not_uploaded`; real rclone (`synclone-rclone` `tests/rcd.rs`) `copyfile_sends_the_file_even_when_size_and_time_match`.
+- [x] F6 (blocker). Rename or delete before the first upload raised "Attention needed". Tests: engine `a_file_renamed_before_its_first_upload_is_not_a_failure`, `a_file_deleted_before_its_first_upload_is_not_a_failure`, `a_file_renamed_twice_before_its_first_upload_is_not_a_failure`, `a_real_upload_failure_is_reported_in_plain_words`; layer 3 `a_rename_or_delete_before_the_first_upload_is_not_an_error`.
+- [x] F11 (blocker). The uninstaller crashed before its first page (an apostrophe in PR #16's checkbox text). Tests: `scripts/uninstaller-window-check.ps1` (fails on run #31's installer, passes on this build's; run locally); CI `scripts/installer-test.ps1` steps 6 to 10, which press the buttons of the real windows.
+- [x] F1, F12. Installing over a copy is one step and keeps place and mode; "Just for me" first. Tests: CI installer test steps 6, 7, 7b, 9, 10 (older version number, same version, another folder, a copy for everyone, a broken uninstaller in place).
+- [ ] F3. Downloads asked for by explorer.exe: **not reproduced** here (folder window with thumbnails, freed pictures, Home with the pictures in Recent), so not known to be fixed. Each request's priority, kind and byte range are now logged. Test: layer 3 `an_explorer_window_with_thumbnails_downloads_nothing` (passes before and after). Checklist 38.
+- [x] F4. Opened entries stay open; long lines wrap. Test: WebDriver `opened_entries_stay_open_and_long_lines_wrap` (SYNCLONE_WEBDRIVER=1 SYNCLONE_WEBDRIVER_ENTRIES=1; run locally).
+- [x] F10. One save, one upload. Notepad's own sequence was not reproduced; the fix follows the trial's `rclone.log`. Tests: engine `a_file_touched_without_new_content_is_not_uploaded_again`; layer 3 asserts at most the expected uploads in the F9 tests.
+- [x] F7. Emptying the Trash is in Recent activity. Test: engine `emptying_the_trash_is_in_recent_activity`.
+- [x] F8. Arrows on a folder beside the drives: 0.1 to 0.25 s measured, which is the platform's floor (D-045). No code change. Test: layer 3 `a_folder_made_in_the_synclone_folder_loses_its_arrows_at_once` (sampled every 15 ms).
+- [x] F2. No test registration left on this PC after this session's runs; the test that deletes a registered folder cleans up also when it stops halfway. HUMAN_TODO 4 rewritten.
+- [x] F0. HUMAN_TODO 6 rewritten for the next retest; paths say `C:\Users\talle\dev\Synclone`; `docs/MANUAL_CHECKLIST.md` items 34 to 40.
+- [ ] The owner's retest (HUMAN_TODO 6), which starts by installing over run #31.
+
+Not verified: the Drime upload after a same-size edit (no Drime test account on this PC); every administrator prompt (CI is already an administrator); installing over the real run #31 in the trial account (the agent does not install on the owner's accounts; CI installs over a copy whose uninstaller was replaced by a broken file).
 
 ## Current work: what the 4 Dec retest found (D-044)
 
