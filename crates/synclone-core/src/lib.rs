@@ -59,6 +59,31 @@ pub fn size_line(bytes: i64) -> String {
     format!("Size: {v:.2} {} ({exact} {unit})", UNITS[u])
 }
 
+/// A build for users (the release workflow sets `SYNCLONE_DISTRIBUTION=1`,
+/// D-036). It ignores every developer and test override in the environment
+/// (`SYNCLONE_STATE_DIR`, `SYNCLONE_ROOT`, `SYNCLONE_ONLY_REMOTES`, the
+/// test sync-root account, ...), so an installed copy never runs on a
+/// trial or test setup, and it never falls back to rclone's shared Google
+/// client.
+pub const DISTRIBUTION: bool = option_env!("SYNCLONE_BUILT_DISTRIBUTION").is_some();
+
+/// A developer or test override from the environment (`SYNCLONE_*`):
+/// unset or empty is `None`, and so is everything in a distribution build.
+pub fn dev_env(name: &str) -> Option<String> {
+    if DISTRIBUTION {
+        return None;
+    }
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// [`dev_env`] for paths and other values that need not be UTF-8.
+pub fn dev_env_os(name: &str) -> Option<std::ffi::OsString> {
+    if DISTRIBUTION {
+        return None;
+    }
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
 #[cfg(test)]
 mod text_tests {
     use super::*;
@@ -89,29 +114,4 @@ mod text_tests {
         assert_eq!(size_line(4_894_645), "Size: 4.67 MB (4,894,645 bytes)");
         assert_eq!(size_line(3 * 1024 * 1024 * 1024), "Size: 3.00 GB (3,221,225,472 bytes)");
     }
-}
-
-/// A build for users (the release workflow sets `SYNCLONE_DISTRIBUTION=1`,
-/// D-036). It ignores every developer and test override in the environment
-/// (`SYNCLONE_STATE_DIR`, `SYNCLONE_ROOT`, `SYNCLONE_ONLY_REMOTES`, the
-/// test sync-root account, ...), so an installed copy never runs on a
-/// trial or test setup, and it never falls back to rclone's shared Google
-/// client.
-pub const DISTRIBUTION: bool = option_env!("SYNCLONE_BUILT_DISTRIBUTION").is_some();
-
-/// A developer or test override from the environment (`SYNCLONE_*`):
-/// unset or empty is `None`, and so is everything in a distribution build.
-pub fn dev_env(name: &str) -> Option<String> {
-    if DISTRIBUTION {
-        return None;
-    }
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-
-/// [`dev_env`] for paths and other values that need not be UTF-8.
-pub fn dev_env_os(name: &str) -> Option<std::ffi::OsString> {
-    if DISTRIBUTION {
-        return None;
-    }
-    std::env::var_os(name).filter(|v| !v.is_empty())
 }

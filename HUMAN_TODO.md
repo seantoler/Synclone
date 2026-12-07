@@ -53,33 +53,36 @@ The release workflow (`.github/workflows/release.yml`) reads the Google OAuth cl
    (If you set them for the machine rather than your user, use `'Machine'`.)
 5. Check: **Actions**, then **Windows release**, then **Run workflow** on `main`. The run's summary says "Built with Synclone's Google client." (and not the warning). Its artifact is a test installer you can ignore.
 
-## 6. Rebuild 0.1.0-alpha.1 and retest (the 5 Dec retest fixes, D-045), then publish
+## 6. Rebuild 0.1.0-alpha.1 and retest (the 6 Dec retest fixes, D-046), then publish
 
-Nothing has been published, so the version stays 0.1.0-alpha.1. **Do not push a tag yet.** The agent does not merge: merging the `dec5-retest-fixes` pull request is your yes.
+Nothing has been published, so the version stays 0.1.0-alpha.1. **Do not push a tag yet.** The agent does not merge: merging the `dec6-retest-fixes` pull request is your yes.
 
-1. After merging the pull request: **Actions**, then **Windows release**, then **Run workflow** on `main`. Its summary must say "Built with Synclone's Google client." and "Signed with Artifact Signing." The step "Install, upgrade and uninstall" now also presses the buttons of the real installer and uninstaller windows. Download the installer from the run's artifacts.
-2. In the trial account test_user_01, **install the new build over run #31** (do not uninstall first; run #31's uninstaller cannot open, F11). Expect: Welcome, Next, installing, Finish, and nothing else: no "Already Installed" page, no "Unable to uninstall!", no question about who or where (F1; checklist 37). Synclone starts with `D:\Synclone`, both drives and the same Settings. Then Settings, then Apps, then Installed apps, then Synclone, then Uninstall: **the window opens**; press Cancel (F11; checklist 36).
-3. The three that blocked, first (`docs/MANUAL_CHECKLIST.md` has the details; the reasons are in D-045):
-   1. **F9**, checklist 34: New, Text Document, type, save, wait for the upload, Free up space, open: your text, a "Downloaded" line, no "Uploaded" line after it. On Drime and on OneDrive; also a picture of a few MB and an empty file. Also copy a cloud-only empty file out of Drime to the Desktop: no "Uploaded" line follows.
-   2. **F6**, checklist 35: rename and delete right after New, five times: no red line, no "Attention needed".
-   3. **F11**, checklist 36: uninstall with the box unticked, install again (everything comes back); uninstall with the box ticked (settings gone, files in `D:\Synclone` kept).
-4. Then the rest:
-   1. **F3**, checklist 38: Explorer's Home with freed pictures under Recent. This one the agent could **not** reproduce on the development PC, so it is not known to be fixed. If a picture downloads by itself, send `daemon.log` (item 7): it now says how Explorer asked.
-   2. **F1 and F12**, checklist 37: with nothing installed, "Who should Synclone be installed for?" starts on **Just for me**.
-   3. **F4**, checklist 39; **F10, F7, F8**, checklist 40.
-5. Paths nobody has tested by hand yet:
-   1. install for **Anyone who uses this computer** in one account, use Synclone in another, uninstall from the standard account (one administrator prompt, then the window) and, another time, from the administrator's account (checklist 30 and 36);
-   2. the two-account case: account A has its own copy (**Just for me**) and a copy for everyone is installed as well; each uninstalls without touching the other's Synclone folder;
-   3. with a copy for everyone installed, run the installer from a standard account: one administrator prompt at the start, then the one-step upgrade; refuse the prompt once: a message, and nothing changed.
-6. What worked on 5 Dec and must still work (regression list): pause and conflict (checklist 27 and 10); delete and restore on the website (24); Empty trash asks first and says what it does; Disconnect and connect again keeps the drive's folder; the Synclone folder on a removable drive (unplug, plug in again); and from 4 Dec: one sign-in tab that names Synclone, the wizard in front after sign-in, the folder step first on a first run, one cloud file after a quick rename (33).
-7. If all is well: create and push the tag from an up-to-date `main` (`git checkout main; git pull; git tag v0.1.0-alpha.1; git push origin v0.1.0-alpha.1`). Wait for **Windows release** (15 to 25 minutes): it creates a **draft** pre-release.
-8. If something is wrong: tell the agent, with item 7's logs.
-9. Read the draft's release notes (from `.github/release-notes.md`), keep **"Set as a pre-release"** ticked, then **Publish release**. Reply on issue #5 yourself.
-10. Remember the Google limit: until Google verifies the app (item 1), at most 100 people in total can sign in to Google Drive with Synclone's client.
+1. After merging the pull request: **Actions**, then **Windows release**, then **Run workflow** on `main`. Its summary must say "Built with Synclone's Google client." and "Signed with Artifact Signing." Download the installer from the run's artifacts. If the browser blocks the download, see item 9.
+2. In the trial account test_user_01, with Synclone **running**, install the new build over the one that is there. Expect: Welcome, Next, installing, Finish; no message about "killing" Synclone (N1); no "Create desktop shortcut" box on the last page (N2). Synclone starts with the same folder, drives and Settings.
+3. Then in this order (`docs/MANUAL_CHECKLIST.md` has each recipe; the reasons are in D-046):
+   1. **N4**, checklist 41: on Drime, upload a picture of a few MB, wait two minutes, rename it; a small file and an empty file too. No "Downloaded" line follows, the file's Modified date does not change, the outlined check returns by itself after the rename. Then replace a file's content on Drime's website: that one does download.
+   2. **F3**, checklist 38: the Home recipe three times (no download), then everything that must still work: double-click, Open with, copy and paste, drag to the Desktop, cut and paste, Send to Compressed folder, the preview pane. Open one "Downloaded" entry: it says who opened the file and "Explicit request" or "Not an explicit request".
+   3. **Short regression of F9 and F6**, checklist 34 and 35: New, Text Document, type, save, Free up space, open: your text. Rename and delete right after New, three times: no red line.
+   4. **Not tested on the 6 Dec build**, so still owed:
+      - pause, and a conflict (checklist 27 and 10), **on Drime as well as OneDrive**: N4 changed how Drime versions are compared, and the automatic Drime-like conflict test timed out once in CI before this round. Edit the same file on the website (or another PC) and here while paused, resume: the cloud's version keeps the name, yours becomes a conflict copy, nothing is lost;
+      - delete and restore on the website (24);
+      - Empty trash asks first and says what it does;
+      - Disconnect and Connect again keeps the drive's folder;
+      - the Synclone folder on a removable drive is refused (22);
+      - the two-account case: account A has its own copy (**Just for me**) and a copy for everyone is installed as well; each uninstalls without touching the other's Synclone folder;
+      - a file of several GB: upload, Free up space, open.
+   5. **Installer items**, checklist 43 and 42: the uninstaller's page (N3, N5: short box, two lines under it); uninstall with the box ticked: `%LOCALAPPDATA%\Synclone` is gone; the all-users uninstall from the administrator's account **while the trial account's Synclone is still running** (switch user, do not sign out): `C:\Program Files\Synclone` is gone, no `rclone.exe` left running or on disk, no `state.db-shm` or `-wal` in the trial account (N6). Recent activity lines name their drive (N7).
+4. What was confirmed fixed on 6 Dec and is not expected to need a second look, unless something seems off: F11, F1, F12, F10, F4, reinstalling keeps the folder and one-folder drives, the folder step first when settings are missing but sign-ins exist, the all-users uninstall from another account.
+5. If all is well: create and push the tag from an up-to-date `main` (`git checkout main; git pull; git tag v0.1.0-alpha.1; git push origin v0.1.0-alpha.1`). Wait for **Windows release** (15 to 25 minutes): it creates a **draft** pre-release.
+6. If something is wrong: tell the agent, with item 7's logs.
+7. Read the draft's release notes (from `.github/release-notes.md`), keep **"Set as a pre-release"** ticked, then **Publish release**. Reply on issue #5 yourself.
+8. Remember the Google limit: until Google verifies the app (item 1), at most 100 people in total can sign in to Google Drive with Synclone's client.
 
 Not verified by the agent, so worth a look while you are there:
-- Uploads on **Drime** after an edit that keeps the file's size (change one letter, save): the website shows the new text. rclone used to skip such an upload on services that keep no modification time; Synclone now always sends the file. Checked against real rclone with a local folder only (no Drime test account on the development PC).
-- The administrator prompts (UAC) of item 5: CI runs as administrator and never meets one.
+- **Everything about the real Drime.** There is no Drime test account on the development PC. N4 was worked out from your logs and database and is tested against a stand-in that behaves as they show (no times kept, a new time at a rename and by itself after an upload, a new ID when content is replaced). If Drime ever gives a *changed* file the same ID and the same size, Synclone would not notice that change; your f9-drime.txt edit shows a new ID, which is what the fix relies on.
+- **F3 on the real Home page.** It did not reproduce on the development PC, where Home's "Recommended" section is switched off; the fix follows your log. Also not tried with a real mouse: drag to the Desktop, Send to Compressed folder, the preview pane.
+- The installer changes ran only in CI's account and as a local build whose uninstaller page was opened and cancelled; the administrator prompts (UAC) and the switch-user case of N6 were never met there.
+- If you use a clipboard manager (Raycast does this on the development PC): copying a cloud-only file in Explorer downloads it at once, because the manager reads every copied file. Recent activity names it under the entry ("Opened by ...").
 
 ## 7. If the retest goes wrong: hand the agent the trial account's logs
 
@@ -129,3 +132,15 @@ The release workflow already signs when these are set up (D-039); until then it 
 9. **Check:** **Actions**, then **Windows release**, then **Run workflow** on `main`. The run's summary says "Signed with Artifact Signing." Download the installer, then in PowerShell: `Get-AuthenticodeSignature .\Synclone-0.1.0-alpha.1-windows-x64-setup.exe | Format-List Status, SignerCertificate, TimeStamperCertificate`. Status must be `Valid`, with your name and a timestamp. If the signing step fails with 403, the role in step 5 is missing, or the endpoint in step 8 is for another region.
 
 Pull requests never sign: they run in a separate environment, `pull-request`, which GitHub creates by itself the first time; leave it without settings.
+
+## 9. If a browser blocks the installer download (6 Dec retest R1, D-046)
+
+Vivaldi (Chrome's Safe Browsing) blocked the zip from the Actions run. The agent found no change in the installer that explains it; a file nobody has downloaded before, inside a zip, is judged by reputation. Nothing here is urgent before the release; items 1 and 2 are enough to carry on testing.
+
+1. To get the file now: in the browser's downloads list, open the blocked entry's menu and choose **Keep** (Vivaldi and Chrome: "Keep dangerous file" or "Download anyway", depending on the warning). Or download it with another browser, or with the GitHub CLI: `gh run download <run id> -R seantoler/Synclone` in PowerShell, which no browser checks.
+2. Check what you got before running it: right-click the `-setup.exe`, **Properties**, **Digital Signatures**: the signer is yours, with a timestamp. `Get-FileHash` on it matches the `.sha256` next to it in the artifact.
+3. Note exactly what the browser said ("dangerous", "not commonly downloaded", "may be dangerous") and tell the agent: the first means some scanner objects to the content, the second only that the file is new.
+4. Optional, and your decision because it sends the installer to a third party: upload the `-setup.exe` to <https://www.virustotal.com> and note which engines flag it, if any. One or two little-known engines on a new installer is usual; a well-known one is worth a report to that vendor.
+5. Report the false positive to Google. The form the agent knows of is <https://safebrowsing.google.com/safebrowsing/report_error/>, which is for a web address; give the address of the Releases page once there is one. The agent could not confirm a separate form for a single file: in Chrome itself, the blocked download's menu may offer to send the file to Google for a scan, which serves the same purpose.
+6. For Windows' own warning (SmartScreen, Defender), the place is <https://www.microsoft.com/en-us/wdsi/filesubmission>: "Software developer", then the file, then "Incorrectly detected".
+7. After the first published release, download the `.exe` from the Releases page with Vivaldi once and note what it says: a signed program under its own name is likely to be treated better than the zip from Actions, but a new file may still be called "not commonly downloaded" until more people have fetched it.
