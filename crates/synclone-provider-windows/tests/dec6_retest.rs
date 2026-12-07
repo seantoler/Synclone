@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::*;
-use synclone_core::*;
 use synclone_provider_windows::is_dehydrated;
 
 macro_rules! require_cloud_files {
@@ -341,4 +340,70 @@ async fn explorer_copying_or_moving_a_file_out_still_downloads_it() {
         "{:?}",
         activity(&h)
     );
+}
+
+// ------------------------------------------------------------------
+// N6: the uninstaller left rclone.exe behind
+// ------------------------------------------------------------------
+
+/// N6: an uninstall of the copy for everyone left `C:\Program
+/// Files\Synclone\rclone.exe`: it was still running (for another person)
+/// when its file was deleted. Programs running from the install folder are
+/// stopped, whoever they belong to, and have exited when the call returns,
+/// so their files can be deleted at once. A program of the same name
+/// somewhere else is left alone.
+#[test]
+fn programs_running_from_the_install_folder_are_stopped_before_it_is_deleted() {
+    use std::process::{Command, Stdio};
+    let tmp = tempfile::tempdir().unwrap();
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let cmd = Path::new(&sys).join(r"System32\cmd.exe");
+    let install = tmp.path().join("Program Files").join("Synclone");
+    let elsewhere = tmp.path().join("elsewhere");
+    for d in [&install, &elsewhere] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::copy(&cmd, d.join("rclone.exe")).unwrap();
+    }
+    std::fs::copy(&cmd, install.join("Synclone.exe")).unwrap();
+    // `pause` waits on a pipe that is never written to.
+    let waiting = |exe: PathBuf| {
+        Command::new(exe)
+            .args(["/d", "/c", "pause"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut ours = [
+        waiting(install.join("rclone.exe")),
+        waiting(install.join("Synclone.exe")),
+    ];
+    let mut other = waiting(elsewhere.join("rclone.exe"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        std::fs::remove_file(install.join("rclone.exe")).is_err(),
+        "a running program's file cannot be deleted: what the trial ran into"
+    );
+
+    let stopped = synclone_provider_windows::uninstall::stop_programs_in(
+        &install,
+        &["Synclone.exe", "rclone.exe"],
+        Duration::from_secs(20),
+    );
+    let mut pids: Vec<u32> = stopped.iter().map(|s| s.pid).collect();
+    pids.sort();
+    let mut want: Vec<u32> = ours.iter().map(|c| c.id()).collect();
+    want.sort();
+    assert_eq!(pids, want, "{stopped:?}");
+    assert!(stopped.iter().all(|s| s.gone), "{stopped:?}");
+    // At once, with no waiting: the folder can go.
+    std::fs::remove_file(install.join("rclone.exe")).unwrap();
+    std::fs::remove_file(install.join("Synclone.exe")).unwrap();
+    std::fs::remove_dir(&install).unwrap();
+    assert!(other.try_wait().unwrap().is_none(), "another rclone.exe was stopped");
+    other.kill().unwrap();
+    let _ = other.wait();
+    for c in &mut ours {
+        let _ = c.wait();
+    }
 }

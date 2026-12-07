@@ -28,7 +28,7 @@ use crate::Client;
 /// What the uninstaller asked for.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    /// The uninstaller's "Also delete Synclone's settings and sync
+    /// The uninstaller's "Also delete settings and sync
     /// history" box was ticked.
     pub delete_data: bool,
     /// The copy installed for everyone is being removed (as administrator).
@@ -53,6 +53,10 @@ impl Options {
 #[derive(Debug, Default)]
 pub struct Outcome {
     pub service_stopped: bool,
+    /// Programs still running from the install folder that were stopped
+    /// (another person's Synclone and its rclone, in an uninstall of the
+    /// copy for everyone).
+    pub programs_stopped: Vec<String>,
     /// The folder released for the person running the uninstall.
     pub released: Option<PathBuf>,
     pub files_kept: usize,
@@ -86,6 +90,13 @@ pub async fn run(config: &synclone_daemon::Config, opts: Options) -> Outcome {
         // Let the process exit and Windows drop its connection to the folder.
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    // Whatever still runs from the install folder is stopped now, and has
+    // exited before anything is released or deleted (N6 of the 6 Dec
+    // retest): the service of another person who uses this copy, which
+    // the request above cannot reach, and every rclone.
+    if let Some(dir) = program_dir() {
+        stop_programs(&dir, &mut out);
+    }
     release_own(config, opts, &mut out).await;
     if opts.all_users {
         release_others(config, opts, &mut out);
@@ -97,6 +108,7 @@ pub async fn run(config: &synclone_daemon::Config, opts: Options) -> Outcome {
         loop {
             let mut problems = Vec::new();
             clean_state_dir(&config.state_dir, &mut problems);
+            remove_if_empty(&config.state_dir);
             if problems.is_empty() || t.elapsed() > Duration::from_secs(30) {
                 out.data_deleted = problems.is_empty();
                 out.problems.extend(problems);
@@ -246,6 +258,7 @@ fn release_others(config: &synclone_daemon::Config, opts: Options, out: &mut Out
         if let Some(state) = profile_of(&r.sid).map(|p| p.join(r"AppData\Local").join(synclone_core::APP_NAME)) {
             if opts.delete_data {
                 clean_state_dir(&state, &mut out.problems);
+                remove_if_empty(&state);
             } else if let Some(root) = &r.path {
                 if let Err(e) = mark_for_resume(&state, root, &res.report.removed) {
                     out.problems
@@ -353,6 +366,43 @@ fn clean_state_dir(dir: &Path, problems: &mut Vec<String>) {
         }
     }
 }
+
+/// Remove the data folder when nothing is left in it: an empty folder
+/// stayed after an uninstall that deleted the settings (N5 of the 6 Dec
+/// retest). An empty `Recovered` folder is nothing to keep either. Only
+/// ever removes empty folders.
+fn remove_if_empty(dir: &Path) {
+    let _ = std::fs::remove_dir(dir.join("Recovered"));
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// The folder Synclone is installed in: where this program is. Developer
+/// and test builds run from the build folder, next to programs of other
+/// tests, so there it is only what `SYNCLONE_UNINSTALL_PROGRAM_DIR` names.
+fn program_dir() -> Option<PathBuf> {
+    if synclone_core::DISTRIBUTION {
+        return std::env::current_exe().ok()?.parent().map(Path::to_path_buf);
+    }
+    synclone_core::dev_env_os("SYNCLONE_UNINSTALL_PROGRAM_DIR").map(PathBuf::from)
+}
+
+#[cfg(windows)]
+fn stop_programs(dir: &Path, out: &mut Outcome) {
+    let app = format!("{}.exe", synclone_core::APP_NAME);
+    let stopped =
+        synclone_provider_windows::uninstall::stop_programs_in(dir, &[&app, "rclone.exe"], Duration::from_secs(20));
+    for s in stopped {
+        if !s.gone {
+            out.problems
+                .push(format!("still running: {} (process {})", s.exe.display(), s.pid));
+        }
+        out.programs_stopped
+            .push(format!("{} (process {})", s.exe.display(), s.pid));
+    }
+}
+
+#[cfg(not(windows))]
+fn stop_programs(_dir: &Path, _out: &mut Outcome) {}
 
 /// Files the installer put next to the app (it deletes them itself).
 fn is_program_file(p: &Path) -> bool {

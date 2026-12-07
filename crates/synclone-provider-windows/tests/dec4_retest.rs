@@ -205,7 +205,7 @@ async fn registering_over_a_stale_registration_updates_the_icon_and_tells_explor
     let base = h.base.join("icon");
     let root = base.join("Synclone");
     std::fs::create_dir_all(&root).unwrap();
-    let account = format!("test-icon{}", std::process::id());
+    let account = format!("test-{}-icon", std::process::id());
     let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     let db = std::sync::Arc::new(synclone_core::db::Db::open(&base.join("state.db")).unwrap());
     let icon_of = |account: &str| {
