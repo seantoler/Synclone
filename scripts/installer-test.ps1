@@ -39,6 +39,18 @@
   10. A copy for everyone (Program Files) is installed over as it is and
       uninstalled through its window.
 
+  6 Dec retest (D-046):
+  - Installing over a copy never offers "Create desktop shortcut" again
+    (N2); a new install does.
+  - The uninstaller's checkbox is short, and what is kept is said under
+    it, with where the cloud sign-ins are (N3, N5).
+  - 10 runs Synclone itself (the copy for everyone, waiting on its first
+    window, no cloud connected) while it is installed over and while it is
+    uninstalled with the box ticked: no message asks to "kill" anything
+    (N1); afterwards no Synclone or rclone process is left, Program
+    Files\Synclone is gone with everything in it (N6), and so is the data
+    folder, not left empty (N5).
+
 .EXAMPLE
   ./scripts/installer-test.ps1 -Setup dist/Synclone-0.1.0-alpha.2-windows-x64-setup.exe
 #>
@@ -148,7 +160,8 @@ Done
 # ---------------------------------------------------------------------
 # Through the windows (5 Dec retest; D-045).
 
-$boxText = "Also delete Synclone's settings and sync history. Files in your Synclone folder are kept."
+$boxText = 'Also delete settings and sync history'
+$keptText = 'Files in your Synclone folder are kept.', 'Your cloud sign-ins are kept on this computer too, in %APPDATA%\rclone\rclone.conf. To remove them, delete that file.'
 $notOnAnUpgrade = 'Already Installed', 'Who should Synclone be installed for', 'Choose Install Location', 'Destination Folder', 'Uninstall before installing', 'Do not uninstall', 'Add/Reinstall'
 
 # Start the installer without /S and press Next / Install / Finish on every
@@ -159,6 +172,7 @@ function InstallThroughItsWindows([scriptblock]$onPage) {
     $p = Start-Process $Setup -PassThru
     $w = Wait-SetupWindow $p '*Setup*' 'the installer'
     $pages = @()
+    $script:desktopShortcutOffered = $false
     $until = (Get-Date).AddMinutes(10)
     while (-not $p.HasExited) {
         if ((Get-Date) -gt $until) { $p | Stop-Process -Force; throw "FAILED: the installer did not finish. Pages: $($pages -join ' // ')" }
@@ -177,6 +191,10 @@ function InstallThroughItsWindows([scriptblock]$onPage) {
         # Never start Synclone from the last page: this is a test runner.
         $run = Find-Control $w '*Run Synclone*'
         if ($run -ne [IntPtr]::Zero) { Set-Checked $run $false }
+        # Nor leave a shortcut on its desktop; whether the box was there
+        # is what N2 is about.
+        $desk = Find-Control $w '*desktop shortcut*'
+        if ($desk -ne [IntPtr]::Zero) { $script:desktopShortcutOffered = $true; Set-Checked $desk $false }
         if ($onPage) { & $onPage $w $text }
         [void](Push-Button $w 1)
         # The next page, or the end.
@@ -198,6 +216,8 @@ function UninstallThroughItsWindow([string]$key, [bool]$deleteData) {
     Write-Host "  page: $((Get-PageText $w) -join ' | ')"
     $box = Find-Control $w $boxText
     Check ($box -ne [IntPtr]::Zero) "the checkbox says: $boxText"
+    $said = (Get-PageText $w) -join "`n"
+    foreach ($line in $keptText) { Check ($said.Contains($line)) "under it, on its own line: $line" }
     Check (-not (Test-Checked $box)) 'the checkbox is not ticked to begin with'
     if ($deleteData) { Set-Checked $box $true; Check (Test-Checked $box) 'the checkbox is ticked now' }
     $first = Push-Button $w 1
@@ -231,6 +251,7 @@ function CheckOneStep($pages, [string]$what) {
     }
     Check ($pages.Count -eq 3) "$what`: three pages (welcome, installing, done); it showed $($pages.Count)"
     Check ($pages[0] -like '*Welcome*') "$what`: the first page is the welcome"
+    Check (-not $script:desktopShortcutOffered) "$what`: no 'Create desktop shortcut' box (N2)"
 }
 
 # Start clean: steps 1 to 5 leave the Recovered folder, by design.
@@ -252,6 +273,7 @@ $pages = InstallThroughItsWindows {
     }
 }
 Check $script:asked 'a new install asks who Synclone is for'
+Check $script:desktopShortcutOffered "a new install offers 'Create desktop shortcut'"
 Check (Test-Path (Join-Path $prog 'Synclone.exe')) "the program is in $prog"
 Check (Test-Path $uninstKey) 'installed for this person'
 Check (-not (Test-Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Synclone')) 'not installed for everyone'
@@ -319,9 +341,41 @@ CheckOneStep $pages 'over a copy for everyone'
 Check (Test-Path (Join-Path $all 'Synclone.exe')) 'the program is where it was'
 Check (-not (Test-Path $uninstKey)) 'still not installed for this person alone'
 Check (-not (Test-Path (Join-Path $prog 'Synclone.exe'))) "nothing in $prog"
-UninstallThroughItsWindow $allKey $false
-Check (-not (Test-Path (Join-Path $all 'Synclone.exe'))) 'the program is gone'
+Done
+
+Step '10b. With Synclone running: installed over and uninstalled without a question, nothing left'
+# Synclone itself, as installed: it waits on its first window ("Where
+# should your Synclone folder be?") with its service and rclone running,
+# and connects no cloud. rclone is told to keep its settings in a temp
+# file, never in this account's own.
+$env:RCLONE_CONFIG = Join-Path $env:RUNNER_TEMP 'installer-test-rclone.conf'
+Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
+function ProcessesIn([string]$dir) {
+    @(Get-Process -Name Synclone, rclone -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$dir\*" })
+}
+function StartSynclone {
+    Start-Process (Join-Path $all 'Synclone.exe')
+    $until = (Get-Date).AddSeconds(90)
+    while (-not ((ProcessesIn $all).Name -contains 'rclone')) {
+        if ((Get-Date) -gt $until) { throw "FAILED: Synclone did not start its service and rclone in 90 s (running: $((ProcessesIn $all).Name -join ', '))" }
+        Start-Sleep -Milliseconds 500
+    }
+    Check ((ProcessesIn $all).Count -ge 3) "Synclone, its service and rclone are running from $all"
+}
+StartSynclone
+# InstallThroughItsWindows and UninstallThroughItsWindow fail on any
+# message box: "Synclone is running! Click OK to kill it" was one (N1).
+$pages = InstallThroughItsWindows $null
+CheckOneStep $pages 'over a running copy'
+Check (-not (ProcessesIn $all)) 'the running copy was closed'
+Check (Test-Path (Join-Path $all 'rclone.exe')) 'rclone was replaced, not lost'
+StartSynclone
+Check (Test-Path (Join-Path $data 'state.db')) 'Synclone made its data folder'
+UninstallThroughItsWindow $allKey $true
+Check (-not (ProcessesIn $all)) 'no Synclone or rclone process is left'
+Check (-not (Test-Path $all)) "$all is gone, with everything in it (found: $((Get-ChildItem -Recurse -Force $all -ErrorAction SilentlyContinue).Name -join ', '))"
 Check (-not (Test-Path $allKey)) 'the entry in Installed apps is gone'
+Check (-not (Test-Path $data)) "the data folder is gone, not left empty (found: $((Get-ChildItem -Recurse -Force $data -ErrorAction SilentlyContinue).Name -join ', '))"
 Done
 
 Write-Host '::notice::Installer test passed: silent install, reinstall, uninstall and move out of the data folder; then through the windows: new install, one-step upgrades, and the uninstaller from Installed apps with the box unticked and ticked, for one person and for everyone.'

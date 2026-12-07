@@ -33,10 +33,15 @@ try {
     $u = Start-Uninstaller (Join-Path $dir 'uninstall.exe') $dir
     try {
         $text = Get-PageText $u.Window
-        $box = Find-Control $u.Window "Also delete Synclone's settings and sync history. Files in your Synclone folder are kept."
+        $box = Find-Control $u.Window 'Also delete settings and sync history'
         if ($box -eq [IntPtr]::Zero) { throw "FAILED: no checkbox with the expected text. The window says: $($text -join ' | ')" }
         if (Test-Checked $box) { throw 'FAILED: the checkbox to delete settings is ticked to begin with' }
         Write-Host "ok: the uninstaller shows its first page with the checkbox: $([SyncloneGui.Win]::Text($box))"
+        $said = $text -join "`n"
+        foreach ($line in 'Files in your Synclone folder are kept.', '%APPDATA%\rclone\rclone.conf') {
+            if (-not $said.Contains($line)) { throw "FAILED: the page does not say '$line'. It says: $($text -join ' | ')" }
+        }
+        Write-Host 'ok: under it, what is kept, and where the cloud sign-ins are'
         [void](Push-Button $u.Window 2)
         if (-not $u.Process.WaitForExit(10000)) { throw 'FAILED: Cancel did not close the uninstaller' }
         Write-Host 'ok: Cancel closes it; nothing was uninstalled'
