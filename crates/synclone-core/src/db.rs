@@ -158,6 +158,15 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE activity ADD COLUMN details TEXT;
     "#,
+    // 6: the ID of the version last synced, apart from the ID the cloud
+    // reports now. On Drime a file whose content is replaced gets a new
+    // ID, and that is the only thing that tells the new version from the
+    // old one (N4 of the 6 Dec retest, D-046). Until now the two shared
+    // one column, so existing rows start with the same ID in both.
+    r#"
+    ALTER TABLE items ADD COLUMN synced_id TEXT;
+    UPDATE items SET synced_id = remote_id WHERE synced_size IS NOT NULL;
+    "#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -291,7 +300,7 @@ fn remote_from(
     })
 }
 
-const ITEM_COLS: &str = "drive_id, path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable";
+const ITEM_COLS: &str = "drive_id, path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, synced_id";
 
 pub(crate) fn item_row(r: &Row) -> DbResult<Item> {
     item_from_row(r)
@@ -306,10 +315,10 @@ fn item_from_row(r: &Row) -> DbResult<Item> {
         drive_id: r.get(0)?,
         path: RelPath::from_normalized(r.get(1)?),
         is_dir,
-        remote: remote_from(r.get(4)?, r.get(5)?, r.get(6)?, remote_id.clone(), is_dir),
+        remote: remote_from(r.get(4)?, r.get(5)?, r.get(6)?, remote_id, is_dir),
         local_state: LocalState::parse(&r.get::<_, String>(7)?),
         pinned: r.get(8)?,
-        synced: remote_from(r.get(9)?, r.get(10)?, r.get(11)?, remote_id, is_dir),
+        synced: remote_from(r.get(9)?, r.get(10)?, r.get(11)?, r.get(16)?, is_dir),
         local_base: match (local_size, local_mtime) {
             (Some(size), Some(mtime_ns)) => Some(LocalFingerprint { size, mtime_ns }),
             _ => None,
@@ -628,13 +637,14 @@ impl Db {
         let s = it.synced.as_ref();
         let id = r.and_then(|r| r.id.clone()).or_else(|| s.and_then(|s| s.id.clone()));
         c.execute(
-            "INSERT INTO items (drive_id, path, parent_path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, last_seen_remote)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            "INSERT INTO items (drive_id, path, parent_path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, last_seen_remote, synced_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(drive_id, path) DO UPDATE SET
                is_dir=excluded.is_dir, remote_id=excluded.remote_id, remote_size=excluded.remote_size, remote_mtime=excluded.remote_mtime,
                remote_hash=excluded.remote_hash, local_state=excluded.local_state, pinned=excluded.pinned, synced_size=excluded.synced_size,
                synced_mtime=excluded.synced_mtime, synced_hash=excluded.synced_hash, local_size=excluded.local_size, local_mtime=excluded.local_mtime,
-               dirty=excluded.dirty, unsyncable=excluded.unsyncable, last_seen_remote=excluded.last_seen_remote",
+               dirty=excluded.dirty, unsyncable=excluded.unsyncable, last_seen_remote=excluded.last_seen_remote,
+               synced_id=excluded.synced_id",
             params![
                 it.drive_id,
                 it.path.as_str(),
@@ -654,6 +664,7 @@ impl Db {
                 it.dirty,
                 it.unsyncable,
                 now_ms(),
+                s.and_then(|s| s.id.clone()),
             ],
         )?;
         Ok(())
@@ -1156,6 +1167,51 @@ mod tests {
             attention: None,
         })
         .unwrap()
+    }
+
+    /// Schema 6 (D-046): rows written before it keep comparing as they
+    /// did (the synced version has the ID the cloud reported), and from
+    /// then on the two IDs are stored apart.
+    #[test]
+    fn migration_6_gives_synced_versions_their_own_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            for m in &MIGRATIONS[..5] {
+                c.execute_batch(m).unwrap();
+            }
+            c.pragma_update(None, "user_version", 5).unwrap();
+            c.execute(
+                "INSERT INTO drives (id, remote_name, display_name, added_at) VALUES (2, 'drime', 'Drime', 1)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO items (drive_id, path, parent_path, is_dir, remote_id, remote_size, remote_mtime, local_state, synced_size, synced_mtime)
+                 VALUES (2, 'big.jpg', '', 0, '1289615962', 5, 9, 'downloaded', 5, 7),
+                        (2, 'cloud-only.jpg', '', 0, '77', 5, 9, 'placeholder', NULL, NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.schema_version(), MIGRATIONS.len() as i64);
+        let mut it = db.item(2, &RelPath::new("big.jpg").unwrap()).unwrap().unwrap();
+        assert_eq!(it.synced.as_ref().unwrap().id.as_deref(), Some("1289615962"));
+        assert_eq!(it.synced.as_ref().unwrap().mtime_ns, Some(7));
+        assert!(db
+            .item(2, &RelPath::new("cloud-only.jpg").unwrap())
+            .unwrap()
+            .unwrap()
+            .synced
+            .is_none());
+        // The cloud now reports another ID: the synced one stays.
+        it.remote.as_mut().unwrap().id = Some("1289628050".into());
+        db.upsert_item(&it).unwrap();
+        let it = db.item(2, &RelPath::new("big.jpg").unwrap()).unwrap().unwrap();
+        assert_eq!(it.remote.unwrap().id.as_deref(), Some("1289628050"));
+        assert_eq!(it.synced.unwrap().id.as_deref(), Some("1289615962"));
     }
 
     #[test]

@@ -1578,6 +1578,15 @@ impl Engine {
             self.db.delete_subtree(d.id, from)?;
             return self.reconcile(d, to, Want::Sync).await;
         }
+        // The cloud's copy, looked at a moment ago, is still the version
+        // last synced: then what the rename does to its record (services
+        // stamp a renamed file with the rename's time; Drime does) is this
+        // rename's doing and not a new version (N4 of the 6 Dec retest:
+        // "Renamed big.jpg to big2.jpg", then "Downloaded big2.jpg").
+        let unchanged_before = match (&r, &it.synced) {
+            (Some(r), Some(s)) => !it.is_dir && self.rules(d).same(s, r),
+            _ => false,
+        };
         if it.is_dir {
             self.cloud(d).movedir(from, to).await?;
         } else {
@@ -1590,6 +1599,15 @@ impl Engine {
         // Remote metadata at the new path (IDs usually survive a move).
         if let Some(nr) = self.stat_remote(d, to).await? {
             if let Some(mut moved) = self.db.item(d.id, to)? {
+                // Same size and, where there is one, the same hash as
+                // before the rename: the same content under its new name.
+                let same_content = unchanged_before
+                    && r.as_ref().is_some_and(|b| {
+                        b.size == nr.size && (b.hash.is_none() || nr.hash.is_none() || b.hash == nr.hash)
+                    });
+                if same_content && moved.synced.is_some() {
+                    moved.synced = Some(nr.clone());
+                }
                 moved.remote = Some(nr);
                 self.db.upsert_item(&moved)?;
             }
