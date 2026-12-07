@@ -22,6 +22,75 @@ pub const APP_NAME: &str = "Synclone";
 pub const APP_ID: &str = "synclone";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// A Recent activity line with its cloud drive's name in front, unless the
+/// text names the drive already ("Connected Drime", "Drime: 2 new, ...").
+/// Two drives can hold the same folder and file names (N7 of the 6 Dec
+/// retest).
+pub fn activity_line(drive: Option<&str>, message: &str) -> String {
+    match drive {
+        Some(d) if !d.is_empty() && !message.contains(d) => format!("{d}: {message}"),
+        _ => message.to_string(),
+    }
+}
+
+/// "Size: 4.67 MB (4,894,645 bytes)", for an activity entry's details.
+/// Sizes stay out of the line itself.
+pub fn size_line(bytes: i64) -> String {
+    let b = bytes.max(0);
+    let digits = b.to_string();
+    let mut exact = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            exact.push(',');
+        }
+        exact.push(c);
+    }
+    let unit = if b == 1 { "byte" } else { "bytes" };
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if b < 1024 {
+        return format!("Size: {exact} {unit}");
+    }
+    let mut v = b as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("Size: {v:.2} {} ({exact} {unit})", UNITS[u])
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    #[test]
+    fn activity_lines_name_their_drive_once() {
+        assert_eq!(
+            activity_line(Some("Drime"), "Downloaded Deck Photos/a.jpg"),
+            "Drime: Downloaded Deck Photos/a.jpg"
+        );
+        assert_eq!(activity_line(Some("Drime"), "Connected Drime"), "Connected Drime");
+        assert_eq!(
+            activity_line(
+                Some("Drime"),
+                "Drime: 0 new, 1 changed, 0 removed, 0 renamed in the cloud"
+            ),
+            "Drime: 0 new, 1 changed, 0 removed, 0 renamed in the cloud"
+        );
+        assert_eq!(activity_line(None, "Emptied the Trash"), "Emptied the Trash");
+    }
+
+    #[test]
+    fn sizes_are_written_for_people_and_exactly() {
+        assert_eq!(size_line(0), "Size: 0 bytes");
+        assert_eq!(size_line(1), "Size: 1 byte");
+        assert_eq!(size_line(1023), "Size: 1,023 bytes");
+        assert_eq!(size_line(28_053), "Size: 27.40 KB (28,053 bytes)");
+        assert_eq!(size_line(4_894_645), "Size: 4.67 MB (4,894,645 bytes)");
+        assert_eq!(size_line(3 * 1024 * 1024 * 1024), "Size: 3.00 GB (3,221,225,472 bytes)");
+    }
+}
+
 /// A build for users (the release workflow sets `SYNCLONE_DISTRIBUTION=1`,
 /// D-036). It ignores every developer and test override in the environment
 /// (`SYNCLONE_STATE_DIR`, `SYNCLONE_ROOT`, `SYNCLONE_ONLY_REMOTES`, the

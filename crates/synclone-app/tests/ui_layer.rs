@@ -681,3 +681,58 @@ async fn the_synclone_folder_is_chosen_on_first_run_only() {
     assert!(format!("{err:#}").contains("only before the first cloud"), "{err:#}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// N7 of the 6 Dec retest: "Downloaded Deck Photos/PXL_....jpg" could be
+/// either drive, since both have a Deck Photos folder. Every line the
+/// Recent activity window shows names its cloud drive; the file's size is
+/// under the entry, not in the line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recent_activity_lines_name_their_cloud_drive() {
+    let d = daemon().await;
+    let c = &d.client;
+    let mut folders = Vec::new();
+    for name in ["OneDrive_test", "Drime_test"] {
+        let cloud = d.cloud().join(name);
+        std::fs::create_dir_all(cloud.join("Deck Photos")).unwrap();
+        let added = c
+            .add_drive(
+                json!({"type": "alias", "name": name, "params": {"remote": cloud.display().to_string()}}),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        folders.push(std::path::PathBuf::from(added["folder"].as_str().unwrap()));
+    }
+    c.ui_call("sync", json!({})).await.unwrap();
+    for f in &folders {
+        std::fs::create_dir_all(f.join("Deck Photos")).unwrap();
+        std::fs::write(f.join("Deck Photos").join("photo.jpg"), vec![1u8; 2048]).unwrap();
+    }
+    let lines = || async {
+        c.ui_call("activity", json!({"limit": 200}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    wait_for("both uploads in Recent activity", 40, || async {
+        let l = lines().await;
+        ["OneDrive_test", "Drime_test"].iter().all(|n| {
+            l.iter()
+                .any(|a| a["line"] == format!("{n}: Uploaded Deck Photos/photo.jpg"))
+        })
+    })
+    .await;
+    for a in lines().await {
+        let line = a["line"].as_str().unwrap();
+        if let Some(drive) = a["drive"].as_str() {
+            assert!(line.contains(drive), "{line:?} does not name {drive}");
+            assert_eq!(line.matches(drive).count(), 1, "{line:?} names it twice");
+        }
+        assert!(!line.contains("bytes") && !line.contains(" KB"), "a size in {line:?}");
+        if a["message"] == "Uploaded Deck Photos/photo.jpg" {
+            assert_eq!(a["details"], "Size: 2.00 KB (2,048 bytes)");
+        }
+    }
+}

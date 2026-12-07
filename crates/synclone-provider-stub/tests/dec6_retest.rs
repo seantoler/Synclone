@@ -241,3 +241,25 @@ async fn services_with_hashes_are_compared_as_before() {
     h.sync().await;
     assert_eq!(h.read_local("a.txt").unwrap(), b"version two");
 }
+
+/// N7: a file's size is not in its Recent activity line; it is under the
+/// entry, for uploads and downloads alike.
+#[tokio::test]
+async fn sizes_are_in_the_details_of_an_activity_entry_not_in_its_line() {
+    let h = harness().await;
+    h.write_local("Deck Photos/a.jpg", &picture(28_053));
+    h.put("Deck Photos/b.jpg", &picture(5_000));
+    h.sync().await;
+    h.open("Deck Photos/b.jpg").await;
+    let acts = h.eng.db.activity(50).unwrap();
+    for (line, size) in [
+        ("Uploaded Deck Photos/a.jpg", "Size: 27.40 KB (28,053 bytes)"),
+        ("Downloaded Deck Photos/b.jpg", "Size: 4.88 KB (5,000 bytes)"),
+    ] {
+        let a = acts
+            .iter()
+            .find(|a| a.message == line)
+            .unwrap_or_else(|| panic!("{line}: {:?}", lines(&h)));
+        assert_eq!(a.details.as_deref(), Some(size), "{line}");
+    }
+}

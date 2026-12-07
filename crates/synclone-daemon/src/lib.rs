@@ -1004,7 +1004,19 @@ impl Daemon {
             }
             "activity" => {
                 let n = p.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
-                serde_json::to_value(e.db.activity(n)?)?
+                // Each line names its cloud drive: two drives can both have
+                // a "Deck Photos" folder (N7 of the 6 Dec retest).
+                let names = self.drive_names()?;
+                let mut list = Vec::new();
+                for a in e.db.activity(n)? {
+                    let drive = a.drive_id.and_then(|id| names.get(&id).cloned());
+                    let line = synclone_core::activity_line(drive.as_deref(), &a.message);
+                    let mut v = serde_json::to_value(&a)?;
+                    v["drive"] = json!(drive);
+                    v["line"] = json!(line);
+                    list.push(v);
+                }
+                Value::Array(list)
             }
             "unsyncable" => {
                 let mut out = Vec::new();

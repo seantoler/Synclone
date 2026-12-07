@@ -370,7 +370,11 @@ impl Engine {
                 Some(false) => ". Not an explicit request: the program read the file directly.",
                 None => "",
             };
-            format!("Opened by {b}{how}")
+            format!(
+                "Opened by {b}{how}
+{}",
+                crate::size_line(served.size)
+            )
         });
         self.db.log_activity_with(
             Some(drive),
@@ -1165,8 +1169,14 @@ impl Engine {
         it.dirty = after != LocalStatus::File(fp);
         self.db.upsert_item(&it)?;
         self.provider.set_state(d, p, LocalState::Downloaded)?;
-        self.db
-            .log_activity(Some(d.id), Some(p), "upload", &format!("Uploaded {p}"), false);
+        self.db.log_activity_with(
+            Some(d.id),
+            Some(p),
+            "upload",
+            &format!("Uploaded {p}"),
+            Some(&crate::size_line(fp.size)),
+            false,
+        );
         if it.dirty {
             self.enqueue_reconcile(d.id, p, self.settings.debounce_ms)?;
         }
@@ -1241,8 +1251,14 @@ impl Engine {
             it.local_state = LocalState::Downloaded;
             it.dirty = false;
             self.db.upsert_item(&it)?;
-            self.db
-                .log_activity(Some(d.id), Some(p), "download", &format!("Downloaded {p}"), false);
+            self.db.log_activity_with(
+                Some(d.id),
+                Some(p),
+                "download",
+                &format!("Downloaded {p}"),
+                Some(&crate::size_line(fp.size)),
+                false,
+            );
             Ok(Outcome::Done)
         }
         .await;
