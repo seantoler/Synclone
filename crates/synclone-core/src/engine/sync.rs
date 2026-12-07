@@ -215,7 +215,14 @@ impl Engine {
                 size,
                 mtime_ns,
                 by,
-            } => self.on_hydrated(drive, &path, LocalFingerprint { size, mtime_ns }, by.as_deref())?,
+                explicit,
+            } => self.on_hydrated(
+                drive,
+                &path,
+                LocalFingerprint { size, mtime_ns },
+                by.as_deref(),
+                explicit,
+            )?,
             // A file that is never synced (desktop.ini, Thumbs.db): "Free
             // up space" or "Always keep" on its folder reached it too; it
             // goes back to showing no sync status.
@@ -322,7 +329,14 @@ impl Engine {
     /// is still exactly what the placeholder described, and that is the
     /// cloud version on record, it is now a downloaded copy of that version.
     /// Anything else is left to a normal reconcile, which re-derives it.
-    fn on_hydrated(&self, drive: DriveId, p: &RelPath, served: LocalFingerprint, by: Option<&str>) -> Result<()> {
+    fn on_hydrated(
+        &self,
+        drive: DriveId,
+        p: &RelPath,
+        served: LocalFingerprint,
+        by: Option<&str>,
+        explicit: Option<bool>,
+    ) -> Result<()> {
         let d = self.drive(drive)?;
         let local = self.provider.local_status(&d, p)?;
         let item = self.db.item(drive, p)?;
@@ -348,7 +362,20 @@ impl Engine {
         self.provider.set_state(&d, p, LocalState::Downloaded)?;
         // A "hydrate" op queued for the same open is now done.
         self.db.cancel_ops(drive, "hydrate", p)?;
-        let details = by.map(|b| format!("Opened by {b}"));
+        let details = by.map(|b| {
+            let how = match explicit {
+                Some(true) => {
+                    ". Explicit request: Windows asked for the whole file, as it does when you open or copy a file."
+                }
+                Some(false) => ". Not an explicit request: the program read the file directly.",
+                None => "",
+            };
+            format!(
+                "Opened by {b}{how}
+{}",
+                crate::size_line(served.size)
+            )
+        });
         self.db.log_activity_with(
             Some(drive),
             Some(p),
@@ -571,7 +598,17 @@ impl Engine {
         match (item, local) {
             // ---------- not known yet ----------
             (None, LocalStatus::File(fp)) => match remote {
-                None => self.upload(d, p, fp, None).await,
+                None => {
+                    // A rename the OS reported only as two changes.
+                    if let Some(from) = self.unreported_rename_from(d, p, fp)? {
+                        self.note_unreported_rename(d, &from, p)?;
+                        return Ok(Outcome::Defer {
+                            ms: self.settings.debounce_ms.max(1),
+                            why: "renamed".into(),
+                        });
+                    }
+                    self.upload(d, p, fp, None).await
+                }
                 Some(r) if r.is_dir => Ok(self.unsyncable(d, p, "a folder in the cloud has the same name")?),
                 Some(r) => {
                     // Rule 9: created on both sides.
@@ -625,6 +662,13 @@ impl Engine {
                     }
                     // Deleted here: into the trash queue, nothing sent (§4.6).
                     (Some(r), _) => {
+                        // Unless it was renamed and the OS reported that
+                        // only as two changes: then it is moved in the
+                        // cloud, like any rename.
+                        if let Some(to) = self.unreported_rename_to(d, &it)? {
+                            self.note_unreported_rename(d, p, &to)?;
+                            return Ok(Outcome::Done);
+                        }
                         let mut it = it;
                         it.remote = Some(r.clone());
                         self.db.upsert_item(&it)?;
@@ -954,6 +998,80 @@ impl Engine {
         Ok(())
     }
 
+    /// A synced, downloaded file is gone. If a file that is not synced yet,
+    /// with exactly its size and modified time, is waiting to be looked at
+    /// in the same folder, the file was renamed to that name.
+    ///
+    /// Windows reports a rename as a rename only for a file it already
+    /// knows as a cloud file. One renamed while its first upload was still
+    /// running is reported as two changed paths; taken as a delete and a
+    /// new file, the cloud kept both names, the old one in Synclone's Trash
+    /// (found by CI on PR #18; D-046).
+    fn unreported_rename_to(&self, d: &Drive, gone: &Item) -> Result<Option<RelPath>> {
+        let Some(fp) = gone.local_base else { return Ok(None) };
+        if gone.is_dir || gone.local_state != LocalState::Downloaded || gone.synced.is_none() {
+            return Ok(None);
+        }
+        let parent = gone.path.parent();
+        let mut found: Vec<RelPath> = Vec::new();
+        for op in self.db.ops_for(d.id)? {
+            if op.kind != "reconcile"
+                || op.state == "failed"
+                || op.path == gone.path
+                || op.path.parent() != parent
+                || found.contains(&op.path)
+            {
+                continue;
+            }
+            let unsynced = match self.db.item(d.id, &op.path)? {
+                None => true,
+                Some(i) => i.synced.is_none() && i.remote.is_none(),
+            };
+            if unsynced && self.provider.local_status(d, &op.path)? == LocalStatus::File(fp) {
+                found.push(op.path);
+            }
+        }
+        // Two candidates: not known which; leave it a delete.
+        Ok(if found.len() == 1 { found.pop() } else { None })
+    }
+
+    /// The same seen from the new name: a file not synced yet at `p`, and
+    /// in its folder a synced, downloaded file of exactly this size and
+    /// modified time that is gone.
+    fn unreported_rename_from(&self, d: &Drive, p: &RelPath, fp: LocalFingerprint) -> Result<Option<RelPath>> {
+        let mut found = Vec::new();
+        for it in self.db.children(d.id, &p.parent().unwrap_or_default())? {
+            if it.path != *p
+                && !it.is_dir
+                && it.local_state == LocalState::Downloaded
+                && it.synced.is_some()
+                && it.local_base == Some(fp)
+                && self.provider.local_status(d, &it.path)? == LocalStatus::Absent
+            {
+                found.push(it.path);
+            }
+        }
+        Ok(if found.len() == 1 { found.pop() } else { None })
+    }
+
+    /// Queue the rename `from` to `to` as if the OS had reported it, once.
+    fn note_unreported_rename(&self, d: &Drive, from: &RelPath, to: &RelPath) -> Result<()> {
+        let queued = self.db.ops_for(d.id)?.iter().any(|o| {
+            o.kind == "move"
+                && o.state != "failed"
+                && o.payload.get("from").and_then(|f| f.as_str()) == Some(from.as_str())
+        });
+        if !queued {
+            tracing::info!("{from} is gone and {to} is the same file: a rename");
+            self.handle_event(crate::provider::ProviderEvent::LocalRenamed {
+                drive: d.id,
+                from: from.clone(),
+                to: to.clone(),
+            })?;
+        }
+        Ok(())
+    }
+
     fn defer(&self, why: &str) -> Outcome {
         Outcome::Defer {
             ms: self.settings.open_retry_ms,
@@ -1142,8 +1260,14 @@ impl Engine {
         it.dirty = after != LocalStatus::File(fp);
         self.db.upsert_item(&it)?;
         self.provider.set_state(d, p, LocalState::Downloaded)?;
-        self.db
-            .log_activity(Some(d.id), Some(p), "upload", &format!("Uploaded {p}"), false);
+        self.db.log_activity_with(
+            Some(d.id),
+            Some(p),
+            "upload",
+            &format!("Uploaded {p}"),
+            Some(&crate::size_line(fp.size)),
+            false,
+        );
         if it.dirty {
             self.enqueue_reconcile(d.id, p, self.settings.debounce_ms)?;
         }
@@ -1218,8 +1342,14 @@ impl Engine {
             it.local_state = LocalState::Downloaded;
             it.dirty = false;
             self.db.upsert_item(&it)?;
-            self.db
-                .log_activity(Some(d.id), Some(p), "download", &format!("Downloaded {p}"), false);
+            self.db.log_activity_with(
+                Some(d.id),
+                Some(p),
+                "download",
+                &format!("Downloaded {p}"),
+                Some(&crate::size_line(fp.size)),
+                false,
+            );
             Ok(Outcome::Done)
         }
         .await;
@@ -1578,6 +1708,15 @@ impl Engine {
             self.db.delete_subtree(d.id, from)?;
             return self.reconcile(d, to, Want::Sync).await;
         }
+        // The cloud's copy, looked at a moment ago, is still the version
+        // last synced: then what the rename does to its record (services
+        // stamp a renamed file with the rename's time; Drime does) is this
+        // rename's doing and not a new version (N4 of the 6 Dec retest:
+        // "Renamed big.jpg to big2.jpg", then "Downloaded big2.jpg").
+        let unchanged_before = match (&r, &it.synced) {
+            (Some(r), Some(s)) => !it.is_dir && self.rules(d).same(s, r),
+            _ => false,
+        };
         if it.is_dir {
             self.cloud(d).movedir(from, to).await?;
         } else {
@@ -1590,6 +1729,15 @@ impl Engine {
         // Remote metadata at the new path (IDs usually survive a move).
         if let Some(nr) = self.stat_remote(d, to).await? {
             if let Some(mut moved) = self.db.item(d.id, to)? {
+                // Same size and, where there is one, the same hash as
+                // before the rename: the same content under its new name.
+                let same_content = unchanged_before
+                    && r.as_ref().is_some_and(|b| {
+                        b.size == nr.size && (b.hash.is_none() || nr.hash.is_none() || b.hash == nr.hash)
+                    });
+                if same_content && moved.synced.is_some() {
+                    moved.synced = Some(nr.clone());
+                }
                 moved.remote = Some(nr);
                 self.db.upsert_item(&moved)?;
             }

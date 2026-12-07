@@ -107,6 +107,84 @@ pub fn is_elevated() -> bool {
     }
 }
 
+/// A program stopped by [`stop_programs_in`], or one that could not be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stopped {
+    pub pid: u32,
+    pub exe: PathBuf,
+    /// It has exited (and let go of its program file).
+    pub gone: bool,
+}
+
+/// Stop every process whose program file is one of `names` in `dir`,
+/// whoever runs it, and wait up to `wait` for each to exit. Never this
+/// process. Returns what it found.
+///
+/// For the uninstaller (N6 of the 6 Dec retest): a copy installed for
+/// everyone was uninstalled from another account while a person's Synclone
+/// was running. Only the uninstalling person's own service was asked to
+/// stop; the other one and its rclone were still exiting when the program
+/// files were deleted, so `rclone.exe` and its folder stayed behind, and
+/// the database's `-shm` and `-wal` files with them.
+pub fn stop_programs_in(dir: &Path, names: &[&str], wait: std::time::Duration) -> Vec<Stopped> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+    let key = |p: &Path| {
+        let s = p.to_string_lossy().to_lowercase();
+        s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+    };
+    let wanted: Vec<String> = names.iter().map(|n| key(&dir.join(n))).collect();
+    let mut pids = vec![0u32; 16384];
+    let mut bytes = 0u32;
+    if unsafe { EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut bytes) }.is_err() {
+        return Vec::new();
+    }
+    pids.truncate(bytes as usize / 4);
+    let me = std::process::id();
+    let mut found = Vec::new();
+    for pid in pids {
+        if pid == 0 || pid == me {
+            continue;
+        }
+        let Ok(q) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+            continue;
+        };
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let named = unsafe { QueryFullProcessImageNameW(q, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) };
+        let _ = unsafe { CloseHandle(q) };
+        if named.is_err() {
+            continue;
+        }
+        let exe = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        if !wanted.contains(&key(&exe)) {
+            continue;
+        }
+        let mut gone = false;
+        match unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) } {
+            Ok(h) => {
+                // An error here is usually "it has exited already".
+                let _ = unsafe { TerminateProcess(h, 1) };
+                gone = unsafe { WaitForSingleObject(h, wait.as_millis() as u32) } == WAIT_OBJECT_0;
+                let _ = unsafe { CloseHandle(h) };
+            }
+            Err(e) => tracing::warn!("uninstall: cannot stop {} (process {pid}): {e}", exe.display()),
+        }
+        tracing::info!(
+            "uninstall: stopped {} (process {pid}); it has {}",
+            exe.display(),
+            if gone { "exited" } else { "not exited" }
+        );
+        found.push(Stopped { pid, exe, gone });
+    }
+    found
+}
+
 /// Release the current user's Synclone folder for `account`: the folder
 /// Windows has registered for them, wherever it is. With nothing
 /// registered, nothing is touched and `None` is returned. Call with

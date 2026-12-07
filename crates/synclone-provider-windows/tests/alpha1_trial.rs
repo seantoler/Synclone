@@ -433,10 +433,41 @@ async fn a_deleted_conflict_copy_does_not_come_back() {
             .filter(|n| n.contains("(conflict - "))
             .collect()
     };
-    wait_for("conflict copy made and uploaded", 20, || {
-        copies(&h.local("")).len() == 1 && copies(&h.cloud).len() == 1
-    })
-    .await;
+    // The same wait as `wait_for`, saying what Synclone was doing if it
+    // runs out (it did once in CI on PR #18, with nothing to go by).
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !(copies(&h.local("")).len() == 1 && copies(&h.cloud).len() == 1) {
+        if std::time::Instant::now() > until {
+            panic!(
+                "timed out waiting for: conflict copy made and uploaded
+here: {:?}
+in the cloud: {:?}
+steps: {:?}
+Recent activity: {:?}",
+                copies(&h.local("")),
+                copies(&h.cloud),
+                h.eng
+                    .db
+                    .ops(None)
+                    .unwrap()
+                    .iter()
+                    .map(|o| format!(
+                        "{} {} {} tries={} {:?}",
+                        o.kind, o.path, o.state, o.attempts, o.last_error
+                    ))
+                    .collect::<Vec<_>>(),
+                h.eng
+                    .db
+                    .activity(100)
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .map(|a| a.message.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let copy = copies(&h.local("")).remove(0);
     ps(&format!("Remove-Item -LiteralPath {}", q(&h.local(&copy))));
     tokio::time::sleep(Duration::from_secs(6)).await;

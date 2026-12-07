@@ -27,7 +27,8 @@ async function load() {
   replaceKeepingOpen(
     $('list'),
     list.map((a) => {
-      const line = `${when(a.at)} — ${a.message}`;
+      // `line` names the cloud drive (N7); `message` is the bare text.
+      const line = `${when(a.at)} — ${a.line || a.message}`;
       if (a.is_error) {
         const detail = [a.path ? `File: ${a.path}` : '', `What: ${a.kind}`, a.message, a.details || ''].filter(Boolean).join('\n');
         return el('details', { 'data-key': a.id }, el('summary', { class: 'error', text: line }), el('pre', { class: 'muted', text: detail }));

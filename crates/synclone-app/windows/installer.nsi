@@ -154,6 +154,64 @@ Var SyncloneExistingMode
 ; Functions built on top of the macros above
 !include "shortcuts.nsh"
 
+; Synclone: close the running app without asking, in place of Tauri's
+; CheckIfAppIsRunning and its message "Synclone is running! Click OK to
+; kill it" (N1 of the 6 Dec retest; D-046). The person has pressed Install
+; or Uninstall already. Windows' Restart Manager asks the app to close,
+; as it does at shutdown, and only then ends it; nothing is lost, the sync
+; state is kept in a database that survives being stopped at any moment.
+!macro SyncloneCloseApp executablePath
+  DetailPrint "Closing ${PRODUCTNAME}."
+  !insertmacro RestartManager_StartSession $RestartManagerSession
+  ${If} $RestartManagerSession != ""
+    ; `RestartManager_RegisterFile` writes its result to `$0`
+    !insertmacro RestartManager_RegisterFile $RestartManagerSession "${executablePath}"
+    ${If} $0 = 0
+      System::Call 'RSTRTMGR::RmGetList(p $RestartManagerSession, *i .r1, *i .r2, p 0, *i .r3) i .r0'
+      ; ERROR_MORE_DATA: it is running. `$3` holds why it could not be closed, if so.
+      ${If} $0 = ${ERROR_MORE_DATA}
+        IntOp $0 $3 & ${RmRebootReasonPermissionDenied}
+        ${If} $0 = 0
+          System::Call 'RSTRTMGR::RmShutdown(p $RestartManagerSession, i ${RmForceShutdown}, p 0) i .r0'
+        ${EndIf}
+        ${If} $0 <> 0
+          !insertmacro RestartManager_EndSession $RestartManagerSession
+          ${If} ${Silent}
+            !insertmacro WriteErrorToConsole "${PRODUCTNAME} is still open and could not be closed.$\n"
+            Abort
+          ${EndIf}
+          Abort "${PRODUCTNAME} is still open and could not be closed. Choose Quit from its icon next to the clock, then try again."
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    !insertmacro RestartManager_EndSession $RestartManagerSession
+  ${EndIf}
+!macroend
+
+; Synclone: wait until a program file is no longer in use (up to 15
+; seconds). rclone ends a moment after the app that started it, and a file
+; deleted or replaced before then stays behind: an uninstall left
+; rclone.exe and its folder in Program Files (N6 of the 6 Dec retest).
+!macro SyncloneWaitUntilFree file
+  Push $R8
+  Push $R9
+  StrCpy $R8 0
+  ${DoWhile} ${FileExists} "${file}"
+    ClearErrors
+    FileOpen $R9 "${file}" a
+    ${IfNot} ${Errors}
+      FileClose $R9
+      ${ExitDo}
+    ${EndIf}
+    IntOp $R8 $R8 + 1
+    ${IfThen} $R8 > 60 ${|} ${ExitDo} ${|}
+    Sleep 250
+  ${Loop}
+  ClearErrors
+  Pop $R9
+  Pop $R8
+!macroend
+
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
 OutFile "${OUTFILE}"
@@ -396,11 +454,24 @@ Page custom PageReinstall PageLeaveReinstall
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+; Synclone: no "Create desktop shortcut" box when installing over a copy (N2).
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW SyncloneFinishShow
 ; Allow hooks to `!undef` or redefine the finish page defines above
 !ifmacrodef NSIS_HOOK_PREFINISHPAGE
   !insertmacro NSIS_HOOK_PREFINISHPAGE
 !endif
 !insertmacro MUI_PAGE_FINISH
+
+; Synclone: installing over a copy is not the moment to offer a desktop
+; shortcut again: the person chose the first time, and a shortcut they
+; have stays as it is (N2 of the 6 Dec retest). The box is unticked and
+; hidden; a new install shows it as before.
+Function SyncloneFinishShow
+  ${If} $SyncloneExistingMode != ""
+    SendMessage $mui.FinishPage.ShowReadme ${BM_SETCHECK} ${BST_UNCHECKED} 0
+    ShowWindow $mui.FinishPage.ShowReadme ${SW_HIDE}
+  ${EndIf}
+FunctionEnd
 
 Function RunMainBinary
   nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
@@ -531,7 +602,11 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ; Synclone: closed without asking (N1), and rclone has ended before its
+  ; file is replaced.
+  !insertmacro SyncloneCloseApp "$INSTDIR\${MAINBINARYNAME}.exe"
+  !insertmacro SyncloneWaitUntilFree "$INSTDIR\${MAINBINARYNAME}.exe"
+  !insertmacro SyncloneWaitUntilFree "$INSTDIR\rclone.exe"
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
@@ -685,7 +760,13 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ; Synclone: closed without asking (N1). `Synclone.exe --uninstall` (the
+  ; hook above) has stopped the service and rclone for everyone already;
+  ; an update does not run it. Either way nothing is deleted while it is
+  ; still in use (N6).
+  !insertmacro SyncloneCloseApp "$INSTDIR\${MAINBINARYNAME}.exe"
+  !insertmacro SyncloneWaitUntilFree "$INSTDIR\${MAINBINARYNAME}.exe"
+  !insertmacro SyncloneWaitUntilFree "$INSTDIR\rclone.exe"
 
   ; Delete the app directory and its content from disk
   ; Copy main executable

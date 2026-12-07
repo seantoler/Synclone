@@ -51,6 +51,11 @@ pub enum ProviderEvent {
         /// The program that opened it, as Windows reported it (finding 7
         /// of the 4 Dec retest), for the log and Recent activity.
         by: Option<String>,
+        /// Whether Windows asked for the whole file by name, as Explorer
+        /// does when a person opens or copies it (true), or a program just
+        /// read it (false). `None` where the OS does not say. Shown under
+        /// the entry in Recent activity (F3 of the 6 Dec retest).
+        explicit: Option<bool>,
     },
     /// "Save to device" / "Always keep on this device".
     PinRequested {

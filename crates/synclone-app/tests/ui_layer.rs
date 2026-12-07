@@ -681,3 +681,151 @@ async fn the_synclone_folder_is_chosen_on_first_run_only() {
     assert!(format!("{err:#}").contains("only before the first cloud"), "{err:#}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// N7 of the 6 Dec retest: "Downloaded Deck Photos/PXL_....jpg" could be
+/// either drive, since both have a Deck Photos folder. Every line the
+/// Recent activity window shows names its cloud drive; the file's size is
+/// under the entry, not in the line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recent_activity_lines_name_their_cloud_drive() {
+    let d = daemon().await;
+    let c = &d.client;
+    let mut folders = Vec::new();
+    for name in ["OneDrive_test", "Drime_test"] {
+        let cloud = d.cloud().join(name);
+        std::fs::create_dir_all(cloud.join("Deck Photos")).unwrap();
+        let added = c
+            .add_drive(
+                json!({"type": "alias", "name": name, "params": {"remote": cloud.display().to_string()}}),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        folders.push(std::path::PathBuf::from(added["folder"].as_str().unwrap()));
+    }
+    c.ui_call("sync", json!({})).await.unwrap();
+    for f in &folders {
+        std::fs::create_dir_all(f.join("Deck Photos")).unwrap();
+        std::fs::write(f.join("Deck Photos").join("photo.jpg"), vec![1u8; 2048]).unwrap();
+    }
+    let lines = || async {
+        c.ui_call("activity", json!({"limit": 200}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    wait_for("both uploads in Recent activity", 40, || async {
+        let l = lines().await;
+        ["OneDrive_test", "Drime_test"].iter().all(|n| {
+            l.iter()
+                .any(|a| a["line"] == format!("{n}: Uploaded Deck Photos/photo.jpg"))
+        })
+    })
+    .await;
+    for a in lines().await {
+        let line = a["line"].as_str().unwrap();
+        if let Some(drive) = a["drive"].as_str() {
+            assert!(line.contains(drive), "{line:?} does not name {drive}");
+            assert_eq!(line.matches(drive).count(), 1, "{line:?} names it twice");
+        }
+        assert!(!line.contains("bytes") && !line.contains(" KB"), "a size in {line:?}");
+        if a["message"] == "Uploaded Deck Photos/photo.jpg" {
+            assert_eq!(a["details"], "Size: 2.00 KB (2,048 bytes)");
+        }
+    }
+}
+
+/// N6 and N5 of the 6 Dec retest. A copy for everyone was uninstalled from
+/// another account while a person's Synclone was running: `rclone.exe`
+/// stayed in Program Files, and `state.db-shm` and `state.db-wal` in that
+/// person's data folder, because both programs were still running when
+/// the files were deleted. And after an uninstall that deletes the
+/// settings, an empty data folder stayed.
+///
+/// Here a program runs from the install folder, as the other person's
+/// rclone did, and holds a file of the data folder open. With the box
+/// ticked the uninstall stops it, waits until it has exited, and leaves
+/// neither the files nor the empty folder.
+#[cfg(windows)]
+#[test]
+fn uninstall_stops_what_runs_from_the_install_folder_and_leaves_no_empty_data_folder() {
+    use std::process::{Command, Stdio};
+    let tmp = tempfile::tempdir().unwrap();
+    let install = tmp.path().join("Program Files").join("Synclone");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&install).unwrap();
+    std::fs::create_dir_all(state.join("logs")).unwrap();
+    std::fs::write(state.join("state.db"), b"db").unwrap();
+    std::fs::write(state.join("logs").join("daemon.log"), b"log").unwrap();
+    std::fs::write(tmp.path().join("rclone.conf"), "[x]\ntype = alias\n").unwrap();
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    std::fs::copy(
+        std::path::Path::new(&sys).join(r"System32\cmd.exe"),
+        install.join("rclone.exe"),
+    )
+    .unwrap();
+    // Waits for ever on its input, with state.db-wal open for writing.
+    let mut left_running = Command::new(install.join("rclone.exe"))
+        .args(["/d", "/c", "pause"])
+        .stdin(Stdio::piped())
+        .stdout(std::fs::File::create(state.join("state.db-wal")).unwrap())
+        .spawn()
+        .unwrap();
+    let uninstall = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_Synclone"))
+            .arg("--uninstall")
+            .args(extra)
+            .env(
+                "SYNCLONE_SOCKET",
+                format!(r"\.\pipe\synclone-app-n6-{}", std::process::id()),
+            )
+            .env("SYNCLONE_STATE_DIR", &state)
+            .env("SYNCLONE_ROOT", tmp.path().join("root"))
+            .env("SYNCLONE_RCLONE_CONFIG", tmp.path().join("rclone.conf"))
+            .env("RCLONE_CONFIG", tmp.path().join("rclone.conf"))
+            .env("SYNCLONE_PROVIDER", "stub")
+            .env("SYNCLONE_SYNC_ROOT_ACCOUNT", format!("test-{}-n6", std::process::id()))
+            .env("SYNCLONE_UNINSTALL_PROGRAM_DIR", &install)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    let log = uninstall(&["--delete-data"]);
+    let exited = left_running.try_wait().unwrap().is_some();
+    if !exited {
+        let _ = left_running.kill();
+    }
+    let _ = left_running.wait();
+    assert!(exited, "the program in the install folder was left running: {log}");
+    std::fs::remove_file(install.join("rclone.exe")).expect("its file can be deleted");
+    std::fs::remove_dir(&install).expect("and the install folder");
+    assert!(
+        !state.exists(),
+        "the data folder is gone, not left empty: {:?}\n{log}",
+        std::fs::read_dir(&state).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+    );
+    assert!(tmp.path().join("rclone.conf").exists(), "sign-ins kept");
+
+    // With something recovered in it, the folder stays, with only that.
+    std::fs::create_dir_all(state.join("Recovered")).unwrap();
+    std::fs::write(state.join("Recovered").join("kept.txt"), b"recovered").unwrap();
+    std::fs::write(state.join("state.db"), b"db").unwrap();
+    uninstall(&["--delete-data"]);
+    let left: Vec<_> = std::fs::read_dir(&state)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(left, ["Recovered"]);
+    assert_eq!(
+        std::fs::read(state.join("Recovered").join("kept.txt")).unwrap(),
+        b"recovered"
+    );
+    // An empty Recovered folder is nothing to keep.
+    std::fs::remove_file(state.join("Recovered").join("kept.txt")).unwrap();
+    uninstall(&["--delete-data"]);
+    assert!(!state.exists());
+}

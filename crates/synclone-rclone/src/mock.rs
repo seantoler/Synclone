@@ -83,7 +83,10 @@ pub struct MockRclone {
     pub version: String,
     /// Behave like Drime as measured on 2026-11-29 (D-037): no hashes, no
     /// kept modification times (each upload is stamped with the server's
-    /// time, to the second).
+    /// time, to the second). And as seen in the 6 Dec retest's database
+    /// (D-046): a file whose content is replaced gets a new ID, a rename
+    /// keeps the ID and stamps the rename's time, and the remote's type
+    /// is `drime`.
     pub like_drime: bool,
 }
 
@@ -158,11 +161,13 @@ impl MockRclone {
         self
     }
 
-    /// Add a remote of type `memory` to the mock config.
+    /// Add a remote of type `memory` (`drime` in Drime mode) to the mock
+    /// config.
     pub fn add_remote(&self, name: &str) {
         let mut g = self.inner.lock().unwrap();
         let mut m = Map::new();
-        m.insert("type".into(), Value::String("memory".into()));
+        let kind = if self.like_drime { "drime" } else { "memory" };
+        m.insert("type".into(), Value::String(kind.into()));
         g.config.insert(name.to_string(), m);
         g.stores.entry(format!("{name}:")).or_default();
     }
@@ -188,17 +193,23 @@ impl MockRclone {
     pub fn put(&self, fs: &str, path: &str, data: &[u8]) {
         let mut g = self.inner.lock().unwrap();
         let now = Self::now(&g);
-        Self::put_locked(&mut g, fs, path, data, now);
+        Self::put_locked(&mut g, fs, path, data, now, self.like_drime);
     }
 
     pub fn put_with_time(&self, fs: &str, path: &str, data: &[u8], t: DateTime<Utc>) {
         let mut g = self.inner.lock().unwrap();
-        Self::put_locked(&mut g, fs, path, data, t);
+        Self::put_locked(&mut g, fs, path, data, t, self.like_drime);
     }
 
-    fn put_locked(g: &mut Inner, fs: &str, path: &str, data: &[u8], t: DateTime<Utc>) {
+    /// `new_id_on_replace`: writing over a file makes a new object (Drime).
+    fn put_locked(g: &mut Inner, fs: &str, path: &str, data: &[u8], t: DateTime<Utc>, new_id_on_replace: bool) {
         let path = path.trim_matches('/').to_string();
-        let existing_id = g.stores.get(fs).and_then(|s| s.files.get(&path)).map(|o| o.id.clone());
+        let existing_id = g
+            .stores
+            .get(fs)
+            .and_then(|s| s.files.get(&path))
+            .map(|o| o.id.clone())
+            .filter(|_| !new_id_on_replace);
         let id = existing_id.unwrap_or_else(|| Self::new_id(g));
         // Make parent directories explicit, with IDs.
         let mut dir = parent_of(&path).to_string();
@@ -233,7 +244,7 @@ impl MockRclone {
     pub fn restore_with_id(&self, fs: &str, path: &str, data: &[u8], id: &str) {
         let mut g = self.inner.lock().unwrap();
         let t = Utc::now();
-        Self::put_locked(&mut g, fs, path, data, t);
+        Self::put_locked(&mut g, fs, path, data, t, false);
         if let Some(o) = g
             .stores
             .get_mut(fs)
@@ -598,7 +609,7 @@ impl MockRclone {
         } else {
             self.store_for(fs)?;
             let mut g = self.inner.lock().unwrap();
-            Self::put_locked(&mut g, fs, remote, data, t);
+            Self::put_locked(&mut g, fs, remote, data, t, self.like_drime);
             Ok(())
         }
     }
@@ -1055,6 +1066,18 @@ impl RcloneApi for MockRclone {
             }
             let mut g = self.inner.lock().unwrap();
             Self::rename_locked(&mut g, src_fs, src_remote, dst_remote);
+            if self.like_drime {
+                // The server stamps the rename's time; the ID stays.
+                let now = Self::now(&g);
+                let now = DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now);
+                if let Some(o) = g
+                    .stores
+                    .get_mut(src_fs)
+                    .and_then(|s| s.files.get_mut(dst_remote.trim_matches('/')))
+                {
+                    o.mod_time = now;
+                }
+            }
             return Ok(());
         }
         let (data, t) = self.read_any(src_fs, src_remote, "operations/movefile")?;

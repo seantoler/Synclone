@@ -1022,6 +1022,7 @@ impl Provider for WindowsProvider {
                         if keep_pinned {
                             self.inner.set_pin(&full, PinState::Pinned)?;
                         }
+                        win::notify_shell(&full);
                         return Ok(fp);
                     }
                     Err(e) => return Err(anyhow!(e).context(format!("replacing {path}"))),
@@ -1043,6 +1044,11 @@ impl Provider for WindowsProvider {
         if keep_pinned {
             self.inner.set_pin(&full, PinState::Pinned)?;
         }
+        // The file is in sync again. Windows tells Explorer when it writes
+        // content, which for an empty file it never does: a renamed empty
+        // file kept its sync arrows until the folder was refreshed (N4 of
+        // the 6 Dec retest, q1b.txt).
+        win::notify_shell(&full);
         let m = std::fs::symlink_metadata(&full)?;
         Ok(paths::fingerprint(&m))
     }
@@ -1121,12 +1127,23 @@ impl Provider for WindowsProvider {
         let Ok(meta) = std::fs::symlink_metadata(&full) else {
             return Ok(());
         };
-        if meta.is_dir() || in_sync(&full) != Some(false) {
-            // Already shown in sync, or not a placeholder: a file with content
-            // that is not one yet becomes one through set_state(Downloaded).
+        if meta.is_dir() {
             return Ok(());
         }
         let attr = win::Attr(std::os::windows::fs::MetadataExt::file_attributes(&meta));
+        if !attr.reparse() {
+            // An ordinary file, not a cloud file to Windows yet, which the
+            // engine found in sync: a file renamed while its first upload
+            // ran ends up so (the cloud file is renamed, this one never
+            // went through an upload of its own) and kept its sync arrows
+            // (found by CI on PR #18). Make it one, as after an upload;
+            // that checks that it is still the version on record.
+            return self.set_state(drive, path, LocalState::Downloaded);
+        }
+        if in_sync(&full) != Some(false) {
+            // Already shown in sync.
+            return Ok(());
+        }
         if !attr.dehydrated() {
             // Content on disk: only the version the engine recorded counts.
             let fp = paths::fingerprint(&meta);
