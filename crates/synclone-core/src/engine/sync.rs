@@ -598,7 +598,17 @@ impl Engine {
         match (item, local) {
             // ---------- not known yet ----------
             (None, LocalStatus::File(fp)) => match remote {
-                None => self.upload(d, p, fp, None).await,
+                None => {
+                    // A rename the OS reported only as two changes.
+                    if let Some(from) = self.unreported_rename_from(d, p, fp)? {
+                        self.note_unreported_rename(d, &from, p)?;
+                        return Ok(Outcome::Defer {
+                            ms: self.settings.debounce_ms.max(1),
+                            why: "renamed".into(),
+                        });
+                    }
+                    self.upload(d, p, fp, None).await
+                }
                 Some(r) if r.is_dir => Ok(self.unsyncable(d, p, "a folder in the cloud has the same name")?),
                 Some(r) => {
                     // Rule 9: created on both sides.
@@ -652,6 +662,13 @@ impl Engine {
                     }
                     // Deleted here: into the trash queue, nothing sent (§4.6).
                     (Some(r), _) => {
+                        // Unless it was renamed and the OS reported that
+                        // only as two changes: then it is moved in the
+                        // cloud, like any rename.
+                        if let Some(to) = self.unreported_rename_to(d, &it)? {
+                            self.note_unreported_rename(d, p, &to)?;
+                            return Ok(Outcome::Done);
+                        }
                         let mut it = it;
                         it.remote = Some(r.clone());
                         self.db.upsert_item(&it)?;
@@ -977,6 +994,80 @@ impl Engine {
             if self.db.item(d.id, &child)?.is_none() {
                 self.enqueue_reconcile(d.id, &child, 0)?;
             }
+        }
+        Ok(())
+    }
+
+    /// A synced, downloaded file is gone. If a file that is not synced yet,
+    /// with exactly its size and modified time, is waiting to be looked at
+    /// in the same folder, the file was renamed to that name.
+    ///
+    /// Windows reports a rename as a rename only for a file it already
+    /// knows as a cloud file. One renamed while its first upload was still
+    /// running is reported as two changed paths; taken as a delete and a
+    /// new file, the cloud kept both names, the old one in Synclone's Trash
+    /// (found by CI on PR #18; D-046).
+    fn unreported_rename_to(&self, d: &Drive, gone: &Item) -> Result<Option<RelPath>> {
+        let Some(fp) = gone.local_base else { return Ok(None) };
+        if gone.is_dir || gone.local_state != LocalState::Downloaded || gone.synced.is_none() {
+            return Ok(None);
+        }
+        let parent = gone.path.parent();
+        let mut found: Vec<RelPath> = Vec::new();
+        for op in self.db.ops_for(d.id)? {
+            if op.kind != "reconcile"
+                || op.state == "failed"
+                || op.path == gone.path
+                || op.path.parent() != parent
+                || found.contains(&op.path)
+            {
+                continue;
+            }
+            let unsynced = match self.db.item(d.id, &op.path)? {
+                None => true,
+                Some(i) => i.synced.is_none() && i.remote.is_none(),
+            };
+            if unsynced && self.provider.local_status(d, &op.path)? == LocalStatus::File(fp) {
+                found.push(op.path);
+            }
+        }
+        // Two candidates: not known which; leave it a delete.
+        Ok(if found.len() == 1 { found.pop() } else { None })
+    }
+
+    /// The same seen from the new name: a file not synced yet at `p`, and
+    /// in its folder a synced, downloaded file of exactly this size and
+    /// modified time that is gone.
+    fn unreported_rename_from(&self, d: &Drive, p: &RelPath, fp: LocalFingerprint) -> Result<Option<RelPath>> {
+        let mut found = Vec::new();
+        for it in self.db.children(d.id, &p.parent().unwrap_or_default())? {
+            if it.path != *p
+                && !it.is_dir
+                && it.local_state == LocalState::Downloaded
+                && it.synced.is_some()
+                && it.local_base == Some(fp)
+                && self.provider.local_status(d, &it.path)? == LocalStatus::Absent
+            {
+                found.push(it.path);
+            }
+        }
+        Ok(if found.len() == 1 { found.pop() } else { None })
+    }
+
+    /// Queue the rename `from` to `to` as if the OS had reported it, once.
+    fn note_unreported_rename(&self, d: &Drive, from: &RelPath, to: &RelPath) -> Result<()> {
+        let queued = self.db.ops_for(d.id)?.iter().any(|o| {
+            o.kind == "move"
+                && o.state != "failed"
+                && o.payload.get("from").and_then(|f| f.as_str()) == Some(from.as_str())
+        });
+        if !queued {
+            tracing::info!("{from} is gone and {to} is the same file: a rename");
+            self.handle_event(crate::provider::ProviderEvent::LocalRenamed {
+                drive: d.id,
+                from: from.clone(),
+                to: to.clone(),
+            })?;
         }
         Ok(())
     }

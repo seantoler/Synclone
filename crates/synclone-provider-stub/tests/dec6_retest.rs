@@ -263,3 +263,102 @@ async fn sizes_are_in_the_details_of_an_activity_entry_not_in_its_line() {
         assert_eq!(a.details.as_deref(), Some(size), "{line}");
     }
 }
+
+/// Found by CI on PR #18 (and once on PR #17, then unexplained): a file
+/// renamed while its first upload was still running ended up in the cloud
+/// under both names, the old one in Synclone's Trash: "Uploaded New Text
+/// Document.txt", "New Text Document.txt moved to Synclone's trash",
+/// "Uploaded renamed 3.txt". Windows reports a rename as a rename only
+/// for a file it already knows as a cloud file; until the first upload is
+/// done it just reports both names as changed. The engine then found the
+/// uploaded file gone (a delete) and a new file (an upload).
+///
+/// A synced file that is gone, with a file of exactly its size and time
+/// new in the same folder, was renamed: one file in the cloud, the same
+/// one, under the new name, and nothing in the Trash.
+#[tokio::test]
+async fn a_rename_reported_only_as_two_changes_is_still_a_rename() {
+    for order in [["old", "new"], ["new", "old"]] {
+        let h = harness().await;
+        h.write_local("docs/New Text Document.txt", b"typed at once");
+        h.write_local("docs/other.txt", b"something else");
+        h.sync().await;
+        let id = h.mock.id_of(FS, "docs/New Text Document.txt").unwrap();
+        h.mock.clear_calls();
+        std::fs::rename(h.local("docs/New Text Document.txt"), h.local("docs/renamed.txt")).unwrap();
+        for which in order {
+            let path = if which == "old" {
+                "docs/New Text Document.txt"
+            } else {
+                "docs/renamed.txt"
+            };
+            h.eng
+                .handle_event(ProviderEvent::LocalModified {
+                    drive: h.d.id,
+                    path: rp(path),
+                })
+                .unwrap();
+        }
+        h.eng.run_until_idle(true, 50).await.unwrap();
+        h.clock.advance(60_000);
+        h.sync().await;
+
+        assert!(
+            !h.mock.exists(FS, "docs/New Text Document.txt"),
+            "{order:?}: the old name is still in the cloud: {:?}",
+            lines(&h)
+        );
+        assert_eq!(
+            h.mock.id_of(FS, "docs/renamed.txt").as_deref(),
+            Some(id.as_str()),
+            "{order:?}: the same cloud file, renamed: {:?}",
+            lines(&h)
+        );
+        assert!(h.eng.db.trash(None).unwrap().is_empty(), "{order:?}: {:?}", lines(&h));
+        assert_eq!(
+            h.mock.count("operations/copyfile"),
+            0,
+            "{order:?}: nothing is uploaded again"
+        );
+        assert_eq!(h.read_local("docs/renamed.txt").unwrap(), b"typed at once");
+        let it = h.item("docs/renamed.txt").unwrap();
+        assert!(
+            it.local_state == LocalState::Downloaded && !it.dirty && it.synced.is_some(),
+            "{it:?}"
+        );
+        assert!(h.item("docs/New Text Document.txt").is_none());
+    }
+}
+
+/// The other side: a synced file deleted while a different file appears
+/// next to it is a delete and a new file, as before.
+#[tokio::test]
+async fn a_delete_next_to_a_new_file_is_still_a_delete() {
+    let h = harness().await;
+    h.write_local("docs/old.txt", b"typed at once");
+    h.sync().await;
+    std::fs::remove_file(h.local("docs/old.txt")).unwrap();
+    // The same size, written later: another file.
+    h.clock.advance(5_000);
+    h.write_local("docs/new.txt", b"typed later!!");
+    for path in ["docs/old.txt", "docs/new.txt"] {
+        h.eng
+            .handle_event(ProviderEvent::LocalModified {
+                drive: h.d.id,
+                path: rp(path),
+            })
+            .unwrap();
+    }
+    h.eng.run_until_idle(true, 50).await.unwrap();
+    let trash: Vec<String> = h
+        .eng
+        .db
+        .trash(None)
+        .unwrap()
+        .iter()
+        .map(|t| t.path.to_string())
+        .collect();
+    assert_eq!(trash, ["docs/old.txt"], "{:?}", lines(&h));
+    assert!(h.mock.exists(FS, "docs/old.txt"), "nothing is deleted in the cloud");
+    assert_eq!(h.remote("docs/new.txt").unwrap(), b"typed later!!");
+}

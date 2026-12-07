@@ -407,3 +407,73 @@ fn programs_running_from_the_install_folder_are_stopped_before_it_is_deleted() {
         let _ = c.wait();
     }
 }
+
+// ------------------------------------------------------------------
+// A rename Windows reports only as two changes (found by CI on PR #18)
+// ------------------------------------------------------------------
+
+/// `a_rename_or_delete_before_the_first_upload_is_not_an_error` failed in
+/// CI with the old name still in the cloud and in Synclone's Trash: the
+/// file had been renamed while its first upload ran, when it was not a
+/// cloud file to Windows yet, so no rename was reported, only two changed
+/// names. The engine tests (`a_rename_reported_only_as_two_changes_is_
+/// still_a_rename`) cover the decision; this covers what Explorer shows.
+///
+/// The same thing made on purpose: an uploaded file is copied to a new
+/// name with its modified time and the original is removed, which Windows
+/// never reports as a rename. One file in the cloud under the new name,
+/// nothing in the Trash, nothing uploaded again, and the new name shows
+/// the tick: it is an ordinary file until Synclone makes it a cloud file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rename_seen_as_gone_and_new_is_one_cloud_file_with_a_tick() {
+    require_cloud_files!();
+    let h = harness().await;
+    ps(&format!("Get-ChildItem -LiteralPath {} | Out-Null", q(&h.local(""))));
+    std::fs::write(h.base.join("typed.txt"), b"typed at once").unwrap();
+    ps(&format!(
+        "Copy-Item -LiteralPath {} -Destination {}",
+        q(&h.base.join("typed.txt")),
+        q(&h.local("New Text Document.txt"))
+    ));
+    wait_for("uploaded", 20, || h.cloud_file("New Text Document.txt").is_some()).await;
+    wait_icon("uploaded", &h.local("New Text Document.txt"), Icon::Tick, 15).await;
+    wait_for("nothing left to do", 20, || {
+        h.eng.db.ops_for(h.d.id).unwrap().is_empty()
+    })
+    .await;
+    let uploads = |h: &H| activity(h).iter().filter(|(m, _)| m.starts_with("Uploaded")).count();
+    assert_eq!(uploads(&h), 1);
+
+    // .NET's File.Copy keeps the modified time; no rename is reported.
+    ps(&format!(
+        "[IO.File]::Copy({0}, {1}); [IO.File]::Delete({0})",
+        q(&h.local("New Text Document.txt")),
+        q(&h.local("renamed.txt"))
+    ));
+    wait_for("the new name in the cloud", 30, || {
+        h.cloud_file("renamed.txt").is_some()
+    })
+    .await;
+    wait_for("nothing left to do", 30, || {
+        h.eng.db.ops_for(h.d.id).unwrap().is_empty()
+    })
+    .await;
+    let trash: Vec<String> = h
+        .eng
+        .db
+        .trash(None)
+        .unwrap()
+        .iter()
+        .map(|t| t.path.to_string())
+        .collect();
+    assert!(
+        h.cloud_file("New Text Document.txt").is_none(),
+        "the old name is still in the cloud (Synclone's Trash: {trash:?}): {:?}",
+        activity(&h)
+    );
+    assert!(trash.is_empty(), "{trash:?}: {:?}", activity(&h));
+    assert_eq!(uploads(&h), 1, "nothing is uploaded again: {:?}", activity(&h));
+    assert_eq!(h.cloud_file("renamed.txt").as_deref(), Some(&b"typed at once"[..]));
+    assert_eq!(std::fs::read(h.local("renamed.txt")).unwrap(), b"typed at once");
+    wait_icon("after the rename", &h.local("renamed.txt"), Icon::Tick, 15).await;
+}
