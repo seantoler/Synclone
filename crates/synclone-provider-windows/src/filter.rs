@@ -21,7 +21,7 @@ use synclone_core::*;
 
 use crate::paths::{self, Place};
 use crate::provider::{PinMark, SharedInner};
-use crate::requester::{background_reader, Requester};
+use crate::requester::{refusal, Requester};
 use crate::win;
 
 /// Bytes per transfer to Windows (a multiple of 4 KiB, as CfExecute needs).
@@ -117,7 +117,7 @@ impl Filter {
 
     /// After Windows filled a placeholder by itself, tell the engine once
     /// the file reads as hydrated.
-    fn report_hydrated(&self, path: PathBuf, d: DriveId, rel: RelPath, by: Option<String>) {
+    fn report_hydrated(&self, path: PathBuf, d: DriveId, rel: RelPath, by: Option<String>, explicit: bool) {
         let inner = self.inner.clone();
         std::thread::spawn(move || {
             let until = Instant::now() + Duration::from_secs(10);
@@ -132,6 +132,7 @@ impl Filter {
                     size: fp.size,
                     mtime_ns: fp.mtime_ns,
                     by,
+                    explicit: Some(explicit),
                 });
             }
         });
@@ -212,19 +213,21 @@ impl SyncFilter for Filter {
         // and refused if it comes from a program reading in the background.
         let who = req.process().map(|p| Requester::from_process(&p));
         let by = who.as_ref().map(Requester::describe);
+        let explicit = info.explicit_hydration();
         if staged.is_none() {
             let by_text = by.clone().unwrap_or_else(|| "an unknown program".into());
             if let Some(why) = who
                 .as_ref()
                 .filter(|w| w.pid != std::process::id())
-                .and_then(background_reader)
+                .and_then(|w| refusal(w, explicit))
             {
                 tracing::info!(
                     "not downloading {}: requested by {by_text}, {why}, not by someone opening it",
                     path.display()
                 );
                 if let Some((d, rel)) = self.inner.locate(&path) {
-                    self.inner.note_refused(&d, &rel, &why, &by_text);
+                    let how = if explicit { "" } else { " (not an explicit request)" };
+                    self.inner.note_refused(&d, &rel, &why, &format!("{by_text}{how}"));
                 }
                 return Err(CloudErrorKind::AccessDenied);
             }
@@ -237,7 +240,7 @@ impl SyncFilter for Filter {
                 "downloading {} ({size} bytes): requested by {by_text} (priority {}, {}bytes {}..{})",
                 path.display(),
                 req.priority_hint(),
-                if info.explicit_hydration() { "explicit, " } else { "" },
+                if explicit { "explicit, " } else { "" },
                 range.start,
                 range.end
             );
@@ -254,7 +257,7 @@ impl SyncFilter for Filter {
         match r {
             Ok(()) => {
                 if let (None, Some((d, rel))) = (staged, located) {
-                    self.report_hydrated(path, d.id, rel, by);
+                    self.report_hydrated(path, d.id, rel, by, explicit);
                 }
                 Ok(())
             }

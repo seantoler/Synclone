@@ -1022,6 +1022,7 @@ impl Provider for WindowsProvider {
                         if keep_pinned {
                             self.inner.set_pin(&full, PinState::Pinned)?;
                         }
+                        win::notify_shell(&full);
                         return Ok(fp);
                     }
                     Err(e) => return Err(anyhow!(e).context(format!("replacing {path}"))),
@@ -1043,6 +1044,11 @@ impl Provider for WindowsProvider {
         if keep_pinned {
             self.inner.set_pin(&full, PinState::Pinned)?;
         }
+        // The file is in sync again. Windows tells Explorer when it writes
+        // content, which for an empty file it never does: a renamed empty
+        // file kept its sync arrows until the folder was refreshed (N4 of
+        // the 6 Dec retest, q1b.txt).
+        win::notify_shell(&full);
         let m = std::fs::symlink_metadata(&full)?;
         Ok(paths::fingerprint(&m))
     }

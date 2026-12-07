@@ -112,6 +112,32 @@ pub fn background_reader(r: &Requester) -> Option<String> {
     None
 }
 
+/// Programs a person uses that also read files by themselves. File
+/// Explorer asks for the whole file by name ("explicit") when a person
+/// opens a file, copies it, moves it or drags it out; that was measured
+/// (D-046). What it reads without that flag is for its own display: the
+/// picture it shows for the most recent file on its Home page downloaded
+/// that file every time a window opened (F3 of the 6 Dec retest).
+const READS_FOR_DISPLAY: &[(&str, &str)] = &[("explorer.exe", "File Explorer, to show a preview,")];
+
+/// Why this request may not download a file, in plain words, or `None`
+/// when it is a person opening the file. `explicit`: Windows was asked for
+/// the whole file by name (`CfHydratePlaceholder`), not just read from.
+pub fn refusal(r: &Requester, explicit: bool) -> Option<String> {
+    if let Some(why) = background_reader(r) {
+        return Some(why);
+    }
+    if !explicit {
+        if let Some((_, what)) = READS_FOR_DISPLAY
+            .iter()
+            .find(|(exe, _)| r.exe.eq_ignore_ascii_case(exe))
+        {
+            return Some((*what).to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +172,25 @@ mod tests {
         ] {
             assert_eq!(background_reader(&req(exe, 1)), None, "{exe}");
         }
+    }
+
+    /// F3 of the 6 Dec retest, from the trial's log: "requested by
+    /// explorer.exe (process 24880) (priority 5, bytes 0..169287)" with no
+    /// "explicit" downloaded a picture each time Explorer's Home opened.
+    #[test]
+    fn explorer_downloads_only_when_it_asks_for_the_whole_file() {
+        let explorer = req("explorer.exe", 1);
+        assert!(refusal(&explorer, false).is_some(), "a read for its own display");
+        assert!(refusal(&req("Explorer.EXE", 1), false).is_some());
+        assert_eq!(refusal(&explorer, true), None, "open, copy, move, drag out");
+        // Other programs read as they always did.
+        for exe in ["notepad.exe", "Photos.exe", "powershell.exe"] {
+            assert_eq!(refusal(&req(exe, 1), false), None, "{exe}");
+            assert_eq!(refusal(&req(exe, 1), true), None, "{exe}");
+        }
+        // Background readers stay refused however they ask.
+        assert!(refusal(&req("SearchProtocolHost.exe", 1), true).is_some());
+        assert!(refusal(&req("anything.exe", 0), true).is_some());
     }
 
     #[test]

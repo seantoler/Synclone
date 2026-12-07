@@ -215,7 +215,14 @@ impl Engine {
                 size,
                 mtime_ns,
                 by,
-            } => self.on_hydrated(drive, &path, LocalFingerprint { size, mtime_ns }, by.as_deref())?,
+                explicit,
+            } => self.on_hydrated(
+                drive,
+                &path,
+                LocalFingerprint { size, mtime_ns },
+                by.as_deref(),
+                explicit,
+            )?,
             // A file that is never synced (desktop.ini, Thumbs.db): "Free
             // up space" or "Always keep" on its folder reached it too; it
             // goes back to showing no sync status.
@@ -322,7 +329,14 @@ impl Engine {
     /// is still exactly what the placeholder described, and that is the
     /// cloud version on record, it is now a downloaded copy of that version.
     /// Anything else is left to a normal reconcile, which re-derives it.
-    fn on_hydrated(&self, drive: DriveId, p: &RelPath, served: LocalFingerprint, by: Option<&str>) -> Result<()> {
+    fn on_hydrated(
+        &self,
+        drive: DriveId,
+        p: &RelPath,
+        served: LocalFingerprint,
+        by: Option<&str>,
+        explicit: Option<bool>,
+    ) -> Result<()> {
         let d = self.drive(drive)?;
         let local = self.provider.local_status(&d, p)?;
         let item = self.db.item(drive, p)?;
@@ -348,7 +362,16 @@ impl Engine {
         self.provider.set_state(&d, p, LocalState::Downloaded)?;
         // A "hydrate" op queued for the same open is now done.
         self.db.cancel_ops(drive, "hydrate", p)?;
-        let details = by.map(|b| format!("Opened by {b}"));
+        let details = by.map(|b| {
+            let how = match explicit {
+                Some(true) => {
+                    ". Explicit request: Windows asked for the whole file, as it does when you open or copy a file."
+                }
+                Some(false) => ". Not an explicit request: the program read the file directly.",
+                None => "",
+            };
+            format!("Opened by {b}{how}")
+        });
         self.db.log_activity_with(
             Some(drive),
             Some(p),

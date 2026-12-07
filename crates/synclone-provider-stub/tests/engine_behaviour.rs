@@ -636,6 +636,7 @@ async fn os_hydration_is_recorded_as_a_download() {
             size: fp.size,
             mtime_ns: fp.mtime_ns,
             by: None,
+            explicit: None,
         })
         .unwrap();
     h.eng.run_until_idle(true, 20).await.unwrap();
@@ -674,6 +675,7 @@ async fn os_hydration_with_a_different_file_is_reconciled_normally() {
             size: 2,
             mtime_ns: 1,
             by: None,
+            explicit: None,
         })
         .unwrap();
     h.eng.run_until_idle(true, 20).await.unwrap();
