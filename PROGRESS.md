@@ -30,6 +30,8 @@ Seen in CI on the last commits (2026-12-08), recorded as they were:
 - macOS, twice: the job was cancelled by GitHub after about 15 minutes with "The job was not acquired by Runner of type hosted" (no macOS runner free). Nothing ran; the same commit's other macOS job passed.
 - The release workflow's installer-check step timed out once in its own setup (waiting for the installed copy to take its folder); it now waits 300 s and prints the service's log if that happens again. It passed on the next run.
 
+- After the merge, CI on main (d433f80): the kit's check 2e failed on the Windows runner; a half-written upload's working file (`movie final.bin.aaa1c01f.partial`) had been taken in from a cloud listing as a file. Fixed on branch `partial-names` (D-050 addendum), with a test that failed before.
+
 ### Part B, branch `other-clouds` (on top of `retest-kit`)
 
 - [x] The audit: `scripts/provider-audit.py` writes `docs/PROVIDER_AUDIT.md` and `docs/provider-audit.json` from the pinned rclone's own data (`rclone config providers`), file IDs from rclone's source (`scripts/rclone-file-ids.txt`); notes and groups are documentation and are marked so. CI checks that the files match.

@@ -205,6 +205,14 @@ impl Engine {
             Err(e) => return Err(e.into()),
         };
         report.listed_dirs += 1;
+        // An upload still being written, by this computer or by another
+        // (SFTP, FTP, SMB, a local folder): not a file yet. Left out here,
+        // it gets no entry, and one taken in by an earlier listing goes
+        // like any file that is no longer in the cloud.
+        let entries: Vec<_> = entries
+            .into_iter()
+            .filter(|e| e.is_dir || !crate::ignore::is_upload_in_progress_name(&e.name))
+            .collect();
         let rules = VersionRules::for_drive(drive);
         let name_rules = self.provider.name_rules();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
