@@ -643,6 +643,7 @@ impl Daemon {
                 json!({
                     "app": APP_NAME,
                     "version": VERSION,
+                    "commit": synclone_core::BUILD_COMMIT,
                     "state": state,
                     "pending": pending,
                     "failed": failed,
