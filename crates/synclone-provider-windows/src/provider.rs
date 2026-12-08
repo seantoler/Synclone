@@ -1258,7 +1258,10 @@ impl Provider for WindowsProvider {
             original: PathBuf::new(),
             size: 0,
             deleted: 0,
-            info: copy.record.clone().ok_or_else(|| anyhow!("no Recycle Bin record"))?,
+            info: copy
+                .record
+                .clone()
+                .ok_or_else(|| anyhow!("no Windows Recycle Bin record"))?,
             content: copy.content.clone(),
         };
         crate::recycle_bin::take(&e, to)

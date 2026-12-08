@@ -173,10 +173,13 @@ pub fn recycle(path: &Path) -> Result<()> {
     };
     let rc = unsafe { SHFileOperationW(&mut op) };
     if rc != 0 {
-        bail!("moving {} to the Recycle Bin failed (code {rc:#x})", path.display());
+        bail!(
+            "moving {} to the Windows Recycle Bin failed (code {rc:#x})",
+            path.display()
+        );
     }
     if op.fAnyOperationsAborted.as_bool() {
-        bail!("moving {} to the Recycle Bin was cancelled", path.display());
+        bail!("moving {} to the Windows Recycle Bin was cancelled", path.display());
     }
     Ok(())
 }

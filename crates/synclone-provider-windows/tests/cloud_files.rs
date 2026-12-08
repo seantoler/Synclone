@@ -279,7 +279,7 @@ async fn deletes_go_to_the_trash_queue_not_the_cloud() {
                 .activity(20)
                 .unwrap()
                 .iter()
-                .any(|a| a.message.contains("recycled.txt from the Recycle Bin"))
+                .any(|a| a.message.contains("recycled.txt from the Windows Recycle Bin"))
     })
     .await;
     assert_eq!(read(&h.local("recycled.txt")), "recycled");

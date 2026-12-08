@@ -151,11 +151,14 @@ enum TrashCmd {
         #[arg(long)]
         all: bool,
     },
-    /// Empty the trash and delete those items from the cloud.
+    /// Empty the trash and delete those items from the cloud; with IDs
+    /// (from `trash list`), only those entries.
     Empty {
         /// Confirm the deletion.
         #[arg(long)]
         yes: bool,
+        /// Delete only these entries from the cloud.
+        ids: Vec<i64>,
     },
 }
 
@@ -222,7 +225,8 @@ fn print(cmd: &str, v: &Value, raw: bool) {
             println!("  cloud drives: {}", v["drives"]);
             println!("  pending: {}   failed: {}", v["pending"], v["failed"]);
             println!(
-                "  trash: {} item(s), {}",
+                "  {}: {} item(s), {}",
+                synclone_core::trash_name(),
                 v["trash"]["count"],
                 human_size(v["trash"]["total_size"].as_i64().unwrap_or(0))
             );
@@ -308,7 +312,7 @@ fn print(cmd: &str, v: &Value, raw: bool) {
         "trash.list" => {
             let a = v.as_array().cloned().unwrap_or_default();
             if a.is_empty() {
-                println!("The trash is empty.");
+                println!("{} is empty.", synclone_core::trash_name());
             }
             for t in a {
                 println!(
@@ -393,7 +397,8 @@ async fn main() -> Result<()> {
         Cmd::Trash(t) => match t {
             TrashCmd::List => ("trash.list", json!({})),
             TrashCmd::Restore { id, all } => ("trash.restore", json!({"id": id, "all": all})),
-            TrashCmd::Empty { yes } => ("trash.empty", json!({"confirm": yes})),
+            TrashCmd::Empty { yes, ids } if ids.is_empty() => ("trash.empty", json!({"confirm": yes})),
+            TrashCmd::Empty { yes, ids } => ("trash.empty", json!({"confirm": yes, "ids": ids})),
         },
         Cmd::Conflicts { all, resolve } => match resolve {
             Some(id) => ("conflicts.resolve", json!({"id": id})),

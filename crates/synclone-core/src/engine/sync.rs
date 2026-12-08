@@ -743,7 +743,10 @@ impl Engine {
                         Some(d.id),
                         Some(p),
                         "remove",
-                        &format!("{p} was deleted in the cloud; moved the local copy to the trash"),
+                        &format!(
+                            "{p} was deleted in the cloud; moved the local copy to {}",
+                            crate::system_bin_name()
+                        ),
                         false,
                     );
                     return Ok(Outcome::Done);

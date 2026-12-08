@@ -829,3 +829,130 @@ async fn opened_entries_stay_open_and_long_lines_wrap() {
     );
     c.close().await.unwrap();
 }
+
+/// T2 and T3 of the 7 Dec retest, in the Trash window itself. T3: after
+/// restoring one of three items while the delete question was open, it
+/// still said "Delete 3 items (4.7 MB) from the cloud?", and the question
+/// and the "Restored." note were still there later. T2: there was no way
+/// to delete only the selected items from the cloud. Run alone:
+/// `cargo test -p synclone-app --test webdriver trash_selected -- --test-threads 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trash_selected_delete_and_no_stale_question_or_note() {
+    if !enabled() || std::env::var("SYNCLONE_WEBDRIVER_TRASH").as_deref() != Ok("1") {
+        return;
+    }
+    let d = daemon().await;
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+    for (i, n) in names.iter().enumerate() {
+        std::fs::write(d.cloud().join(n), vec![b'x'; 10 * (i + 1)]).unwrap();
+    }
+    let added = d
+        .client
+        .add_drive(
+            json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let folder = PathBuf::from(added["folder"].as_str().unwrap());
+    d.client.ui_call("sync", json!({})).await.unwrap();
+    for n in names {
+        std::fs::remove_file(folder.join(format!("{n}.sclstub"))).unwrap();
+    }
+    wait_for("trash entries", 30, || async {
+        d.client
+            .ui_call("trash.list", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+            == 5
+    })
+    .await;
+    let driver = start_driver(&d);
+    let c = session(&driver, "trash").await;
+    wait_visible(&c, "#rows tr", 15).await;
+    let text = |css: &'static str| {
+        let c = c.clone();
+        async move { c.find(Locator::Css(css)).await.unwrap().text().await.unwrap() }
+    };
+    let rows = || {
+        let c = c.clone();
+        async move { c.find_all(Locator::Css("#rows tr")).await.unwrap().len() }
+    };
+
+    // T3: the question is open for all five; one is restored meanwhile.
+    click(&c, "#empty-trash").await;
+    wait_visible(&c, "#confirm", 5).await;
+    assert!(text("#confirm-text")
+        .await
+        .starts_with("Delete 5 items (150 bytes) from the cloud?"));
+    click(&c, "tr[data-path='a.txt'] input").await;
+    assert!(
+        !visible(&c, "#confirm").await,
+        "choosing an item closes a question asked about another set"
+    );
+    click(&c, "#empty-trash").await;
+    wait_visible(&c, "#confirm", 5).await;
+    click(&c, "#restore").await;
+    wait_for("the restored item leaves the list", 15, || async { rows().await == 4 }).await;
+    assert!(
+        !visible(&c, "#confirm").await,
+        "the question about 5 items is still open with 4 in the list: {}",
+        text("#confirm-text").await
+    );
+    assert_eq!(text("#done").await, "Restored.");
+    // The note goes when the list changes again (here: restored elsewhere).
+    let list = d.client.ui_call("trash.list", json!({})).await.unwrap();
+    let id_b = list.as_array().unwrap().iter().find(|t| t["path"] == "b.txt").unwrap()["id"].clone();
+    d.client.ui_call("trash.restore", json!({"id": id_b})).await.unwrap();
+    wait_for("the list follows", 20, || async { rows().await == 3 }).await;
+    assert!(
+        !visible(&c, "#done").await,
+        "\"Restored.\" stayed after the list changed"
+    );
+
+    // T2: delete only the selected item from the cloud.
+    assert!(
+        !c.find(Locator::Css("#delete-selected"))
+            .await
+            .unwrap()
+            .is_enabled()
+            .await
+            .unwrap(),
+        "nothing selected, nothing to delete"
+    );
+    click(&c, "tr[data-path='d.txt'] input").await;
+    click(&c, "#delete-selected").await;
+    wait_visible(&c, "#confirm", 5).await;
+    assert!(
+        text("#confirm-text")
+            .await
+            .starts_with("Delete 1 item (40 bytes) from the cloud?"),
+        "{}",
+        text("#confirm-text").await
+    );
+    shot(&c, "trash-delete-selected").await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    click(&c, "#confirm-yes").await;
+    wait_for("the selected item is deleted from the cloud", 30, || async {
+        !d.cloud().join("d.txt").exists()
+    })
+    .await;
+    wait_for("the list follows", 15, || async { rows().await == 2 }).await;
+    assert!(
+        d.cloud().join("c.txt").exists() && d.cloud().join("e.txt").exists(),
+        "the items not selected are still in the cloud"
+    );
+    assert_eq!(text("#done").await, "Deleted 1 item from the cloud.");
+    assert!(!visible(&c, "#confirm").await);
+
+    // Reopened from the tray: no question and no note from last time.
+    click(&c, "#empty-trash").await;
+    wait_visible(&c, "#confirm", 5).await;
+    c.execute("window.onReopen()", vec![]).await.unwrap();
+    assert!(!visible(&c, "#confirm").await && !visible(&c, "#done").await);
+    assert_eq!(rows().await, 2);
+    c.close().await.unwrap();
+}

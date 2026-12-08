@@ -964,7 +964,20 @@ impl Daemon {
                 }
             }
             "trash.empty" => {
-                let summary = e.trash_summary()?;
+                // With `ids`: only those entries ("Delete selected from
+                // the cloud"); the question counts what will be deleted.
+                let ids: Option<Vec<i64>> = match p.get("ids") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(serde_json::from_value(v.clone()).context("which trash entries?")?),
+                };
+                let entries = match &ids {
+                    Some(ids) => e.trash_selection(ids)?,
+                    None => e.trash_list()?,
+                };
+                let summary = synclone_core::engine::trash::TrashSummary {
+                    count: entries.len(),
+                    total_size: entries.iter().map(|t| t.size).sum(),
+                };
                 if !p.get("confirm").and_then(Value::as_bool).unwrap_or(false) {
                     bail!(
                         "this deletes {} item(s), {} bytes, from the cloud (to the service's own trash where it has one). Confirm with --yes",
@@ -972,9 +985,17 @@ impl Daemon {
                         summary.total_size
                     );
                 }
-                e.request_empty_trash()?;
+                e.request_empty_trash_of(ids.as_deref())?;
                 e.run_until_idle(false, 10_000).await?;
-                json!({"emptied": summary, "left": e.trash_summary()?})
+                // What was really deleted: an item that changed in the
+                // cloud meanwhile is put back instead.
+                let mut deleted = 0;
+                for t in &entries {
+                    if e.db.trash_entry(t.id)?.is_some_and(|t| t.status == "emptied") {
+                        deleted += 1;
+                    }
+                }
+                json!({"emptied": summary, "deleted": deleted, "left": e.trash_summary()?})
             }
             "conflicts.list" => {
                 let all = p.get("all").and_then(Value::as_bool).unwrap_or(false);

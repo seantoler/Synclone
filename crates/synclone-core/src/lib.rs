@@ -17,6 +17,24 @@ pub use provider::{DeletedCopy, LocalEntry, NameRules, Provider, ProviderEvent};
 pub use types::*;
 
 /// The product name. Change it here and nowhere else.
+/// What Synclone's own Trash is called, each time (T3 of the 7 Dec
+/// retest: "the trash", "Synclone's trash" and "the Recycle Bin" were
+/// mixed up in Recent activity).
+pub fn trash_name() -> String {
+    format!("{APP_NAME}'s Trash")
+}
+
+/// What the operating system's own place for deleted files is called.
+pub fn system_bin_name() -> &'static str {
+    if cfg!(windows) {
+        "the Windows Recycle Bin"
+    } else if cfg!(target_os = "macos") {
+        "the macOS Trash"
+    } else {
+        "the system's trash"
+    }
+}
+
 pub const APP_NAME: &str = "Synclone";
 /// Lower-case identifier used for file, directory, socket and pipe names.
 pub const APP_ID: &str = "synclone";

@@ -340,3 +340,106 @@ async fn emptying_the_trash_never_deletes_a_file_edited_in_place_meanwhile() {
         }
     }
 }
+
+// ------------------------------------------------------------------
+// T2 and T3: the Trash
+// ------------------------------------------------------------------
+
+/// T3: Recent activity said "moved to Synclone's trash", "moved the local
+/// copy to the trash" (meaning Windows' Recycle Bin) and "Restored n4b.jpg
+/// from the Recycle Bin". One name for each, every time: Synclone's Trash,
+/// and the Windows Recycle Bin.
+#[tokio::test]
+async fn each_trash_is_called_by_one_name() {
+    let h = harness().await;
+    h.put("mine.txt", b"deleted here");
+    h.put("theirs.txt", b"deleted in the cloud");
+    h.sync().await;
+    h.open("theirs.txt").await;
+    h.open("mine.txt").await;
+    let (trash, bin) = (synclone_core::trash_name(), synclone_core::system_bin_name());
+    assert_eq!(trash, "Synclone's Trash");
+    #[cfg(windows)]
+    assert_eq!(bin, "the Windows Recycle Bin");
+
+    // Deleted here: into Synclone's Trash.
+    std::fs::remove_file(h.local("mine.txt")).unwrap();
+    h.eng
+        .handle_event(ProviderEvent::LocalDeleted {
+            drive: h.d.id,
+            path: rp("mine.txt"),
+        })
+        .unwrap();
+    h.eng.run_until_idle(true, 50).await.unwrap();
+    // Deleted in the cloud, with a downloaded copy here: that copy goes to
+    // the system's bin.
+    h.mock.remove(FS, "theirs.txt");
+    h.sync().await;
+    assert_eq!(h.recycled(), vec![b"deleted in the cloud".to_vec()]);
+    // Emptied: deleted from the cloud.
+    let id = h.eng.trash_list().unwrap()[0].id;
+    h.eng.empty_trash_entry(id).await.unwrap();
+
+    let all = lines(&h);
+    for want in [
+        format!("mine.txt moved to {trash} (still in the cloud until you empty {trash})"),
+        format!("theirs.txt was deleted in the cloud; moved the local copy to {bin}"),
+        format!("Deleted mine.txt from the cloud (emptied from {trash})"),
+    ] {
+        assert!(all.contains(&want), "missing {want:?} in {all:?}");
+    }
+    for l in &all {
+        let rest = l.replace(&trash, "").replace(bin, "");
+        let low = rest.to_lowercase();
+        assert!(
+            !low.contains("trash") && !low.contains("recycle bin"),
+            "another name for a trash in {l:?}"
+        );
+    }
+}
+
+/// T2: "Delete selected from the cloud" deletes the chosen entries and
+/// only those; the rest wait in Synclone's Trash, still in the cloud.
+#[tokio::test]
+async fn deleting_selected_entries_from_the_cloud_leaves_the_rest() {
+    let h = harness().await;
+    for n in ["a.txt", "b.txt", "c.txt"] {
+        h.put(n, n.as_bytes());
+    }
+    h.sync().await;
+    for n in ["a.txt", "b.txt", "c.txt"] {
+        h.open(n).await;
+        std::fs::remove_file(h.local(n)).unwrap();
+        h.eng
+            .handle_event(ProviderEvent::LocalDeleted {
+                drive: h.d.id,
+                path: rp(n),
+            })
+            .unwrap();
+    }
+    h.eng.run_until_idle(true, 50).await.unwrap();
+    let list = h.eng.trash_list().unwrap();
+    assert_eq!(list.len(), 3);
+    let id = |n: &str| list.iter().find(|t| t.path.as_str() == n).unwrap().id;
+
+    let asked = h.eng.request_empty_trash_of(Some(&[id("b.txt")])).unwrap();
+    assert_eq!(
+        (asked.count, asked.total_size),
+        (1, 5),
+        "the question counts the selection"
+    );
+    h.eng.run_until_idle(false, 50).await.unwrap();
+    assert!(h.remote("b.txt").is_none(), "deleted from the cloud");
+    assert!(h.remote("a.txt").is_some() && h.remote("c.txt").is_some());
+    let left: Vec<String> = h.eng.trash_list().unwrap().iter().map(|t| t.path.to_string()).collect();
+    assert_eq!(left, ["a.txt", "c.txt"]);
+
+    // Nothing selected is not everything; an entry that left the Trash is
+    // not reached by its old ID, and then nothing at all is deleted.
+    assert!(h.eng.request_empty_trash_of(Some(&[])).is_err());
+    h.eng.restore_trash(id("a.txt"), None).unwrap();
+    assert!(h.eng.request_empty_trash_of(Some(&[id("a.txt"), id("c.txt")])).is_err());
+    h.eng.run_until_idle(false, 50).await.unwrap();
+    assert!(h.remote("a.txt").is_some() && h.remote("c.txt").is_some());
+    assert_eq!(h.eng.trash_list().unwrap().len(), 1);
+}

@@ -192,6 +192,9 @@ fn open_page_now(app: &AppHandle, page: &str, query: Option<&str>) {
         None => page.to_string(),
     };
     if let Some(w) = app.get_webview_window(&label) {
+        // Asked for again while open: a page that keeps a question or a
+        // note on screen starts over (T3 of the 7 Dec retest).
+        let _ = w.eval("window.onReopen && window.onReopen()");
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();

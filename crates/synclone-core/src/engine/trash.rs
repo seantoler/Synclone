@@ -77,8 +77,9 @@ impl Engine {
             Some(&it.path),
             "trash",
             &format!(
-                "{} moved to Synclone's trash (still in the cloud until you empty the trash)",
-                it.path
+                "{} moved to {trash} (still in the cloud until you empty {trash})",
+                it.path,
+                trash = crate::trash_name()
             ),
             false,
         );
@@ -228,8 +229,42 @@ impl Engine {
     /// Queue every pending entry for deletion from the cloud. The ops are
     /// journaled so a crash mid-way resumes.
     pub fn request_empty_trash(&self) -> Result<TrashSummary> {
-        let s = self.trash_summary()?;
-        for t in self.trash_list()? {
+        self.request_empty_trash_of(None)
+    }
+
+    /// The entries `ids` names, all of which must be waiting in the Trash
+    /// of a connected drive: "delete selected" never reaches an entry by
+    /// an ID that was restored or deleted meanwhile, and an empty
+    /// selection is not "everything" (T2 of the 7 Dec retest).
+    pub fn trash_selection(&self, ids: &[i64]) -> Result<Vec<TrashEntry>> {
+        if ids.is_empty() {
+            anyhow::bail!("nothing is selected");
+        }
+        let all = self.trash_list()?;
+        let chosen: Vec<TrashEntry> = all.into_iter().filter(|t| ids.contains(&t.id)).collect();
+        let unique: std::collections::HashSet<i64> = ids.iter().copied().collect();
+        if chosen.len() != unique.len() {
+            anyhow::bail!(
+                "{} of the selected item(s) are no longer in {}; nothing was deleted",
+                unique.len() - chosen.len(),
+                crate::trash_name()
+            );
+        }
+        Ok(chosen)
+    }
+
+    /// Queue the entries `ids` names (see [`Self::trash_selection`]), or
+    /// every pending entry, for deletion from the cloud.
+    pub fn request_empty_trash_of(&self, ids: Option<&[i64]>) -> Result<TrashSummary> {
+        let entries = match ids {
+            Some(ids) => self.trash_selection(ids)?,
+            None => self.trash_list()?,
+        };
+        let s = TrashSummary {
+            count: entries.len(),
+            total_size: entries.iter().map(|e| e.size).sum(),
+        };
+        for t in entries {
             self.db.enqueue_op(
                 "empty_trash",
                 t.drive_id,
@@ -255,8 +290,9 @@ impl Engine {
             Some(p),
             "trash",
             &format!(
-                "Deleted {p}{} from the cloud (Synclone's Trash was emptied)",
-                if is_dir { " and everything in it" } else { "" }
+                "Deleted {p}{} from the cloud (emptied from {})",
+                if is_dir { " and everything in it" } else { "" },
+                crate::trash_name()
             ),
             Some("Most cloud services keep deleted files in their own trash for a while; look there if this was a mistake."),
             false,
@@ -436,7 +472,7 @@ impl Engine {
                                 Some(d.id),
                                 Some(p),
                                 "trash",
-                                &format!("Restored {p} from the Recycle Bin"),
+                                &format!("Restored {p} from {}", crate::system_bin_name()),
                                 false,
                             );
                             return Ok(Outcome::Done);
@@ -455,8 +491,9 @@ impl Engine {
                                 Some(p),
                                 "trash",
                                 &format!(
-                                    "Could not put {p} back from the Recycle Bin ({e}); kept it in {} and downloading it",
-                                    keep.display()
+                                    "Could not put {p} back from {bin} ({e}); kept it in {} and downloading it",
+                                    keep.display(),
+                                    bin = crate::system_bin_name()
                                 ),
                                 true,
                             );
