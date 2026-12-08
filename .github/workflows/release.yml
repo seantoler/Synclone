@@ -226,10 +226,16 @@ jobs:
             $r = Ask 'location.set' @{ path = $folder }
             if (-not $r.ok) { throw "the folder was refused: $($r.reason)" }
           }
-          $until = (Get-Date).AddSeconds(120)
+          # The first registration of a folder can be refused for a while
+          # on a runner; the service retries. Say what it said if it never
+          # gets there.
+          $until = (Get-Date).AddSeconds(300); $last = ''
           while ($true) {
-            try { $set = Ask 'settings.get' @{}; if (-not $set.first_run) { break } } catch { }
-            if ((Get-Date) -gt $until) { throw 'Synclone did not start again on its folder' }
+            try { $set = Ask 'settings.get' @{}; if (-not $set.first_run) { break }; $last = "still asking for a folder; $($set.location_error)" } catch { $last = "$_" }
+            if ((Get-Date) -gt $until) {
+              Get-Content (Join-Path $env:LOCALAPPDATA 'Synclone\logs\daemon.log') -Tail 40 -ErrorAction SilentlyContinue
+              throw "Synclone did not start again on its folder in 300 s ($last)"
+            }
             Start-Sleep -Milliseconds 500
           }
           $more = @{}
