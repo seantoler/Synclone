@@ -756,7 +756,10 @@ impl Provider for WindowsProvider {
         for it in items {
             let path = self.path_of(drive, &it.path);
             let r = match win::attributes(&path) {
-                None => self.inner.create_placeholder(drive, &pdir, it),
+                None => self
+                    .inner
+                    .create_placeholder(drive, &pdir, it)
+                    .inspect(|_| win::notify_created(&path, it.is_dir)),
                 // Rule 1: a placeholder takes the cloud's new size and time.
                 Some(a) if !it.is_dir && a.dehydrated() && a.reparse() => {
                     update_dehydrated(&self.inner, drive, &path, it)

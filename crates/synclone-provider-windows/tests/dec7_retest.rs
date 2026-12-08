@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::*;
+use synclone_core::provider::Provider;
+use synclone_core::RelPath;
 use synclone_provider_windows::is_dehydrated;
 
 macro_rules! require_cloud_files {
@@ -225,5 +227,149 @@ $r"#,
         ),
         "an ordinary read, not an explicit request: {:?}",
         activity(&h)
+    );
+}
+
+// ------------------------------------------------------------------
+// T5: a file restored on the website appears only after a refresh
+// ------------------------------------------------------------------
+
+/// The names the Explorer window on `dir` shows right now: its own list,
+/// as drawn, read through UI Automation. Not the folder's content.
+fn shown_in_window(dir: &Path) -> Vec<String> {
+    ps(&format!(
+        "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; \
+         $sh = New-Object -ComObject Shell.Application; \
+         $w = @($sh.Windows() | Where-Object {{ $_.Document.Folder.Self.Path -eq '{}' }})[0]; \
+         if (-not $w) {{ return }}; \
+         $A = [System.Windows.Automation.AutomationElement]; \
+         $win = $A::FromHandle([IntPtr]$w.HWND); \
+         $list = $win.FindFirst('Descendants', (New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, 'UIItemsView'))); \
+         if (-not $list) {{ return }}; \
+         $list.FindAll('Children', (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem))) | ForEach-Object {{ $_.Current.Name }}",
+        dir.display()
+    ))
+    .lines()
+    .map(|l| l.trim().to_string())
+    .filter(|l| !l.is_empty())
+    .collect()
+}
+
+/// T5: t1b.txt was deleted on OneDrive's website and restored there. The
+/// log said "1 new, 0 changed, 0 removed, 0 renamed in the cloud (open
+/// folders)", but the open Explorer window showed the file only after a
+/// refresh. Here: a real Explorer window on the folder, the same delete
+/// and restore in the cloud, and the window's own list is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_restored_in_the_cloud_appears_in_the_open_window() {
+    require_cloud_files!();
+    if !explorer_windows_wanted() {
+        return;
+    }
+    let h = harness_with(|c| {
+        std::fs::write(c.join("t1b.txt"), b"restored on the website").unwrap();
+        std::fs::write(c.join("stays.txt"), b"stays").unwrap();
+    })
+    .await;
+    h.poll().await;
+    let dir = h.local("");
+    ps(&format!("Get-ChildItem -LiteralPath {} | Out-Null", q(&dir)));
+    wait_for("placeholders", 30, || dir.join("t1b.txt").exists()).await;
+    let _ = std::process::Command::new("explorer.exe").arg(&dir).status();
+    let mut seen = false;
+    for _ in 0..40 {
+        if h.prov.open_folders(&h.d).contains(&RelPath::root()) {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    if !seen {
+        eprintln!("SKIPPED: no Explorer window could be opened here (no desktop)");
+        return;
+    }
+    let result = async {
+        if !within(15, || shown_in_window(&dir).iter().any(|n| n == "t1b.txt")).await {
+            return Err(format!(
+                "the window never listed the folder: {:?}",
+                shown_in_window(&dir)
+            ));
+        }
+        // Deleted on the website.
+        std::fs::remove_file(h.cloud_path("t1b.txt")).unwrap();
+        hot_check(&h).await;
+        h.eng.run_until_idle(true, 50).await.unwrap();
+        if !within(15, || !shown_in_window(&dir).iter().any(|n| n == "t1b.txt")).await {
+            return Err("the file deleted in the cloud stayed in the window".into());
+        }
+        // Restored there.
+        h.put_cloud("t1b.txt", b"restored on the website");
+        let r = hot_check(&h).await;
+        h.eng.run_until_idle(true, 50).await.unwrap();
+        if !dir.join("t1b.txt").exists() {
+            return Err(format!("no placeholder was made: {r:?}"));
+        }
+        if !within(10, || shown_in_window(&dir).iter().any(|n| n == "t1b.txt")).await {
+            return Err(format!(
+                "the restored file is in the folder but the open window does not show it: {:?}",
+                shown_in_window(&dir)
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    close_window(&dir);
+    if let Err(e) = result {
+        panic!("{e}; Recent activity: {:?}", activity(&h));
+    }
+}
+
+async fn within(secs: u64, mut f: impl FnMut() -> bool) -> bool {
+    let until = std::time::Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        if std::time::Instant::now() > until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    true
+}
+
+/// The check of open folders, once it is due (it paces itself).
+async fn hot_check(h: &H) -> synclone_core::engine::hot::HotReport {
+    for _ in 0..240 {
+        let r = h.eng.poll_hot(h.d.id).await.unwrap();
+        if r.folders > 0 {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("the open folder was never checked");
+}
+
+/// T5 without a window: what an open window goes by is being told. When a
+/// new cloud file gets its placeholder in a folder already listed, the
+/// Shell is told about that file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explorer_is_told_about_a_new_cloud_file() {
+    require_cloud_files!();
+    let h = harness_with(|c| {
+        std::fs::write(c.join("stays.txt"), b"stays").unwrap();
+    })
+    .await;
+    h.poll().await;
+    let dir = h.local("");
+    ps(&format!("Get-ChildItem -LiteralPath {} | Out-Null", q(&dir)));
+    wait_for("placeholders", 30, || dir.join("stays.txt").exists()).await;
+    let listener = ShellListener::start(&h.root);
+    h.put_cloud("t1b.txt", b"restored on the website");
+    h.poll().await;
+    let file = dir.join("t1b.txt");
+    wait_for("the placeholder", 15, || file.exists()).await;
+    assert!(is_dehydrated(&file));
+    assert!(
+        within(10, || listener.told(&file)).await,
+        "Explorer was not told about the new file: {}",
+        listener.dump()
     );
 }
