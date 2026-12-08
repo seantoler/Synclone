@@ -43,3 +43,19 @@ jobs:
         run: cargo test --workspace -- --nocapture
       - name: synclonectl --version
         run: cargo run -q -p synclone-cli -- --version
+      # The retest kit (scripts/retest, D-049) proves itself here: the same
+      # checks the owner runs in the test account, against two drives
+      # backed by rclone's local backend, under Windows PowerShell 5.1.
+      - name: Retest kit against local drives (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          cargo build -q -p synclone-cli
+          ./scripts/retest/retest.ps1 -Local -ServiceExe target\debug\synclonectl.exe -OutRoot target\retest-reports
+      - name: Keep the retest kit's report
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: retest-kit-local-report
+          path: target/retest-reports/
+          if-no-files-found: ignore

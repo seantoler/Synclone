@@ -137,3 +137,89 @@ async fn two_renames_during_the_first_upload_leave_one_file_in_the_cloud() {
     assert_eq!(cloud_files(&h), vec!["b.txt"]);
     assert!(h.eng.trash_list().unwrap().is_empty(), "{:?}", h.eng.trash_list());
 }
+
+fn event_created(h: &H, p: &str) {
+    h.eng
+        .handle_event(ProviderEvent::LocalCreated {
+            drive: h.d.id,
+            path: rp(p),
+        })
+        .unwrap();
+}
+
+fn delete(h: &H, p: &str) {
+    std::fs::remove_file(h.local(p)).unwrap();
+    h.eng
+        .handle_event(ProviderEvent::LocalDeleted {
+            drive: h.d.id,
+            path: rp(p),
+        })
+        .unwrap();
+}
+
+async fn settle(h: &H) {
+    h.clock.advance(10_000);
+    h.eng.run_until_idle(false, 50).await.unwrap();
+    h.sync().await;
+}
+
+/// Found by the retest kit's check 3b (D-049). Windows' ReplaceFile with
+/// no backup name: the file is renamed to "name~RFxxxx.TMP", the new
+/// version takes its name, the temporary one is deleted. The cloud's file
+/// was renamed to the temporary name and stayed there for good, because
+/// nothing about a name that is never synced is synced, its delete included.
+#[tokio::test]
+async fn a_save_that_replaces_the_file_leaves_no_temporary_file_in_the_cloud() {
+    let h = harness().await;
+    h.write_local("report.txt", b"first version");
+    h.sync().await;
+    rename(&h, "report.txt", "report.txt~RF1a2b3c.TMP");
+    h.write_local("report.txt", b"second version, longer");
+    event_created(&h, "report.txt");
+    delete(&h, "report.txt~RF1a2b3c.TMP");
+    settle(&h).await;
+    assert_eq!(cloud_files(&h), vec!["report.txt"]);
+    assert_eq!(h.remote("report.txt").unwrap(), b"second version, longer");
+    assert!(h.eng.trash_list().unwrap().is_empty(), "{:?}", h.eng.trash_list());
+    assert!(h.eng.open_conflicts().unwrap().is_empty());
+}
+
+/// The way Word saves: the new version is written to a temporary file,
+/// the document is renamed to another temporary name, the new version is
+/// renamed to the document's name, the old one is deleted.
+#[tokio::test]
+async fn a_save_the_way_word_does_it_leaves_no_temporary_file_in_the_cloud() {
+    let h = harness().await;
+    h.write_local("letter.docx", b"first version");
+    h.sync().await;
+    h.write_local("~WRD0001.tmp", b"second version, longer");
+    event_created(&h, "~WRD0001.tmp");
+    rename(&h, "letter.docx", "~WRL0002.tmp");
+    rename(&h, "~WRD0001.tmp", "letter.docx");
+    delete(&h, "~WRL0002.tmp");
+    settle(&h).await;
+    assert_eq!(cloud_files(&h), vec!["letter.docx"]);
+    assert_eq!(h.remote("letter.docx").unwrap(), b"second version, longer");
+    assert!(h.eng.trash_list().unwrap().is_empty(), "{:?}", h.eng.trash_list());
+    assert!(h.eng.open_conflicts().unwrap().is_empty());
+}
+
+/// A file renamed to a name that is never synced, and left there: the
+/// cloud's copy is not renamed to that name. It is treated as deleted
+/// here, so it stays in the cloud, in Synclone's Trash.
+#[tokio::test]
+async fn a_file_renamed_to_a_never_synced_name_is_not_renamed_in_the_cloud() {
+    let h = harness().await;
+    h.write_local("notes.txt", b"words");
+    h.sync().await;
+    rename(&h, "notes.txt", "notes.tmp");
+    settle(&h).await;
+    assert_eq!(cloud_files(&h), vec!["notes.txt"], "nothing under the temporary name");
+    assert_eq!(h.remote("notes.txt").unwrap(), b"words");
+    assert!(
+        matches!(h.status("notes.tmp"), LocalStatus::File(_)),
+        "the file here is untouched"
+    );
+    let trash = h.eng.trash_list().unwrap();
+    assert_eq!(trash.len(), 1, "{trash:?}");
+}

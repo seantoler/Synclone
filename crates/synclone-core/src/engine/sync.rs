@@ -1820,6 +1820,15 @@ impl Engine {
         })
     }
 
+    /// Whether the name, or a folder above it, is one that is never synced.
+    fn is_ignored_path(&self, p: &RelPath) -> bool {
+        !p.is_root()
+            && (self.ignore.is_ignored(p.name())
+                || p.ancestors()
+                    .iter()
+                    .any(|a| !a.is_root() && self.ignore.is_ignored(a.name())))
+    }
+
     /// `was`: the record at `from` when the rename happened (see
     /// `handle_event`). If the record there now is a different item, the
     /// renamed local file is not it (found by the property test on macOS CI).
@@ -1838,6 +1847,28 @@ impl Engine {
             );
             return self.reconcile(d, to, Want::Sync).await;
         };
+        // Renamed to a name that is never synced (a temporary file's): the
+        // cloud's copy is not moved there. Windows' ReplaceFile without a
+        // backup name, and Office, save this way: the file is renamed to
+        // "name~RF1a2b.TMP" or "~WRL0001.tmp", the new version takes its
+        // name, the temporary one is deleted. Moved in the cloud, the
+        // temporary name stayed there for good, since nothing about an
+        // ignored name is ever synced, its delete included (found by the
+        // retest kit's check 3b, D-049). What is at the old name now is
+        // compared with its record instead: a file there is an edit, none
+        // is a delete, which keeps the cloud's copy in Synclone's Trash.
+        if self.is_ignored_path(to) && !self.is_ignored_path(from) {
+            tracing::info!(
+                "rename {from} to {to} in {}: {to} is a name that is never synced; not renamed in the cloud",
+                d.display_name
+            );
+            if self.provider.local_status(d, to)? != LocalStatus::Absent {
+                if let Err(e) = self.provider.mark_excluded(d, to) {
+                    tracing::debug!("{e:#}");
+                }
+            }
+            return self.reconcile(d, from, Want::Sync).await;
+        }
         // The new name is gone again already: nothing to rename in the
         // cloud. Editors save this way (Windows' ReplaceFile: the file is
         // renamed to a backup name, the new version takes its name, the

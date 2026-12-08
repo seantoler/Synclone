@@ -40,6 +40,10 @@ pub const APP_NAME: &str = "Synclone";
 pub const APP_ID: &str = "synclone";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The commit this build was made from (its first 12 characters), when the
+/// build could tell: the version alone does not change between test builds.
+pub const BUILD_COMMIT: Option<&str> = option_env!("SYNCLONE_BUILT_COMMIT");
+
 /// A Recent activity line with its cloud drive's name in front, unless the
 /// text names the drive already ("Connected Drime", "Drime: 2 new, ...").
 /// Two drives can hold the same folder and file names (N7 of the 6 Dec
@@ -104,6 +108,16 @@ pub fn dev_env_os(name: &str) -> Option<std::ffi::OsString> {
 
 #[cfg(test)]
 mod text_tests {
+    /// The commit in a retest report is either absent (a local build) or
+    /// twelve hex characters: never a guess.
+    #[test]
+    fn the_build_commit_is_absent_or_twelve_hex_characters() {
+        if let Some(c) = super::BUILD_COMMIT {
+            assert_eq!(c.len(), 12, "{c}");
+            assert!(c.chars().all(|ch| ch.is_ascii_hexdigit()), "{c}");
+        }
+    }
+
     use super::*;
 
     #[test]

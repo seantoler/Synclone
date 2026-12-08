@@ -57,36 +57,51 @@ The release workflow (`.github/workflows/release.yml`) reads the Google OAuth cl
    (If you set them for the machine rather than your user, use `'Machine'`.)
 5. Check: **Actions**, then **Windows release**, then **Run workflow** on `main`. The run's summary says "Built with Synclone's Google client." (and not the warning). Its artifact is a test installer you can ignore.
 
-## 6. Rebuild 0.1.0-alpha.1 and retest (the 7 Dec retest fixes, D-047), then publish
+## 6. Retest 0.1.0-alpha.1 with the retest kit, then publish
 
-Nothing has been published, so the version stays 0.1.0-alpha.1. **Do not push a tag yet.** The agent does not merge: merging the `drime-content-signal` pull request (D-048) is your yes.
+Nothing has been published, so the version stays 0.1.0-alpha.1. **Do not push a tag yet.** The agent does not merge: merging the `retest-kit` pull request (D-049) is your yes.
 
-**First: revoke the Drime API token you made for the agent** (Drime's website, your account's settings, API tokens) and delete `C:\Users\talle\.synclone-drime-test-token.txt`. It covers your whole account and is no longer needed. The scratch folder `claude-api-probe` is in Drime's trash (the agent did not empty it); delete it from there when you like.
+**Still owed from before: revoke the Drime API token you made for the agent** (Drime's website, your account's settings, API tokens) and delete `C:\Users\talle\.synclone-drime-test-token.txt`. The scratch folder `claude-api-probe` is in Drime's trash; delete it from there when you like.
 
-1. After merging the pull request: **Actions**, then **Windows release**, then **Run workflow** on `main`. Its summary must say "Built with Synclone's Google client." and "Signed with Artifact Signing." Download the installer from the run's artifacts.
-2. In the trial account test_user_01, install the new build over the one that is there. Synclone starts with the same folder, drives and Settings. (The database gains two columns on first start; nothing to do.)
-3. Then in this order (`docs/MANUAL_CHECKLIST.md` has each recipe; the reasons are in D-047):
-   1. **T1**, checklist 44, on Drime: edit a synced text file in the **website's own editor**, keeping its length (one letter to a capital), and save. Within a minute with the folder open, or after **Sync now**, the file on the PC has the new text, with one "Downloaded" line. Then **the pending-local-edit case**: Pause; edit the file here in Notepad and save; edit it again in the website's editor (same length); Resume. The website's text keeps the name, yours is in a conflict copy, the website shows its own version (not yours), Conflicts (1). Do this once with your local edit the same length and once longer.
-   2. **N4** again, checklist 41: upload a picture of a few MB to Drime, wait five minutes, rename it. **No "Downloaded" line**, Modified unchanged, the outlined check returns. With D-048 nothing is read back any more: the service's log says "the service says its content is the same" when Drime moves the file's time, and there is no line "its content was compared with what was synced" for a file uploaded or downloaded by this build. (For files synced by an earlier build, Synclone asks Drime once per file for the name of its content, at the first check of their folder; if a file's time had already moved before that, it is read back once.) Tell the agent if you see "did not say which content a file holds" in the log: Drime's API did not answer, and Synclone compared content instead.
-   3. **T4**, checklist 45, with the Explorer Home recipe first (38: three times, no download), then: right-click a **cloud-only** file, **Show more options**, **Send to**, **Compressed (zipped) folder**: a zip appears, no error, the file now has the outlined check, and its "Downloaded" entry says "for the file selected in a File Explorer window". Also Windows 11's own **Compress to**, **ZIP file** on a cloud-only file. Then Home once more: still no download.
-   4. **Short regression**: a conflict on Drime and on OneDrive (pause, edit here, edit there with a different size, resume); six quick renames; rename during an upload; Free up space on a new file, then open it.
-   5. **T5**, checklist 46: with a folder open in Explorer, delete a file on OneDrive's website, wait for it to go, restore it on the website: it **appears in the open window by itself** within a minute. The same with a new file uploaded on the website.
-   6. **T2 and T3**, checklist 47: three items in the Trash. Press "Empty trash and delete from cloud", and with the question open tick one item and press "Restore selected": the question closes, "Restored." shows, two items left. Tick one, **Delete selected from the cloud**: "Delete 1 item (size) from the cloud?", confirm: only that one is gone from the website, the other is still in the Trash. Open the Trash from the tray again: no old question, no old note. Recent activity says "Synclone's Trash" and "the Windows Recycle Bin", nothing else.
-   7. **The installer paths**, checklist 43: over a running copy; uninstall with the box ticked; the all-users uninstall from the administrator's account while the trial account's Synclone is running.
-   8. **Not tested on the 7 Dec build**, still owed: the two-account case (account A has its own copy, a copy for everyone is installed as well; each uninstalls without touching the other's Synclone folder); a file of several GB (upload, Free up space, open; on Drime: check that the log shows no read-back after the upload, checklist 48); start at sign-in.
-4. Confirmed on 7 Dec and not expected to need a second look, unless something seems off: conflicts with a different-size cloud edit, N4, F3, double-click, drag to the Desktop, Open with, copy, website delete, Restore selected, Empty trash logged per file, Disconnect and reconnect, drive names on activity lines, the uninstall wording, the all-users uninstall with Synclone running, no browser warning.
-5. If all is well: create and push the tag from an up-to-date `main` (`git checkout main; git pull; git tag v0.1.0-alpha.1; git push origin v0.1.0-alpha.1`). Wait for **Windows release** (15 to 25 minutes): it creates a **draft** pre-release.
-6. If something is wrong: tell the agent, with item 7's logs.
-7. Read the draft's release notes (from `.github/release-notes.md`), keep **"Set as a pre-release"** ticked, then **Publish release**. Reply on issue #5 yourself.
-8. Remember the Google limit: until Google verifies the app (item 1), at most 100 people in total can sign in to Google Drive with Synclone's client.
+The retest is now a script that does the file work and checks it, plus one page of things only a person can do. What the kit touches and what it never does is in `scripts/retest/README.md`.
 
-Not verified by the agent, so worth a look while you are there:
-- **Everything about the real Drime.** There is no Drime test account on the development PC. T1's cause is read from your database (conf-d.txt: the same ID and size, a new time) and the fix is tested against a stand-in that edits in place that way. Whether Drime's editor always keeps the ID, and what the read-back costs on your connection, only your test shows.
-- **Send to inside the real Explorer.** The agent could not drive Explorer's Send to menu; it drove the same zip target in PowerShell (it reads the file with a plain, non-explicit request) and tested the rule with a real Explorer window, a real selection and a stand-in program named explorer.exe.
-- **What a selection now allows.** A cloud-only file that is selected in its folder's window downloads if Explorer itself reads it. Measured: selecting a file, large icons, and the preview pane read nothing. If you ever see a file download just from being clicked once, that is this rule; tell the agent what was open (preview pane, details pane, a shell extension).
-- Properties, Details tab; Send to Mail recipient, Bluetooth, Documents; reopening the Trash window from the tray while it is open.
+### One-time setup of the test account (already true today, listed so it can be rebuilt)
 
-Could be done with a Drime test account, if you want the read-back gone: Drime's own API (not rclone) has a version list per file and a `file_hash`. If one of them changes on a website edit and not on a restamp, Synclone could ask it and read nothing. The agent needs an account to see what they really return: a second Drime account with an API token in `%USERPROFILE%\.synclone-live-test\rclone.conf` (HUMAN_TODO 3 has the token steps).
+1. test_user_01 is a standard user. Synclone is installed **Just for me** and running, with the Synclone folder at `D:\Synclone`.
+2. Two drives, each connected by hand in the wizard on **one folder**, `_synclone-test`: `OneDrive_synclone-test` and `Drime_synclone-test`. The kit refuses any drive whose cloud folder is not `_synclone-test`.
+3. Nothing else: no administrator rights, no PowerShell setting to change (the commands below carry `-ExecutionPolicy Bypass` for themselves only).
+
+### Each round
+
+1. After merging: **Actions**, then **Windows release**, then **Run workflow** on `main`. Its summary must say "Built with Synclone's Google client." and "Signed with Artifact Signing." From the run's artifacts download **the installer** and **`synclone-retest-kit`**.
+2. In your own account, unzip the kit to `C:\Users\Public\synclone-retest-kit` (replace what is there) and put the installer in `C:\Users\Public` too, so the test account can read both.
+3. In the test account, open **Windows PowerShell** (not as administrator) and install the new build over the running one, checked as it goes (about 2 minutes; it presses the installer's buttons, do not click in its windows):
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File C:\Users\Public\synclone-retest-kit\installer-check.ps1 -Setup C:\Users\Public\Synclone-0.1.0-alpha.1-windows-x64-setup.exe
+   ```
+
+   Add `-AlsoUninstall` when the installer changed: it then also uninstalls keeping the settings and installs again (2 more minutes).
+4. Then the retest itself (10 to 15 minutes; do not touch the two test drives while it runs):
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File C:\Users\Public\synclone-retest-kit\retest.ps1
+   ```
+
+   Options: `-Drives Drime_synclone-test` for one drive; `-LargeFileMB 2000` adds a timed upload of that size to each drive and checks on Drime that it is not read back (off by default; it takes as long as your connection needs); `-KeepRunFolder` leaves the run's files for a look; `-TimeoutScale 2` if the connection is slow.
+5. **Paste back to the agent:** the whole of `C:\Users\Public\synclone-retest-<time>\report.txt` and of `C:\Users\Public\synclone-installer-check-<time>\report.txt`. Each starts with the build it tested and has a line `RESULT: PASSED` or `RESULT: FAILED`. If anything failed, also move the folder `C:\Users\Public\synclone-retest-<time>` (it holds `logs.zip`: the logs and database copies taken before cleanup; file names and paths, no passwords or tokens) into `C:\Users\talle\dev\Synclone\target\` and say so. Item 7's hand copy of the logs is then not needed.
+6. **The manual page**, `C:\Users\Public\synclone-retest-kit\MANUAL-CHECKS.md` (`docs/RETEST_MANUAL.md` here): about 20 minutes. It starts with `retest.ps1 -PrepareManual`, which makes the files its steps name, each already showing the icon the step needs. Parts 1 to 4 every round; part 5 (the copy for everyone and its administrator prompt, the uninstall that deletes settings, signing in again in the browser) only when the installer or the wizard changed, and once before the release. Tell the agent, per step, OK or what you saw.
+7. If all is well: create and push the tag from an up-to-date `main` (`git checkout main; git pull; git tag v0.1.0-alpha.1; git push origin v0.1.0-alpha.1`). Wait for **Windows release** (15 to 25 minutes): it creates a **draft** pre-release. The retest kit is not among its files, by design.
+8. Read the draft's release notes (from `.github/release-notes.md`), keep **"Set as a pre-release"** ticked, then **Publish release**. Reply on issue #5 yourself.
+9. Remember the Google limit: until Google verifies the app (item 1), at most 100 people in total can sign in to Google Drive with Synclone's client.
+
+### What the kit has not been shown to do
+
+- **It has never run against a real cloud.** The agent ran it only against stand-in drives on the development PC and in CI (the agent does not use your sign-ins or your Synclone folder). The first real run may fail on timing alone: a FAIL whose reason starts with "timed out after" on a slow service is more likely the kit's patience than Synclone. Paste the report either way; `-TimeoutScale 2` is the quick retry.
+- **Check 6a (Drime does not download or compare after a rename) and the large-file option exist only on the real Drime.** They are reported SKIP in the agent's runs.
+- **Check 8c disconnects each test drive and connects it again**, as you do from the tray. The kit puts back what it paused or disconnected when it ends, also after a failure. If PowerShell itself was closed mid-run, choose **Connect again** or **Resume** in the drive's tray menu.
+- If a run is interrupted, its folder `_retest-<time>` stays in both drives. Delete it in Explorer like any folder, then remove its entries from Synclone's Trash (Trash window, tick them, **Delete selected from the cloud**).
+- Still owed and not in the kit: the two-account case (account A has its own copy, a copy for everyone is installed as well; each uninstalls without touching the other's Synclone folder); start at sign-in.
 
 ## 7. If the retest goes wrong: hand the agent the trial account's logs
 
