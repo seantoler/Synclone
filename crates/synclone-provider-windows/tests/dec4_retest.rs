@@ -70,7 +70,8 @@ async fn background_readers_do_not_download_and_downloads_name_who_asked() {
     assert!(!read.contains("quarterly"), "the indexer was given the content");
     let acts = h.eng.db.activity(50).unwrap();
     assert!(
-        acts.iter().any(|a| a.message.starts_with("Did not download report.txt")
+        acts.iter().any(|a| a.message.starts_with("Not downloaded: ")
+            && a.message.ends_with(" wanted to read report.txt")
             && a.details.as_deref().unwrap_or("").contains("SearchProtocolHost.exe")),
         "Recent activity says what was refused and who asked: {:?}",
         acts.iter().map(|a| (&a.message, &a.details)).collect::<Vec<_>>()

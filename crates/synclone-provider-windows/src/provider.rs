@@ -123,7 +123,7 @@ impl Inner {
     /// A background program asked for `rel` and was refused (finding 7 of
     /// the 4 Dec retest): Recent activity says so, at most every 10 minutes
     /// per file.
-    pub fn note_refused(&self, d: &Drive, rel: &RelPath, why: &str, by: &str) {
+    pub fn note_refused(&self, d: &Drive, rel: &RelPath, why: &crate::requester::Refusal, by: &str) {
         let key = format!("{}/{}", d.id, rel);
         {
             let mut m = self.refused.lock().unwrap();
@@ -138,7 +138,7 @@ impl Inner {
             Some(d.id),
             Some(rel),
             "download",
-            &format!("Did not download {rel}: {why} asked for it, not someone opening it"),
+            &why.line(rel.as_str()),
             Some(&format!(
                 "Requested by {by}. Synclone downloads a file when you open it, not when a program reads files in the background."
             )),
