@@ -22,7 +22,7 @@ Recorded runs (2026-12-07):
 - With `SYNCLONE_WEBDRIVER=1 SYNCLONE_WEBDRIVER_TRASH=1`: `trash_selected_delete_and_no_stale_question_or_note`, `trash_empty_asks_once_and_shows_what_it_does`, `wizard_and_trash_windows_through_webdriver`: passed.
 - Before each fix, its tests were run and failed as listed above (T1: six engine tests, among them the local edit uploaded over the website's version; T4: the selected file refused; T5: the placeholder in the folder and not in the window; T2: everything deleted; T3: three names, and the question still open; T6: three tests named).
 - Measurements with the real Explorer (`tests/measure_explorer.rs` and scripts kept outside the repository): D-047. Afterwards: no `Synclone!*` registration on this PC under the owner's account, no dialog left open.
-- CI: see the pull request; recorded here once it has run on the last commit.
+- CI on PR #19 (26f4562): all six checks passed: CI on Windows, macOS and Linux, for the push and for the pull request. "Windows release" did not run: this pull request changes none of the installer files that trigger it.
 
 Not verified: anything against the real Drime (no Drime test account on this PC; T1's cause is read from the trial's database, the fix is tested against a stand-in); the Send to menu inside the real explorer.exe (its target was driven in PowerShell); the Details tab of Properties; Send to's other targets; reopening the Trash window from the real tray (the page's reset is tested, the tray's call to it is not).
 
