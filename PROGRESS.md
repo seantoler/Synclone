@@ -1,6 +1,6 @@
 # Progress
 
-_Last updated: 2026-12-08 (Windows 11 PC session; the retest kit, D-049)._
+_Last updated: 2026-12-08 (Windows 11 PC session; the retest kit, D-049; other cloud services, D-050)._
 
 ## Current work: the retest kit (D-049), then other cloud services
 
@@ -30,9 +30,21 @@ Seen in CI on the last commits (2026-12-08), recorded as they were:
 - macOS, twice: the job was cancelled by GitHub after about 15 minutes with "The job was not acquired by Runner of type hosted" (no macOS runner free). Nothing ran; the same commit's other macOS job passed.
 - The release workflow's installer-check step timed out once in its own setup (waiting for the installed copy to take its folder); it now waits 300 s and prints the service's log if that happens again. It passed on the next run.
 
-### Part B, not started
+### Part B, branch `other-clouds` (on top of `retest-kit`)
 
-After A's pull request: the audit generator and its table, the comparison method per drive with fake-cloud tests for clouds without content hashes, `docs/PROVIDERS.md` and the README section, `docs/plans/webdav.md`, the list of services that lack a sync client.
+- [x] The audit: `scripts/provider-audit.py` writes `docs/PROVIDER_AUDIT.md` and `docs/provider-audit.json` from the pinned rclone's own data (`rclone config providers`), file IDs from rclone's source (`scripts/rclone-file-ids.txt`); notes and groups are documentation and are marked so. CI checks that the files match.
+- [x] The way a drive tells changes is explicit (`compare::CompareMethod`): content hash; else size and modified time; else size with the content deciding when the time is new or missing (the service's name for the content on Drime, else reading the file back). Logged at connect, in the "Connected" entry's details, in `drive.list` and in the drive's Details window.
+- [x] Reading back when in doubt now holds for **every** drive with neither a hash nor kept times, not only Drime. Before: a restamp was a download, a restamp under a local edit a conflict copy, the Trash refused a restamped file, and a missing time counted as "unchanged". Tests: `tests/other_clouds.rs` (11; four failed before), unit tests in `compare.rs`.
+- [x] `docs/PROVIDERS.md` (tested / should work, not tested / needs care / not a place for a synced folder / wrappers) and the README section "Which cloud services work".
+- [x] `docs/plans/webdav.md`, with a first automated test against `rclone serve webdav` (`crates/synclone-rclone/tests/webdav.rs`); the feature is not built.
+- [x] `docs/plans/missing-sync-clients.md`: a plan only.
+- [ ] Not done, by design: no service was added to the wizard, nothing about WebDAV was built.
+
+Recorded runs (2026-12-08), Part B:
+- Local, Windows 11 (26300): `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace --no-fail-fast`: all passed (count in the pull request).
+- `python scripts/provider-audit.py --check`: matches rclone v1.76.0.
+
+Not verified, Part B: no service other than OneDrive and Drime has been run with Synclone; the read-back's cost on a real service other than Drime; the Details window's new line in the running app; whether rclone's data is identical on the macOS and Linux builds of the pin.
 
 ## Earlier: Drime content signal (D-048), merged as PR #20
 

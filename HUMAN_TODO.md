@@ -163,3 +163,15 @@ Vivaldi (Chrome's Safe Browsing) blocked the zip from the Actions run. The agent
 5. Report the false positive to Google. The form the agent knows of is <https://safebrowsing.google.com/safebrowsing/report_error/>, which is for a web address; give the address of the Releases page once there is one. The agent could not confirm a separate form for a single file: in Chrome itself, the blocked download's menu may offer to send the file to Google for a scan, which serves the same purpose.
 6. For Windows' own warning (SmartScreen, Defender), the place is <https://www.microsoft.com/en-us/wdsi/filesubmission>: "Software developer", then the file, then "Incorrectly detected".
 7. After the first published release, download the `.exe` from the Releases page with Vivaldi once and note what it says: a signed program under its own name is likely to be treated better than the zip from Actions, but a new file may still be called "not commonly downloaded" until more people have fetched it.
+
+## 10. Other cloud services: what only you can supply (D-050; nothing here blocks the release)
+
+Nothing in `docs/PROVIDERS.md` beyond OneDrive and Drime has been in front of a person. In the order that would tell the most:
+
+1. **Google Drive's first live retest.** Connect one folder `_synclone-test` of a Google account in the test account (name it `GoogleDrive_synclone-test`) and run the retest kit with `-Drives GoogleDrive_synclone-test`. It is the third priority service and has only ever met a stand-in.
+2. **One service from "Should work, not tested"**, if you have or want an account: Koofr is the suggestion (`docs/plans/missing-sync-clients.md`). Connect `_synclone-test` through the wizard's list of other services and run the kit on it. The drive's **Details...** window should say "By content".
+3. **One service that sets file times itself**, to see what reading back costs on a real one: MEGA has a free tier. Expect the Details window to say "By size, and by reading the file back when its time changes".
+4. **A Nextcloud or ownCloud account**, before anything of `docs/plans/webdav.md` is built.
+5. Look once at a drive's **Details...** window in the installed app: the new line "How changes are told" should read well and not be cut off. The agent has not seen it in the running app.
+
+For each: paste the kit's report. No tokens or passwords are needed by the agent.
