@@ -97,6 +97,15 @@ pub struct MockRclone {
     /// is `drime`. And as seen in the 7 Dec retest: the website's own
     /// editor saves in place, keeping the ID ([`MockRclone::edit_in_place`]).
     pub like_drime: bool,
+    /// The service reports no content hash (FTP, SMB, Mega and others;
+    /// D-050). Drime mode implies it.
+    pub no_hashes: bool,
+    /// The service does not keep the time a file is given: an upload is
+    /// stamped with the server's own time, to the second, and rclone
+    /// reports that times are not supported (Mega, Seafile, Zoho and
+    /// others; D-050). Drime mode implies it. Unlike Drime, nothing else
+    /// moves a file's time and writing over a file keeps its ID.
+    pub own_times: bool,
 }
 
 impl Default for MockRclone {
@@ -142,6 +151,57 @@ impl MockRclone {
             with_ids: true,
             version: "v1.76.0".into(),
             like_drime: false,
+            no_hashes: false,
+            own_times: false,
+        }
+    }
+
+    /// See [`MockRclone::no_hashes`].
+    pub fn without_hashes(mut self) -> Self {
+        self.no_hashes = true;
+        self
+    }
+
+    /// See [`MockRclone::own_times`].
+    pub fn with_own_times(mut self) -> Self {
+        self.own_times = true;
+        self
+    }
+
+    fn hashless(&self) -> bool {
+        self.like_drime || self.no_hashes
+    }
+
+    fn stamps_uploads(&self) -> bool {
+        self.like_drime || self.own_times
+    }
+
+    /// Stamp a cloud file with another time, as a service that sets file
+    /// times itself may do at any moment (its own processing, a restore).
+    /// The content and the ID stay.
+    pub fn restamp(&self, fs: &str, path: &str, secs_later: i64) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(o) = g
+            .stores
+            .get_mut(fs)
+            .and_then(|s| s.files.get_mut(path.trim_matches('/')))
+        {
+            o.mod_time += chrono::Duration::seconds(secs_later);
+        }
+    }
+
+    /// Write other content over a cloud file as another device would,
+    /// keeping its ID; the time moves by `secs_later` (0: within the same
+    /// second as the version before).
+    pub fn overwrite(&self, fs: &str, path: &str, data: &[u8], secs_later: i64) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(o) = g
+            .stores
+            .get_mut(fs)
+            .and_then(|s| s.files.get_mut(path.trim_matches('/')))
+        {
+            o.data = Arc::new(data.to_vec());
+            o.mod_time += chrono::Duration::seconds(secs_later);
         }
     }
 
@@ -583,7 +643,7 @@ impl MockRclone {
                 mod_time: if opts.no_mod_time { None } else { Some(o.mod_time) },
                 is_dir: false,
                 id: self.with_ids.then(|| o.id.clone()),
-                hashes: (!self.like_drime && opts.hash_types.iter().any(|h| h == "md5")).then(|| {
+                hashes: (!self.hashless() && opts.hash_types.iter().any(|h| h == "md5")).then(|| {
                     let mut m = BTreeMap::new();
                     m.insert("md5".to_string(), md5_hex(&o.data));
                     m
@@ -1046,18 +1106,14 @@ impl RcloneApi for MockRclone {
         features.insert("Move".to_string(), true);
         features.insert("DirMove".to_string(), true);
         features.insert("Purge".to_string(), true);
-        if self.like_drime {
-            return Ok(FsInfo {
-                name: fs.trim_end_matches(':').to_string(),
-                hashes: vec![],
-                precision_ns: crate::types::MODTIME_NOT_SUPPORTED,
-                features,
-            });
-        }
         Ok(FsInfo {
             name: fs.trim_end_matches(':').to_string(),
-            hashes: vec!["md5".into()],
-            precision_ns: 1,
+            hashes: if self.hashless() { vec![] } else { vec!["md5".into()] },
+            precision_ns: if self.stamps_uploads() {
+                crate::types::MODTIME_NOT_SUPPORTED
+            } else {
+                1
+            },
             features,
         })
     }
@@ -1127,7 +1183,7 @@ impl RcloneApi for MockRclone {
         self.enter("operations/copyfile")?;
         self.pause().await;
         let (data, t) = self.read_any(src_fs, src_remote, "operations/copyfile")?;
-        let t = if self.like_drime && !is_local(dst_fs) {
+        let t = if self.stamps_uploads() && !is_local(dst_fs) {
             // The server stamps its own time, to the second.
             let now = Utc::now() + chrono::Duration::seconds(self.inner.lock().unwrap().clock_offset_secs);
             DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now)

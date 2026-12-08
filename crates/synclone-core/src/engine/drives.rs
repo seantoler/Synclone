@@ -145,6 +145,27 @@ impl Engine {
         unreachable!()
     }
 
+    /// How this drive tells a changed file from an unchanged one (D-050).
+    pub fn compare_method(&self, d: &Drive) -> crate::compare::CompareMethod {
+        self.rules(d).method()
+    }
+
+    /// Say in the log how a drive that was just connected compares files,
+    /// with the facts behind it; returns the sentence for a person.
+    fn note_compare_method(&self, d: &Drive) -> String {
+        let m = self.compare_method(d);
+        tracing::info!(
+            "{} ({}): changes are told by {} (hash: {}, keeps file times: {}, time tolerance: {} ms)",
+            d.display_name,
+            d.provider_type,
+            m.key(),
+            d.hash_type.as_deref().unwrap_or("none"),
+            d.keeps_mod_times,
+            d.time_tolerance_ns / 1_000_000
+        );
+        format!("How changes are told: {}", m.describe())
+    }
+
     /// Ask the remote what it can do and store the comparison rules.
     pub async fn probe_drive(&self, drive: &mut Drive) -> Result<()> {
         let info = self.cloud(drive).fsinfo().await?;
@@ -192,11 +213,13 @@ impl Engine {
         if d.state == DriveState::Connected {
             self.provider.register_drive(&d)?;
         }
-        self.db.log_activity(
+        let how = self.note_compare_method(&d);
+        self.db.log_activity_with(
             Some(d.id),
             None,
             "drive",
             &format!("Connected {}", d.display_name),
+            Some(&how),
             false,
         );
         Ok(d)
@@ -412,11 +435,13 @@ impl Engine {
             self.resume(&d)?;
         }
         self.request_full_poll(d.id)?;
-        self.db.log_activity(
+        let how = self.note_compare_method(&d);
+        self.db.log_activity_with(
             Some(d.id),
             None,
             "drive",
             &format!("Connected {} again", d.display_name),
+            Some(&how),
             false,
         );
         Ok(d)
