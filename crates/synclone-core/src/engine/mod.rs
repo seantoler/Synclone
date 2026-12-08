@@ -141,6 +141,10 @@ pub struct Engine {
     pub(crate) busy: std::sync::Mutex<std::collections::HashSet<(crate::types::DriveId, String)>>,
     /// Hot folders per drive (D-031).
     pub(crate) hot: std::sync::Mutex<std::collections::HashMap<crate::types::DriveId, hot::HotState>>,
+    /// Per drive, how asking the service about content went last (D-048):
+    /// `None` in the value means it answered; a time means it did not, and
+    /// is not asked again before then. In memory only.
+    pub(crate) tags: std::sync::Mutex<std::collections::HashMap<crate::types::DriveId, Option<i64>>>,
 }
 
 impl Engine {
@@ -167,6 +171,7 @@ impl Engine {
             device: crate::conflict::device_name(),
             busy: Default::default(),
             hot: Default::default(),
+            tags: Default::default(),
         })
     }
 

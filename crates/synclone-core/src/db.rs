@@ -174,6 +174,12 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE items ADD COLUMN synced_sum TEXT;
     "#,
+    // 8: the service's own name for the stored content last synced, where
+    // it reports one (Drime, asked directly; D-048). A new time on the
+    // same ID and size is settled by it, without reading the file back.
+    r#"
+    ALTER TABLE items ADD COLUMN synced_tag TEXT;
+    "#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -202,6 +208,11 @@ pub struct Item {
     /// hashes whose times are not the content's (D-047). `None`: not known.
     #[serde(default)]
     pub synced_sum: Option<String>,
+    /// The service's own name for the stored content of `synced`, where it
+    /// reports one that changes with the content and with nothing else
+    /// (Drime; D-048). `None`: not known, and content is compared instead.
+    #[serde(default)]
+    pub synced_tag: Option<String>,
 }
 
 impl Item {
@@ -218,6 +229,7 @@ impl Item {
             dirty: false,
             unsyncable: None,
             synced_sum: None,
+            synced_tag: None,
         }
     }
 
@@ -313,7 +325,7 @@ fn remote_from(
     })
 }
 
-const ITEM_COLS: &str = "drive_id, path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, synced_id, synced_sum";
+const ITEM_COLS: &str = "drive_id, path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, synced_id, synced_sum, synced_tag";
 
 pub(crate) fn item_row(r: &Row) -> DbResult<Item> {
     item_from_row(r)
@@ -339,6 +351,7 @@ fn item_from_row(r: &Row) -> DbResult<Item> {
         dirty: r.get(14)?,
         unsyncable: r.get(15)?,
         synced_sum: r.get(17)?,
+        synced_tag: r.get(18)?,
     })
 }
 
@@ -640,6 +653,14 @@ impl Db {
             .optional()
     }
 
+    /// Forget every content name of a drive: its files are then as a
+    /// version of Synclone before schema 8 left them. For tests.
+    #[doc(hidden)]
+    pub fn forget_synced_tags_for_test(&self, drive: DriveId) -> DbResult<usize> {
+        self.lock()
+            .execute("UPDATE items SET synced_tag = NULL WHERE drive_id = ?1", params![drive])
+    }
+
     /// Forget every content digest of a drive: its files are then as an
     /// older version of Synclone left them (schema 6 and before). For tests.
     #[doc(hidden)]
@@ -659,14 +680,14 @@ impl Db {
         let s = it.synced.as_ref();
         let id = r.and_then(|r| r.id.clone()).or_else(|| s.and_then(|s| s.id.clone()));
         c.execute(
-            "INSERT INTO items (drive_id, path, parent_path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, last_seen_remote, synced_id, synced_sum)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+            "INSERT INTO items (drive_id, path, parent_path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, last_seen_remote, synced_id, synced_sum, synced_tag)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(drive_id, path) DO UPDATE SET
                is_dir=excluded.is_dir, remote_id=excluded.remote_id, remote_size=excluded.remote_size, remote_mtime=excluded.remote_mtime,
                remote_hash=excluded.remote_hash, local_state=excluded.local_state, pinned=excluded.pinned, synced_size=excluded.synced_size,
                synced_mtime=excluded.synced_mtime, synced_hash=excluded.synced_hash, local_size=excluded.local_size, local_mtime=excluded.local_mtime,
                dirty=excluded.dirty, unsyncable=excluded.unsyncable, last_seen_remote=excluded.last_seen_remote,
-               synced_id=excluded.synced_id, synced_sum=excluded.synced_sum",
+               synced_id=excluded.synced_id, synced_sum=excluded.synced_sum, synced_tag=excluded.synced_tag",
             params![
                 it.drive_id,
                 it.path.as_str(),
@@ -689,6 +710,7 @@ impl Db {
                 s.and_then(|s| s.id.clone()),
                 // A digest describes a synced version; without one it is void.
                 it.synced_sum.as_ref().filter(|_| s.is_some()),
+                it.synced_tag.as_ref().filter(|_| s.is_some()),
             ],
         )?;
         Ok(())
