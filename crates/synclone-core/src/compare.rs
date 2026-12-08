@@ -15,19 +15,34 @@ pub struct VersionRules {
     /// Compare by size and time only, never by hash (OneDrive for Business
     /// / SharePoint rewrite Office files on upload; PLAN.md §4.7).
     pub ignore_hash: bool,
-    /// The service gives a file a new ID whenever its content is replaced,
-    /// and its "modified" time is not the content's (Drime, D-046). With
-    /// no hash to go by, the ID then tells versions apart and the time is
-    /// not looked at.
+    /// The service's "modified" time is the entry's, not the content's:
+    /// it also moves at a rename and by itself after an upload (Drime,
+    /// D-046), and the service has no hash. A new time on the same ID and
+    /// size then says nothing either way: the website's own editor saves
+    /// in place, with the same ID (T1 of the 7 Dec retest, D-047). Such a
+    /// pair is [`Verdict::Restamped`], and the content decides.
     pub id_marks_version: bool,
 }
 
-/// Services measured to give a file a new ID when its content is replaced,
-/// while their reported time also moves for other reasons (a rename, their
-/// own processing after an upload). Only what was measured is listed: on a
-/// service that overwrites in place, trusting the ID would hide a change
-/// made in the cloud.
+/// Services whose reported time moves for reasons other than new content
+/// (a rename, their own processing after an upload), measured. On these a
+/// new ID or a new size is a new version, and a new time alone is a
+/// question ([`Verdict::Restamped`]).
 const ID_MARKS_VERSION: &[&str] = &["drime"];
+
+/// What two descriptions of a cloud file say about its content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The same version.
+    Same,
+    /// Another version.
+    Changed,
+    /// The same ID and size with another time, on a service whose time is
+    /// not the content's: unchanged (the service restamped it) or edited
+    /// in place. Only the content can tell; until it has been compared,
+    /// this is never taken as unchanged, and never uploaded over.
+    Restamped,
+}
 
 impl VersionRules {
     pub fn for_drive(d: &Drive) -> Self {
@@ -42,36 +57,50 @@ impl VersionRules {
         }
     }
 
-    /// Whether `a` and `b` are the same version. Size first, then the
+    /// Whether `a` and `b` are known to be the same version. A pair that
+    /// is only [`Verdict::Restamped`] is not: callers that can compare the
+    /// content use [`Self::compare`] and do so.
+    pub fn same(&self, a: &RemoteMeta, b: &RemoteMeta) -> bool {
+        self.compare(a, b) == Verdict::Same
+    }
+
+    /// Compare two descriptions of a cloud file. Size first, then the
     /// remote's hash when both have one, else the time within tolerance.
     /// A remote that cannot keep times still compares its own upload time:
-    /// that changes whenever the file is written. Where the ID is known to
-    /// mark the version (see [`ID_MARKS_VERSION`]), it decides instead.
-    pub fn same(&self, a: &RemoteMeta, b: &RemoteMeta) -> bool {
+    /// that changes whenever the file is written. Where that time also
+    /// moves by itself (see [`ID_MARKS_VERSION`]), another ID is another
+    /// version and another time on the same ID is [`Verdict::Restamped`].
+    pub fn compare(&self, a: &RemoteMeta, b: &RemoteMeta) -> Verdict {
+        let verdict = |same: bool| if same { Verdict::Same } else { Verdict::Changed };
         if a.is_dir != b.is_dir {
-            return false;
+            return Verdict::Changed;
         }
         if a.is_dir {
-            return true;
+            return Verdict::Same;
         }
         if a.size != b.size {
-            return false;
+            return Verdict::Changed;
         }
         if !self.ignore_hash {
             if let (Some(x), Some(y)) = (&a.hash, &b.hash) {
-                return x.eq_ignore_ascii_case(y);
+                return verdict(x.eq_ignore_ascii_case(y));
             }
         }
-        if self.id_marks_version {
-            if let (Some(x), Some(y)) = (&a.id, &b.id) {
-                return x == y;
-            }
-        }
-        match (a.mtime_ns, b.mtime_ns) {
+        let same_time = match (a.mtime_ns, b.mtime_ns) {
             (Some(x), Some(y)) => (x - y).abs() < self.tolerance_ns,
             // Nothing else to go on: same size and no times means unchanged.
             _ => true,
+        };
+        if self.id_marks_version {
+            if let (Some(x), Some(y)) = (&a.id, &b.id) {
+                return match (x == y, same_time) {
+                    (false, _) => Verdict::Changed,
+                    (true, true) => Verdict::Same,
+                    (true, false) => Verdict::Restamped,
+                };
+            }
         }
+        verdict(same_time)
     }
 }
 
@@ -135,8 +164,12 @@ mod tests {
         );
     }
 
+    /// PR #18 had "same ID and size: the same version, whatever the time"
+    /// here (`where_the_id_marks_the_version_the_time_is_not_looked_at`).
+    /// That hid an edit made in Drime's own editor (T1 of the 7 Dec
+    /// retest), so a new time on the same ID is now its own answer.
     #[test]
-    fn where_the_id_marks_the_version_the_time_is_not_looked_at() {
+    fn on_drime_a_new_time_on_the_same_id_is_neither_same_nor_changed() {
         let with_id = |size, t, id: &str| RemoteMeta {
             id: Some(id.into()),
             ..m(size, t, None)
@@ -148,19 +181,32 @@ mod tests {
             ignore_hash: false,
             id_marks_version: true,
         };
-        // Restamped by the service (a rename, its own processing).
-        assert!(drime.same(&with_id(5, 0, "a"), &with_id(5, 743_000_000_000, "a")));
+        // Restamped by the service (a rename, its own processing), or
+        // edited in place by its website's editor: not known which.
+        let (a, b) = (with_id(5, 0, "a"), with_id(5, 743_000_000_000, "a"));
+        assert_eq!(drime.compare(&a, &b), Verdict::Restamped);
+        assert!(!drime.same(&a, &b), "never taken as unchanged");
+        assert_eq!(drime.compare(&a, &with_id(5, 999_999_999, "a")), Verdict::Same);
         // Replaced within the same second, with the same size.
-        assert!(!drime.same(&with_id(5, 0, "a"), &with_id(5, 0, "b")));
-        assert!(!drime.same(&with_id(5, 0, "a"), &with_id(6, 0, "a")));
+        assert_eq!(
+            drime.compare(&with_id(5, 0, "a"), &with_id(5, 0, "b")),
+            Verdict::Changed
+        );
+        assert_eq!(
+            drime.compare(&with_id(5, 0, "a"), &with_id(6, 0, "a")),
+            Verdict::Changed
+        );
         // No ID on one side: the time, as before.
-        assert!(!drime.same(&m(5, 0, None), &with_id(5, 2_000_000_000, "a")));
+        assert_eq!(
+            drime.compare(&m(5, 0, None), &with_id(5, 2_000_000_000, "a")),
+            Verdict::Changed
+        );
         assert!(drime.same(&m(5, 0, None), &with_id(5, 0, "a")));
-        // Other services: the time still counts although the ID is the same.
+        // Other services: a new time is a new version, as before.
         let other = VersionRules {
             id_marks_version: false,
             ..drime
         };
-        assert!(!other.same(&with_id(5, 0, "a"), &with_id(5, 2_000_000_000, "a")));
+        assert_eq!(other.compare(&a, &with_id(5, 2_000_000_000, "a")), Verdict::Changed);
     }
 }

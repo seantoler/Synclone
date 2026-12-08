@@ -11,7 +11,7 @@ use synclone_rclone::{ListOpts, RcloneError};
 
 use super::index::RemoteChange;
 use super::Engine;
-use crate::compare::{remote_meta, VersionRules};
+use crate::compare::{remote_meta, Verdict, VersionRules};
 use crate::conflict::conflict_path;
 use crate::db::Item;
 use crate::types::*;
@@ -354,6 +354,8 @@ impl Engine {
         let mut it = item.expect("checked above");
         self.db.clear_freed(drive, p)?;
         it.synced = it.remote.clone();
+        // What Windows was just given is the cloud's content of this moment.
+        it.synced_sum = self.sum_to_keep(&d, p, served);
         it.local_base = Some(served);
         it.local_state = LocalState::Downloaded;
         it.dirty = false;
@@ -687,7 +689,14 @@ impl Engine {
                     Ok(Outcome::Done)
                 }
                 Some(r) => {
-                    let changed = it.remote.as_ref().map(|x| !rules.same(x, &r)).unwrap_or(true);
+                    // A new time alone (Drime) does not rewrite the
+                    // placeholder: there is no content here to compare,
+                    // and opening the file fetches what the cloud has.
+                    let changed = it
+                        .remote
+                        .as_ref()
+                        .map(|x| rules.compare(x, &r) == Verdict::Changed)
+                        .unwrap_or(true);
                     if it.local_state == LocalState::Downloaded {
                         // Freed by the OS behind our back: record it.
                         it.local_state = LocalState::Placeholder;
@@ -749,7 +758,32 @@ impl Engine {
                     }
                     return self.keep_both(d, p, Some(it), fp, r).await;
                 };
-                let remote_changed = !rules.same(&base, &r);
+                // A new time on the same ID and size, on a service whose
+                // time is not the content's (Drime): restamped by the
+                // service, or edited in place by its website's editor.
+                // The content decides, before anything else is decided
+                // from it (T1 of the 7 Dec retest).
+                let (mut it, mut base) = (it, base);
+                let remote_changed = match rules.compare(&base, &r) {
+                    Verdict::Same => false,
+                    Verdict::Changed => true,
+                    Verdict::Restamped => {
+                        let clean = (!local_changed).then_some(fp);
+                        match self.synced_content_still_there(d, p, &it, clean, &r).await? {
+                            Some(sum) => {
+                                // The same content under a new time: that
+                                // time is now the synced version's.
+                                it.synced = Some(r.clone());
+                                it.remote = Some(r.clone());
+                                it.synced_sum = Some(sum);
+                                self.db.upsert_item(&it)?;
+                                base = r.clone();
+                                false
+                            }
+                            None => true,
+                        }
+                    }
+                };
                 // Cloud-only on record (freed), and now a file of exactly the
                 // freed size and time, with no download through Synclone:
                 // nobody edited it, the OS made it a file again. That is all
@@ -1091,6 +1125,7 @@ impl Engine {
             local_base: None,
             dirty: false,
             unsyncable: None,
+            synced_sum: None,
         });
         it.unsyncable = Some(why.into());
         self.db.upsert_item(&it)?;
@@ -1112,12 +1147,81 @@ impl Engine {
             .unwrap_or_else(|| Item::new_remote(d.id, p.clone(), r.clone()));
         it.remote = Some(r.clone());
         it.synced = Some(r);
+        // The local file was just found to hold the cloud's content.
+        it.synced_sum = self.sum_to_keep(d, p, fp);
         it.local_base = Some(fp);
         it.local_state = LocalState::Downloaded;
         it.dirty = false;
         self.db.upsert_item(&it)?;
         self.provider.set_state(d, p, LocalState::Downloaded)?;
         Ok(Outcome::Done)
+    }
+
+    /// The digest to keep of the local file at `p`, which holds the content
+    /// being recorded as synced: only on a service that reports nothing
+    /// about content itself, and only if the file is still `fp` after it
+    /// was read.
+    fn sum_to_keep(&self, d: &Drive, p: &RelPath, fp: LocalFingerprint) -> Option<String> {
+        if !self.rules(d).id_marks_version {
+            return None;
+        }
+        let sum = file_sum(&self.provider.content_path(d, p)).ok()?;
+        (self.provider.local_status(d, p).ok()? == LocalStatus::File(fp)).then_some(sum)
+    }
+
+    /// The cloud reports a new time for `p` with the ID and size of the
+    /// version last synced ([`Verdict::Restamped`]). Read the cloud's copy
+    /// and say whether it is still that version's content: its digest if
+    /// so, `None` if it is other content or if nothing here can show what
+    /// was synced. That record is the digest kept at the last sync, or,
+    /// for a file synced before digests were kept, the local file itself
+    /// when it has not changed since (`clean`).
+    ///
+    /// This is the only way to tell Drime restamping a file from an edit
+    /// made in its website's editor (D-047). It costs one read of the
+    /// cloud's copy; nothing on this computer is touched.
+    pub(crate) async fn synced_content_still_there(
+        &self,
+        d: &Drive,
+        p: &RelPath,
+        it: &Item,
+        clean: Option<LocalFingerprint>,
+        now: &RemoteMeta,
+    ) -> Result<Option<String>> {
+        let (stage_dir, stage_name) = self.stage_path(d)?;
+        let staged = stage_dir.join(&stage_name);
+        let cloud_sum = async {
+            self.cloud(d)
+                .download(p, &stage_dir.display().to_string(), &stage_name)
+                .await
+                .with_context(|| format!("comparing {p} with the cloud"))?;
+            if now.size >= 0 && std::fs::metadata(&staged)?.len() as i64 != now.size {
+                // Changed again while it was read: the next look decides.
+                return Ok::<_, anyhow::Error>(None);
+            }
+            Ok(Some(file_sum(&staged)?))
+        }
+        .await;
+        let _ = std::fs::remove_file(&staged);
+        let Some(cloud_sum) = cloud_sum? else {
+            return Ok(None);
+        };
+        let known = match (&it.synced_sum, clean) {
+            (Some(s), _) => Some(s.clone()),
+            (None, Some(fp)) => self.sum_to_keep(d, p, fp),
+            (None, None) => None,
+        };
+        let same = known.as_deref() == Some(cloud_sum.as_str());
+        tracing::info!(
+            "{p} in {}: the cloud reports a new time for the same file and size; its content was compared with what was synced: {}",
+            d.display_name,
+            match (same, known.is_some()) {
+                (true, _) => "the same",
+                (false, true) => "changed",
+                (false, false) => "not known here, so taken as changed",
+            }
+        );
+        Ok(same.then_some(cloud_sum))
     }
 
     /// Whether the local file has the same content as the remote object.
@@ -1236,6 +1340,9 @@ impl Engine {
         }
         let path = self.provider.content_path(d, p);
         let (dir, name) = split_local(&path)?;
+        // What is about to be sent, for telling later whether the cloud
+        // still has it (only where the service reports nothing of the kind).
+        let sum = self.sum_to_keep(d, p, fp);
         self.cloud(d)
             .upload(&dir, &name, p)
             .await
@@ -1258,6 +1365,8 @@ impl Engine {
         it.local_base = Some(fp);
         it.local_state = LocalState::Downloaded;
         it.dirty = after != LocalStatus::File(fp);
+        // Written to while it was sent: what arrived is not known.
+        it.synced_sum = sum.filter(|_| !it.dirty);
         self.db.upsert_item(&it)?;
         self.provider.set_state(d, p, LocalState::Downloaded)?;
         self.db.log_activity_with(
@@ -1322,6 +1431,7 @@ impl Engine {
                     }
                 }
             }
+            let sum = self.rules(d).id_marks_version.then(|| file_sum(&staged).ok()).flatten();
             let fp = match self.provider.commit_download(d, p, &staged, &it.meta(), expected) {
                 Ok(fp) => fp,
                 Err(e) => {
@@ -1338,6 +1448,7 @@ impl Engine {
             let mut it = self.db.item(d.id, p)?.unwrap_or_else(|| it.clone());
             it.remote = Some(r.clone());
             it.synced = Some(r.clone());
+            it.synced_sum = sum;
             it.local_base = Some(fp);
             it.local_state = LocalState::Downloaded;
             it.dirty = false;
@@ -1559,7 +1670,11 @@ impl Engine {
     async fn cloud_changed_since_sync(&self, d: &Drive, p: &RelPath, it: &Item) -> Result<bool> {
         let Some(synced) = &it.synced else { return Ok(false) };
         Ok(match self.stat_remote(d, p).await? {
-            Some(now) => !self.rules(d).same(synced, &now),
+            Some(now) => match self.rules(d).compare(synced, &now) {
+                Verdict::Same => false,
+                Verdict::Changed => true,
+                Verdict::Restamped => self.synced_content_still_there(d, p, it, None, &now).await?.is_none(),
+            },
             None => true,
         })
     }
@@ -1885,6 +2000,23 @@ fn files_equal_streaming(a: &Path, b: &Path) -> bool {
         }
         Ok(got)
     }
+}
+
+/// SHA-256 of a file's content, in hex, read in chunks.
+pub(crate) fn file_sum(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn files_equal(a: &Path, b: &Path) -> bool {
