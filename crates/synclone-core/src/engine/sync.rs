@@ -1203,7 +1203,7 @@ impl Engine {
     /// yet. Once it fails to answer, only a question that needs an answer
     /// (a new time on a synced file) tries it again, after a while.
     pub(crate) fn tags_work(&self, d: &Drive) -> bool {
-        self.rules(d).id_marks_version && !matches!(self.tags.lock().unwrap().get(&d.id), Some(Some(_)))
+        self.rules(d).service_names_content && !matches!(self.tags.lock().unwrap().get(&d.id), Some(Some(_)))
     }
 
     /// What the service itself reports about the content of the cloud
@@ -1213,7 +1213,7 @@ impl Engine {
     /// an answer: every caller has the content comparison of D-047 to
     /// fall back on.
     pub(crate) async fn content_tag_of(&self, d: &Drive, r: &RemoteMeta) -> Option<ContentTag> {
-        if !self.rules(d).id_marks_version {
+        if !self.rules(d).service_names_content {
             return None;
         }
         let id = r.id.as_deref()?;
@@ -1259,7 +1259,7 @@ impl Engine {
     /// about content itself, and only if the file is still `fp` after it
     /// was read.
     fn sum_to_keep(&self, d: &Drive, p: &RelPath, fp: LocalFingerprint) -> Option<String> {
-        if !self.rules(d).id_marks_version {
+        if !self.rules(d).content_decides {
             return None;
         }
         let sum = file_sum(&self.provider.content_path(d, p)).ok()?;
@@ -1571,7 +1571,7 @@ impl Engine {
                     }
                 }
             }
-            let sum = self.rules(d).id_marks_version.then(|| file_sum(&staged).ok()).flatten();
+            let sum = self.rules(d).content_decides.then(|| file_sum(&staged).ok()).flatten();
             let fp = match self.provider.commit_download(d, p, &staged, &it.meta(), expected) {
                 Ok(fp) => fp,
                 Err(e) => {

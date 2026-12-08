@@ -17,6 +17,8 @@
   <div id="folder" class="muted"></div>
   <label>State</label>
   <div id="state" class="muted"></div>
+  <label>How changes are told</label>
+  <div id="compared" class="muted"></div>
   <div id="error" class="error hidden"></div>
   <div class="actions">
     <button id="close" class="left">Close</button>
@@ -46,6 +48,7 @@ async function load() {
   $('folder').textContent = drive.folder;
   $('state').textContent =
     drive.state !== 'connected' ? 'Disconnected' : drive.attention ? 'Not syncing (attention needed)' : drive.paused ? 'Paused' : 'Syncing';
+  $('compared').textContent = drive.compared_by_text || '';
   $('details').textContent = `Details: rclone remote "${drive.remote}" (${drive.type}), path ${drive.location}`; /* rclone-terms */
 }
 $('close').onclick = () => invoke('close_self');

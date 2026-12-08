@@ -1,0 +1,37 @@
+# Storage types of rclone whose files have an ID (objects implement ID()).
+# Written by scripts/provider-audit.py --source <rclone source at the pinned tag>.
+b2
+box
+cache
+chunker
+combine
+compress
+crypt
+dosya
+drime
+drive
+dropbox
+fichier
+filefabric
+filen
+gofile
+googlephotos
+hasher
+hidrive
+iclouddrive
+kdrive
+local
+mega
+onedrive
+opendrive
+pcloud
+pikpak
+premiumizeme
+protondrive
+putio
+quatrix
+shade
+sharefile
+sugarsync
+union
+zoho

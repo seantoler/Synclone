@@ -674,6 +674,11 @@ impl Daemon {
                         "folder": self.folder(&d),
                         // The folder of the cloud it shows ("" = all of it).
                         "cloud_folder": d.root_path,
+                        // How it tells a changed file from an unchanged
+                        // one (D-050): a word for programs, a sentence
+                        // for the drive's details.
+                        "compared_by": self.engine.compare_method(&d).key(),
+                        "compared_by_text": self.engine.compare_method(&d).describe(),
                         "location": d.location(),
                         "attention": d.attention,
                     }));

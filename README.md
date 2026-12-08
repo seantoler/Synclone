@@ -48,6 +48,18 @@ Google is still reviewing Synclone. Until that is done, signing in to Google Dri
 - **When the tray says "Attention needed"**, click that line to see what needs you.
 - **If the folder you connected is renamed or deleted in the cloud**, the tray says **Attention needed**. That drive stops syncing, and nothing on your computer is removed. The drive's **Details…** window explains what to do.
 
+## Which cloud services work
+
+Tested by a person, on Windows: **OneDrive** and **Drime**. **Google Drive** is the third priority service; it is built and tested against a stand-in, and its first test on a real account is still to come.
+
+Synclone can connect many more (Dropbox, Box, pCloud, Koofr, Jottacloud, an SFTP server or a NAS, and others), and nobody has tested those yet. What matters for a synced folder is whether Synclone can tell a changed file from an unchanged one without downloading it:
+
+- **Should work, not tested:** services that report a checksum of each file, or keep the time a file is given.
+- **Needs care:** services that do neither (Synclone then re-reads a file when it is unsure, which is safe but uses more data), services that allow two files with one name, storage without real folders (Amazon S3 and the like), and WebDAV servers, where it depends on the server.
+- **Not suitable:** photo libraries, read-only sources and the like.
+
+The drive's **Details…** window says how changes are told for that drive. The list of services, group by group, with the reasons: [docs/PROVIDERS.md](docs/PROVIDERS.md). If you try an untested service, start with one test folder and keep other copies.
+
 ## Deleting files, and Synclone's Trash
 
 Deleting a file or folder in the Synclone folder **does not delete it from the cloud**. It goes to **Synclone's Trash** (tray menu, then **Trash (N)…**) and waits there:
