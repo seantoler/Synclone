@@ -94,10 +94,16 @@ impl RcloneDaemon {
         // The free port is found by binding and letting go of it, so
         // another program can take it before rclone does; rclone then exits
         // at once. Try a new port then (seen in CI with tests in parallel).
+        // The same race has a second face: the other program is another
+        // rclone, it answers first on that port, and it does not know our
+        // password (401; seen in CI on 2026-12-08). Our own rclone has been
+        // stopped by then; a new port is the answer there too.
         let mut tries = 0;
         loop {
             match Self::start_once(cfg.clone()).await {
-                Err(e) if tries < 2 && e.message.contains("exited right away") => {
+                Err(e)
+                    if tries < 2 && (e.message.contains("exited right away") || e.kind == ErrorKind::Unauthorized) =>
+                {
                     tries += 1;
                     tracing::info!("rclone did not start ({e}); trying another port");
                 }

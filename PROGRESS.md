@@ -25,6 +25,11 @@ Recorded runs (2026-12-08):
 
 Not verified: everything about real clouds (timeouts, check 6a, the large-file option); `-RemoveManual` in a later process than `-PrepareManual`; `installer-check.ps1` in a standard account with real drives (the runner is an administrator with no cloud connected and an unsigned build; there it is run with `-AllowUnsigned` and the administrator condition lifted).
 
+Seen in CI on the last commits (2026-12-08), recorded as they were:
+- Windows, one of two runs of b2d4d49: `a_new_folder_is_taken_over_once_the_old_service_lets_go` failed in its setup with "rclone starts: 401 Unauthorized". Two rclone services started in parallel met on one port; the start already tried another port when rclone "exited right away", and now does so for this shape too. No test forces the race.
+- macOS, twice: the job was cancelled by GitHub after about 15 minutes with "The job was not acquired by Runner of type hosted" (no macOS runner free). Nothing ran; the same commit's other macOS job passed.
+- The release workflow's installer-check step timed out once in its own setup (waiting for the installed copy to take its folder); it now waits 300 s and prints the service's log if that happens again. It passed on the next run.
+
 ### Part B, not started
 
 After A's pull request: the audit generator and its table, the comparison method per drive with fake-cloud tests for clouds without content hashes, `docs/PROVIDERS.md` and the README section, `docs/plans/webdav.md`, the list of services that lack a sync client.
