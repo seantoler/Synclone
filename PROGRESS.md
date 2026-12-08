@@ -1,6 +1,30 @@
 # Progress
 
-_Last updated: 2026-12-06 (Windows 11 PC session; what the 6 Dec retest found, D-046)._
+_Last updated: 2026-12-07 (Windows 11 PC session; what the 7 Dec retest found, D-047)._
+
+## Current work: what the 7 Dec retest found (D-047)
+
+The owner retested the signed release run 47756441844 (dcdd0fb, with PR #18) in the trial account test_user_01. The version stays `0.1.0-alpha.1`; no tag, nothing published. One PR on branch `dec7-retest-fixes`; **not to be merged without the owner's yes**. Each item's test failed before its fix unless it says otherwise.
+
+- [x] T1 (blocker). A same-size edit made in Drime's website editor keeps the file's ID and was read as unchanged. A new time on the same ID and size is now settled by content: the cloud's copy is read and compared with a SHA-256 kept at the last sync (schema 7). Tests, engine (`synclone-provider-stub` `tests/dec7_retest.rs`, fake cloud in Drime mode with `edit_in_place`): `a_same_size_edit_in_drimes_editor_is_downloaded`, `the_open_folders_check_notices_a_same_size_edit_too`, `an_edit_here_on_top_of_an_in_place_edit_there_makes_a_conflict_copy` (a same-size and a longer local edit; before the fix the website's version was overwritten), `a_restamp_is_checked_once_and_changes_nothing_here`, `files_synced_by_an_older_version_are_verified_or_kept_twice`, `emptying_the_trash_never_deletes_a_file_edited_in_place_meanwhile` (all six failed before); `a_cloud_only_file_edited_in_place_opens_with_the_new_content` and `an_edit_here_after_a_restamp_is_checked_then_uploaded` passed before and guard. Unit: `on_drime_a_new_time_on_the_same_id_is_neither_same_nor_changed` (rewritten from PR #18's rule), `migration_7_adds_the_synced_contents_digest`. Layer 3 guard: `on_a_drime_like_drive_a_same_size_cloud_edit_arrives_and_conflicts`. **Changed assertions, not weakened behaviour:** `an_uploaded_file_is_not_downloaded_when_drime_restamps_it` and `the_next_cloud_checks_report_no_change_after_a_restamp` (`dec6_retest.rs`) said "no transfer at all"; they now say "one read of the cloud's copy, no upload", because that read is the fix. Everything else N4 asserts is unchanged: no "Downloaded" line, no "changed" count, the local file and its time untouched, a rename transfers nothing.
+- [x] T4. A plain read by explorer.exe is served when the file is selected in the Explorer window showing its folder. Tests: unit `explorer_gets_a_file_the_person_has_selected`; layer 3 `explorer_reading_the_file_a_person_selected_downloads_it` (a real Explorer window with a selection, a stand-in named explorer.exe reading; failed before; needs `SYNCLONE_EXPLORER_WINDOW_TEST=1`), `the_send_to_zip_target_zips_a_cloud_only_file` (the real Send to target, driven in PowerShell; a guard, it passed before). `explorer_reading_a_file_by_itself_downloads_nothing` (Home's case) still passes.
+- [x] T5. Explorer is told about each new placeholder. Tests, layer 3: `a_file_restored_in_the_cloud_appears_in_the_open_window` (reads the real window's list; with `SYNCLONE_EXPLORER_WINDOW_TEST=1`), `explorer_is_told_about_a_new_cloud_file` (runs in CI). Both failed before.
+- [x] T2. "Delete selected from the cloud". Tests: engine `deleting_selected_entries_from_the_cloud_leaves_the_rest`; app `deleting_selected_trash_items_leaves_the_others` (failed before: it would have deleted everything); WebDriver, below.
+- [x] T3. No stale question or note; one name for each trash. Tests: engine `each_trash_is_called_by_one_name` (failed before); WebDriver `trash_selected_delete_and_no_stale_question_or_note` (failed before; `SYNCLONE_WEBDRIVER=1 SYNCLONE_WEBDRIVER_TRASH=1`, not in CI).
+- [x] T6. Three tests that register a second account now unregister it however they end. Tests: `every_test_that_registers_its_own_account_unregisters_it_whatever_happens` (failed before, naming the three), `a_test_that_stops_halfway_leaves_no_registration`.
+- [x] T7. "Not downloaded: File Explorer wanted a preview of X". Test: unit `a_refusal_reads_plainly`; the layer 3 tests of 4 and 6 Dec assert the new line.
+- [x] HUMAN_TODO 6 rewritten with the next retest order; `docs/MANUAL_CHECKLIST.md` 44 to 47 new, 38 and 40 reworded; README's Trash section.
+- [ ] The owner's retest (HUMAN_TODO 6).
+
+Recorded runs (2026-12-07):
+- Local, Windows 11 (26300): `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace --no-fail-fast`: 291 passed, 0 failed (layer 3 included).
+- With `SYNCLONE_EXPLORER_WINDOW_TEST=1` (real Explorer windows): `dec7_retest` 7, `dec6_retest` 6, `dec5_retest` 6, `cloud_files` 13 (without the 5 GiB one): all passed.
+- With `SYNCLONE_WEBDRIVER=1 SYNCLONE_WEBDRIVER_TRASH=1`: `trash_selected_delete_and_no_stale_question_or_note`, `trash_empty_asks_once_and_shows_what_it_does`, `wizard_and_trash_windows_through_webdriver`: passed.
+- Before each fix, its tests were run and failed as listed above (T1: six engine tests, among them the local edit uploaded over the website's version; T4: the selected file refused; T5: the placeholder in the folder and not in the window; T2: everything deleted; T3: three names, and the question still open; T6: three tests named).
+- Measurements with the real Explorer (`tests/measure_explorer.rs` and scripts kept outside the repository): D-047. Afterwards: no `Synclone!*` registration on this PC under the owner's account, no dialog left open.
+- CI: see the pull request; recorded here once it has run on the last commit.
+
+Not verified: anything against the real Drime (no Drime test account on this PC; T1's cause is read from the trial's database, the fix is tested against a stand-in); the Send to menu inside the real explorer.exe (its target was driven in PowerShell); the Details tab of Properties; Send to's other targets; reopening the Trash window from the real tray (the page's reset is tested, the tray's call to it is not).
 
 ## Current work: what the 6 Dec retest found (D-046)
 

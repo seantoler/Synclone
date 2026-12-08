@@ -53,7 +53,8 @@ Google is still reviewing Synclone. Until that is done, signing in to Google Dri
 Deleting a file or folder in the Synclone folder **does not delete it from the cloud**. It goes to **Synclone's Trash** (tray menu, then **Trash (N)…**) and waits there:
 
 - **Restore** brings it back.
-- **Empty trash and delete from cloud** deletes it from the cloud, after asking you to confirm. It uses the service's own trash where it has one (Google Drive and OneDrive do), so you can still get it back from the service's website for a while.
+- **Delete selected from the cloud** deletes only the items you ticked, after asking you to confirm.
+- **Empty trash and delete from cloud** deletes everything in the Trash from the cloud, after asking you to confirm. It uses the service's own trash where it has one (Google Drive and OneDrive do), so you can still get it back from the service's website for a while.
 - If the file changed in the cloud after you deleted it here, emptying the trash keeps it and restores it instead.
 
 Files deleted in the cloud are removed here too. If you had downloaded them, the local copy goes to the Windows Recycle Bin.

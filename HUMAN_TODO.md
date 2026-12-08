@@ -35,6 +35,10 @@ Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRoot
 
 Only keys whose account starts with `test-` are touched; the real app uses the account `default`.
 
+`test-20108-probe` (7 Dec, removed by you): it came from `a_leftover_probe_registration_is_swept`, which registered a second account and removed it only in its last lines; two other tests did the same. All three now remove it however they end, and a test checks that every test registering its own account does (D-047). After this session's runs the registry holds no `Synclone!*` entry under your account.
+
+One thing the agent changed in **your** Explorer on 7 Dec, to measure the preview pane: it switched the pane on and off again with Alt+P in a test window. The pane is off as before, but Windows now stores that choice (`HKCU\...\Explorer\Modules\GlobalSettings\DetailsContainer`), where before there was no stored value. Nothing to do unless your preview or details pane behaves differently from what you expect.
+
 Still yours to delete, if they exist (the agent may not delete outside temp folders and the repository):
 - `C:\Users\talle\Synclone-trial` (the old trial script's folder);
 - `Read me - Synclone was removed.txt` in the repository root (from 4 Dec, D-044). The repository is now at `C:\Users\talle\dev\Synclone`, so it no longer shares a path with Synclone's default folder (`%USERPROFILE%\Synclone`);
@@ -53,36 +57,34 @@ The release workflow (`.github/workflows/release.yml`) reads the Google OAuth cl
    (If you set them for the machine rather than your user, use `'Machine'`.)
 5. Check: **Actions**, then **Windows release**, then **Run workflow** on `main`. The run's summary says "Built with Synclone's Google client." (and not the warning). Its artifact is a test installer you can ignore.
 
-## 6. Rebuild 0.1.0-alpha.1 and retest (the 6 Dec retest fixes, D-046), then publish
+## 6. Rebuild 0.1.0-alpha.1 and retest (the 7 Dec retest fixes, D-047), then publish
 
-Nothing has been published, so the version stays 0.1.0-alpha.1. **Do not push a tag yet.** The agent does not merge: merging the `dec6-retest-fixes` pull request is your yes.
+Nothing has been published, so the version stays 0.1.0-alpha.1. **Do not push a tag yet.** The agent does not merge: merging the `dec7-retest-fixes` pull request is your yes.
 
-1. After merging the pull request: **Actions**, then **Windows release**, then **Run workflow** on `main`. Its summary must say "Built with Synclone's Google client." and "Signed with Artifact Signing." Download the installer from the run's artifacts. If the browser blocks the download, see item 9.
-2. In the trial account test_user_01, with Synclone **running**, install the new build over the one that is there. Expect: Welcome, Next, installing, Finish; no message about "killing" Synclone (N1); no "Create desktop shortcut" box on the last page (N2). Synclone starts with the same folder, drives and Settings.
-3. Then in this order (`docs/MANUAL_CHECKLIST.md` has each recipe; the reasons are in D-046):
-   1. **N4**, checklist 41: on Drime, upload a picture of a few MB, wait two minutes, rename it; a small file and an empty file too. No "Downloaded" line follows, the file's Modified date does not change, the outlined check returns by itself after the rename. Then replace a file's content on Drime's website: that one does download.
-   2. **F3**, checklist 38: the Home recipe three times (no download), then everything that must still work: double-click, Open with, copy and paste, drag to the Desktop, cut and paste, Send to Compressed folder, the preview pane. Open one "Downloaded" entry: it says who opened the file and "Explicit request" or "Not an explicit request".
-   3. **Short regression of F9 and F6**, checklist 34 and 35: New, Text Document, type, save, Free up space, open: your text. Rename and delete right after New, three times: no red line.
-   4. **Not tested on the 6 Dec build**, so still owed:
-      - pause, and a conflict (checklist 27 and 10), **on Drime as well as OneDrive**: N4 changed how Drime versions are compared, and the automatic Drime-like conflict test timed out once in CI before this round. Edit the same file on the website (or another PC) and here while paused, resume: the cloud's version keeps the name, yours becomes a conflict copy, nothing is lost;
-      - delete and restore on the website (24);
-      - Empty trash asks first and says what it does;
-      - Disconnect and Connect again keeps the drive's folder;
-      - the Synclone folder on a removable drive is refused (22);
-      - the two-account case: account A has its own copy (**Just for me**) and a copy for everyone is installed as well; each uninstalls without touching the other's Synclone folder;
-      - a file of several GB: upload, Free up space, open.
-   5. **Installer items**, checklist 43 and 42: the uninstaller's page (N3, N5: short box, two lines under it); uninstall with the box ticked: `%LOCALAPPDATA%\Synclone` is gone; the all-users uninstall from the administrator's account **while the trial account's Synclone is still running** (switch user, do not sign out): `C:\Program Files\Synclone` is gone, no `rclone.exe` left running or on disk, no `state.db-shm` or `-wal` in the trial account (N6). Recent activity lines name their drive (N7).
-4. What was confirmed fixed on 6 Dec and is not expected to need a second look, unless something seems off: F11, F1, F12, F10, F4, reinstalling keeps the folder and one-folder drives, the folder step first when settings are missing but sign-ins exist, the all-users uninstall from another account.
+1. After merging the pull request: **Actions**, then **Windows release**, then **Run workflow** on `main`. Its summary must say "Built with Synclone's Google client." and "Signed with Artifact Signing." Download the installer from the run's artifacts.
+2. In the trial account test_user_01, install the new build over the one that is there. Synclone starts with the same folder, drives and Settings. (The database gains one column on first start; nothing to do.)
+3. Then in this order (`docs/MANUAL_CHECKLIST.md` has each recipe; the reasons are in D-047):
+   1. **T1**, checklist 44, on Drime: edit a synced text file in the **website's own editor**, keeping its length (one letter to a capital), and save. Within a minute with the folder open, or after **Sync now**, the file on the PC has the new text, with one "Downloaded" line. Then **the pending-local-edit case**: Pause; edit the file here in Notepad and save; edit it again in the website's editor (same length); Resume. The website's text keeps the name, yours is in a conflict copy, the website shows its own version (not yours), Conflicts (1). Do this once with your local edit the same length and once longer.
+   2. **N4** again, checklist 41: upload a picture of a few MB to Drime, wait five minutes, rename it. **No "Downloaded" line**, Modified unchanged, the outlined check returns. New this round: some minutes after the upload Synclone reads the file back from Drime once to compare it (nothing shows in Recent activity; the service's log says "its content was compared with what was synced: the same"). Tell the agent if that read is a problem for large files.
+   3. **T4**, checklist 45, with the Explorer Home recipe first (38: three times, no download), then: right-click a **cloud-only** file, **Show more options**, **Send to**, **Compressed (zipped) folder**: a zip appears, no error, the file now has the outlined check, and its "Downloaded" entry says "for the file selected in a File Explorer window". Also Windows 11's own **Compress to**, **ZIP file** on a cloud-only file. Then Home once more: still no download.
+   4. **Short regression**: a conflict on Drime and on OneDrive (pause, edit here, edit there with a different size, resume); six quick renames; rename during an upload; Free up space on a new file, then open it.
+   5. **T5**, checklist 46: with a folder open in Explorer, delete a file on OneDrive's website, wait for it to go, restore it on the website: it **appears in the open window by itself** within a minute. The same with a new file uploaded on the website.
+   6. **T2 and T3**, checklist 47: three items in the Trash. Press "Empty trash and delete from cloud", and with the question open tick one item and press "Restore selected": the question closes, "Restored." shows, two items left. Tick one, **Delete selected from the cloud**: "Delete 1 item (size) from the cloud?", confirm: only that one is gone from the website, the other is still in the Trash. Open the Trash from the tray again: no old question, no old note. Recent activity says "Synclone's Trash" and "the Windows Recycle Bin", nothing else.
+   7. **The installer paths**, checklist 43: over a running copy; uninstall with the box ticked; the all-users uninstall from the administrator's account while the trial account's Synclone is running.
+   8. **Not tested on the 7 Dec build**, still owed: the two-account case (account A has its own copy, a copy for everyone is installed as well; each uninstalls without touching the other's Synclone folder); a file of several GB (upload, Free up space, open; on Drime this now includes the read-back of point 2); start at sign-in.
+4. Confirmed on 7 Dec and not expected to need a second look, unless something seems off: conflicts with a different-size cloud edit, N4, F3, double-click, drag to the Desktop, Open with, copy, website delete, Restore selected, Empty trash logged per file, Disconnect and reconnect, drive names on activity lines, the uninstall wording, the all-users uninstall with Synclone running, no browser warning.
 5. If all is well: create and push the tag from an up-to-date `main` (`git checkout main; git pull; git tag v0.1.0-alpha.1; git push origin v0.1.0-alpha.1`). Wait for **Windows release** (15 to 25 minutes): it creates a **draft** pre-release.
 6. If something is wrong: tell the agent, with item 7's logs.
 7. Read the draft's release notes (from `.github/release-notes.md`), keep **"Set as a pre-release"** ticked, then **Publish release**. Reply on issue #5 yourself.
 8. Remember the Google limit: until Google verifies the app (item 1), at most 100 people in total can sign in to Google Drive with Synclone's client.
 
 Not verified by the agent, so worth a look while you are there:
-- **Everything about the real Drime.** There is no Drime test account on the development PC. N4 was worked out from your logs and database and is tested against a stand-in that behaves as they show (no times kept, a new time at a rename and by itself after an upload, a new ID when content is replaced). If Drime ever gives a *changed* file the same ID and the same size, Synclone would not notice that change; your f9-drime.txt edit shows a new ID, which is what the fix relies on.
-- **F3 on the real Home page.** It did not reproduce on the development PC, where Home's "Recommended" section is switched off; the fix follows your log. Also not tried with a real mouse: drag to the Desktop, Send to Compressed folder, the preview pane.
-- The installer changes ran only in CI's account and as a local build whose uninstaller page was opened and cancelled; the administrator prompts (UAC) and the switch-user case of N6 were never met there.
-- If you use a clipboard manager (Raycast does this on the development PC): copying a cloud-only file in Explorer downloads it at once, because the manager reads every copied file. Recent activity names it under the entry ("Opened by ...").
+- **Everything about the real Drime.** There is no Drime test account on the development PC. T1's cause is read from your database (conf-d.txt: the same ID and size, a new time) and the fix is tested against a stand-in that edits in place that way. Whether Drime's editor always keeps the ID, and what the read-back costs on your connection, only your test shows.
+- **Send to inside the real Explorer.** The agent could not drive Explorer's Send to menu; it drove the same zip target in PowerShell (it reads the file with a plain, non-explicit request) and tested the rule with a real Explorer window, a real selection and a stand-in program named explorer.exe.
+- **What a selection now allows.** A cloud-only file that is selected in its folder's window downloads if Explorer itself reads it. Measured: selecting a file, large icons, and the preview pane read nothing. If you ever see a file download just from being clicked once, that is this rule; tell the agent what was open (preview pane, details pane, a shell extension).
+- Properties, Details tab; Send to Mail recipient, Bluetooth, Documents; reopening the Trash window from the tray while it is open.
+
+Could be done with a Drime test account, if you want the read-back gone: Drime's own API (not rclone) has a version list per file and a `file_hash`. If one of them changes on a website edit and not on a restamp, Synclone could ask it and read nothing. The agent needs an account to see what they really return: a second Drime account with an API token in `%USERPROFILE%\.synclone-live-test\rclone.conf` (HUMAN_TODO 3 has the token steps).
 
 ## 7. If the retest goes wrong: hand the agent the trial account's logs
 

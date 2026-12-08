@@ -452,3 +452,93 @@ async fn a_test_that_stops_halfway_leaves_no_registration() {
     assert!(stopped.is_err());
     assert!(!registered(), "the registration outlived the test that made it");
 }
+
+// ------------------------------------------------------------------
+// T1: a same-size edit in Drime's website editor
+// ------------------------------------------------------------------
+
+/// T1 on a real sync root, as a guard: on a drive compared as Drime is,
+/// conf-d.txt ("cloud edit here", 15 bytes) is edited in the cloud to
+/// "cloud edit HERE" (15 bytes). It comes down; and with an edit made here
+/// while paused, resuming keeps both: the cloud's version under the name,
+/// this computer's in a conflict copy, nothing uploaded over the cloud's.
+///
+/// The engine tests (`synclone-provider-stub` `dec7_retest`) are the ones
+/// that fail without the fix: the fake cloud here is a folder, which has
+/// no file IDs, so the in-place edit that keeps its ID cannot be staged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_a_drime_like_drive_a_same_size_cloud_edit_arrives_and_conflicts() {
+    require_cloud_files!();
+    let h = harness().await;
+    let mut d = h.eng.drive(h.d.id).unwrap();
+    d.hash_type = None;
+    d.keeps_mod_times = false;
+    d.provider_type = "drime".into();
+    h.eng.db.update_drive(&d).unwrap();
+    let dir = h.local("");
+    ps(&format!("Get-ChildItem -LiteralPath {} | Out-Null", q(&dir)));
+    let file = dir.join("conf-d.txt");
+    std::fs::write(&file, b"cloud edit here").unwrap();
+    wait_for("uploaded", 30, || {
+        h.cloud_file("conf-d.txt").as_deref() == Some(&b"cloud edit here"[..])
+    })
+    .await;
+    wait_for("nothing left to do", 20, || {
+        h.eng.db.ops_for(h.d.id).unwrap().is_empty()
+    })
+    .await;
+
+    // Edited on the website: the same size, other content, a later time.
+    let later = |secs: u64| std::time::SystemTime::now() + Duration::from_secs(secs);
+    let edit_in_cloud = |data: &[u8], secs: u64| {
+        let p = h.cloud_path("conf-d.txt");
+        std::fs::write(&p, data).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(later(secs))
+            .unwrap();
+    };
+    edit_in_cloud(b"cloud edit HERE", 480);
+    h.poll().await;
+    wait_for("the website's edit arrives", 30, || {
+        std::fs::read(&file).ok().as_deref() == Some(&b"cloud edit HERE"[..])
+    })
+    .await;
+    wait_for("nothing left to do", 20, || {
+        h.eng.db.ops_for(h.d.id).unwrap().is_empty()
+    })
+    .await;
+
+    // Paused; edited here and, with the same size, on the website; resumed.
+    h.eng.set_paused(h.d.id, true).unwrap();
+    std::fs::write(&file, b"local edit here").unwrap();
+    edit_in_cloud(b"CLOUD EDIT HERE", 960);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    h.eng.set_paused(h.d.id, false).unwrap();
+    h.poll().await;
+    let copy = || {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().contains("(conflict"))
+    };
+    wait_for("the conflict copy", 30, || copy().is_some()).await;
+    wait_for("nothing left to do", 30, || {
+        h.eng.db.ops_for(h.d.id).unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        h.cloud_file("conf-d.txt").as_deref(),
+        Some(&b"CLOUD EDIT HERE"[..]),
+        "the website's version was uploaded over: {:?}",
+        activity(&h)
+    );
+    wait_for("the website's version under the name", 20, || {
+        std::fs::read(&file).ok().as_deref() == Some(&b"CLOUD EDIT HERE"[..])
+    })
+    .await;
+    assert_eq!(std::fs::read(copy().unwrap()).unwrap(), b"local edit here");
+}
