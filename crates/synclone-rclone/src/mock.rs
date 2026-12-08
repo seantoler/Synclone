@@ -86,7 +86,8 @@ pub struct MockRclone {
     /// time, to the second). And as seen in the 6 Dec retest's database
     /// (D-046): a file whose content is replaced gets a new ID, a rename
     /// keeps the ID and stamps the rename's time, and the remote's type
-    /// is `drime`.
+    /// is `drime`. And as seen in the 7 Dec retest: the website's own
+    /// editor saves in place, keeping the ID ([`MockRclone::edit_in_place`]).
     pub like_drime: bool,
 }
 
@@ -251,6 +252,23 @@ impl MockRclone {
             .and_then(|s| s.files.get_mut(path.trim_matches('/')))
         {
             o.id = id.to_string();
+        }
+    }
+
+    /// Change a file's content where it is, as the editor built into
+    /// Drime's website does (T1 of the 7 Dec retest): the file keeps its
+    /// ID, and its time becomes the time of the save, to the second,
+    /// `secs_later` after the time it had.
+    pub fn edit_in_place(&self, fs: &str, path: &str, data: &[u8], secs_later: i64) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(o) = g
+            .stores
+            .get_mut(fs)
+            .and_then(|s| s.files.get_mut(path.trim_matches('/')))
+        {
+            o.data = Arc::new(data.to_vec());
+            let t = o.mod_time.timestamp() + secs_later.max(1);
+            o.mod_time = DateTime::from_timestamp(t, 0).unwrap_or(o.mod_time);
         }
     }
 

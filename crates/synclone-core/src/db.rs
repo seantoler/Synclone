@@ -167,6 +167,13 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE items ADD COLUMN synced_id TEXT;
     UPDATE items SET synced_id = remote_id WHERE synced_size IS NOT NULL;
     "#,
+    // 7: a digest (SHA-256) of the content last synced, kept for files on
+    // a service that reports nothing about a file's content (Drime; T1 of
+    // the 7 Dec retest, D-047). A new time on the same ID and size is then
+    // checked against it. Rows from before start without one.
+    r#"
+    ALTER TABLE items ADD COLUMN synced_sum TEXT;
+    "#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -190,6 +197,11 @@ pub struct Item {
     pub local_base: Option<LocalFingerprint>,
     pub dirty: bool,
     pub unsyncable: Option<String>,
+    /// SHA-256 of the content last synced (`synced`), where Synclone has
+    /// read it: the only record of that content on a service without
+    /// hashes whose times are not the content's (D-047). `None`: not known.
+    #[serde(default)]
+    pub synced_sum: Option<String>,
 }
 
 impl Item {
@@ -205,6 +217,7 @@ impl Item {
             local_base: None,
             dirty: false,
             unsyncable: None,
+            synced_sum: None,
         }
     }
 
@@ -300,7 +313,7 @@ fn remote_from(
     })
 }
 
-const ITEM_COLS: &str = "drive_id, path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, synced_id";
+const ITEM_COLS: &str = "drive_id, path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, synced_id, synced_sum";
 
 pub(crate) fn item_row(r: &Row) -> DbResult<Item> {
     item_from_row(r)
@@ -325,6 +338,7 @@ fn item_from_row(r: &Row) -> DbResult<Item> {
         },
         dirty: r.get(14)?,
         unsyncable: r.get(15)?,
+        synced_sum: r.get(17)?,
     })
 }
 
@@ -626,6 +640,14 @@ impl Db {
             .optional()
     }
 
+    /// Forget every content digest of a drive: its files are then as an
+    /// older version of Synclone left them (schema 6 and before). For tests.
+    #[doc(hidden)]
+    pub fn forget_synced_sums_for_test(&self, drive: DriveId) -> DbResult<usize> {
+        self.lock()
+            .execute("UPDATE items SET synced_sum = NULL WHERE drive_id = ?1", params![drive])
+    }
+
     pub fn upsert_item(&self, it: &Item) -> DbResult<()> {
         let c = self.lock();
         Self::upsert_item_on(&c, it)
@@ -637,14 +659,14 @@ impl Db {
         let s = it.synced.as_ref();
         let id = r.and_then(|r| r.id.clone()).or_else(|| s.and_then(|s| s.id.clone()));
         c.execute(
-            "INSERT INTO items (drive_id, path, parent_path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, last_seen_remote, synced_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            "INSERT INTO items (drive_id, path, parent_path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, last_seen_remote, synced_id, synced_sum)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(drive_id, path) DO UPDATE SET
                is_dir=excluded.is_dir, remote_id=excluded.remote_id, remote_size=excluded.remote_size, remote_mtime=excluded.remote_mtime,
                remote_hash=excluded.remote_hash, local_state=excluded.local_state, pinned=excluded.pinned, synced_size=excluded.synced_size,
                synced_mtime=excluded.synced_mtime, synced_hash=excluded.synced_hash, local_size=excluded.local_size, local_mtime=excluded.local_mtime,
                dirty=excluded.dirty, unsyncable=excluded.unsyncable, last_seen_remote=excluded.last_seen_remote,
-               synced_id=excluded.synced_id",
+               synced_id=excluded.synced_id, synced_sum=excluded.synced_sum",
             params![
                 it.drive_id,
                 it.path.as_str(),
@@ -665,6 +687,8 @@ impl Db {
                 it.unsyncable,
                 now_ms(),
                 s.and_then(|s| s.id.clone()),
+                // A digest describes a synced version; without one it is void.
+                it.synced_sum.as_ref().filter(|_| s.is_some()),
             ],
         )?;
         Ok(())
@@ -1167,6 +1191,46 @@ mod tests {
             attention: None,
         })
         .unwrap()
+    }
+
+    /// Schema 7 (D-047): rows from before have no digest of what was
+    /// synced; one that is stored is read back, and goes with the synced
+    /// version it describes.
+    #[test]
+    fn migration_7_adds_the_synced_contents_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            for m in &MIGRATIONS[..6] {
+                c.execute_batch(m).unwrap();
+            }
+            c.pragma_update(None, "user_version", 6).unwrap();
+            c.execute(
+                "INSERT INTO drives (id, remote_name, display_name, added_at) VALUES (2, 'drime', 'Drime', 1)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO items (drive_id, path, parent_path, is_dir, remote_id, remote_size, remote_mtime, local_state, synced_size, synced_mtime, synced_id)
+                 VALUES (2, 'conf-d.txt', '', 0, '1299175556', 15, 9, 'downloaded', 15, 7, '1299175556')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.schema_version(), MIGRATIONS.len() as i64);
+        let path = RelPath::new("conf-d.txt").unwrap();
+        let mut it = db.item(2, &path).unwrap().unwrap();
+        assert_eq!(it.synced_sum, None);
+        assert_eq!(it.synced.as_ref().unwrap().mtime_ns, Some(7));
+        it.synced_sum = Some("ab12".into());
+        db.upsert_item(&it).unwrap();
+        assert_eq!(db.item(2, &path).unwrap().unwrap().synced_sum.as_deref(), Some("ab12"));
+        // No synced version, no digest.
+        it.synced = None;
+        db.upsert_item(&it).unwrap();
+        assert_eq!(db.item(2, &path).unwrap().unwrap().synced_sum, None);
     }
 
     /// Schema 6 (D-046): rows written before it keep comparing as they

@@ -49,6 +49,22 @@ fn restamp(h: &H, p: &str, secs_later: i64) {
     assert_eq!(h.mock.id_of(FS, p), id);
 }
 
+/// Transfers into the cloud among the calls the fake cloud saw.
+fn uploads(h: &H) -> Vec<String> {
+    // Each transfer is noted twice: where from, then where to.
+    let transfers: Vec<_> = h
+        .mock
+        .addressed()
+        .into_iter()
+        .filter(|a| a.method == "operations/copyfile")
+        .collect();
+    transfers
+        .chunks(2)
+        .filter(|c| c.len() == 2 && c[1].fs == FS)
+        .map(|c| c[1].path.clone())
+        .collect()
+}
+
 /// A few megabytes that are not all the same byte.
 fn picture(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8 ^ (i / 4096) as u8).collect()
@@ -79,10 +95,16 @@ async fn an_uploaded_file_is_not_downloaded_when_drime_restamps_it() {
     h.clock.advance(60_000);
     h.sync().await;
 
+    // Until the 7 Dec retest this said "nothing is transferred at all".
+    // A new time on the same ID is also what an edit in Drime's website
+    // editor looks like (T1, D-047), so the cloud's copy is now read once,
+    // into Synclone's own staging folder, and compared. Nothing is sent,
+    // and nothing here is replaced.
+    assert!(uploads(&h).is_empty(), "nothing is uploaded: {:?}", h.mock.calls());
     assert_eq!(
         h.mock.count("operations/copyfile"),
-        0,
-        "nothing is transferred: {:?}",
+        1,
+        "the cloud's copy is read once, to compare it: {:?}",
         h.mock.calls()
     );
     assert!(downloads(&h).is_empty(), "{:?}", downloads(&h));
@@ -170,7 +192,9 @@ async fn the_next_cloud_checks_report_no_change_after_a_restamp() {
     assert_eq!(full.changes(), 0, "{full:?}");
     h.eng.run_until_idle(true, 50).await.unwrap();
 
-    assert_eq!(h.mock.count("operations/copyfile"), 0, "{:?}", h.mock.calls());
+    // One read of the cloud's copy to compare it (see the first test).
+    assert!(uploads(&h).is_empty(), "{:?}", h.mock.calls());
+    assert_eq!(h.mock.count("operations/copyfile"), 1, "{:?}", h.mock.calls());
     assert_eq!(
         lines(&h).len(),
         lines_before,

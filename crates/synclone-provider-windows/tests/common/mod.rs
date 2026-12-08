@@ -458,7 +458,7 @@ impl ShellListener {
     }
 
     /// Whether Explorer was told about `p` (an update of the item or of the
-    /// folder holding it, or an attribute change).
+    /// folder holding it, an attribute change, or that it is new).
     pub fn told(&self, p: &Path) -> bool {
         let key = |p: &Path| p.display().to_string().replace('/', "\\").to_lowercase();
         let want = key(p);
@@ -492,7 +492,7 @@ fn listen(
     use windows::Win32::UI::Shell::{
         ILCreateFromPathW, SHCNRF_NewDelivery, SHCNRF_ShellLevel, SHChangeNotification_Lock,
         SHChangeNotification_Unlock, SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister,
-        SHGetPathFromIDListW, SHCNE_ATTRIBUTES, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM,
+        SHGetPathFromIDListW, SHCNE_ATTRIBUTES, SHCNE_CREATE, SHCNE_MKDIR, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW, PeekMessageW,
@@ -568,7 +568,7 @@ fn listen(
         let id = SHChangeNotifyRegister(
             hwnd,
             SHCNRF_ShellLevel | SHCNRF_NewDelivery,
-            (SHCNE_UPDATEITEM.0 | SHCNE_UPDATEDIR.0 | SHCNE_ATTRIBUTES.0) as i32,
+            (SHCNE_UPDATEITEM.0 | SHCNE_UPDATEDIR.0 | SHCNE_ATTRIBUTES.0 | SHCNE_CREATE.0 | SHCNE_MKDIR.0) as i32,
             WM_SHELL,
             1,
             &entry,

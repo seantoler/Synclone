@@ -242,11 +242,11 @@ async fn explorer_reading_a_file_by_itself_downloads_nothing() {
     assert!(downloads(&h).is_empty(), "{:?}", activity(&h));
     let acts = activity(&h);
     assert!(
-        acts.iter()
-            .any(|(m, d)| m.starts_with("Did not download Sean in backyard.jpg")
-                && m.contains("File Explorer")
+        acts.iter().any(
+            |(m, d)| m == "Not downloaded: File Explorer wanted a preview of Sean in backyard.jpg"
                 && d.as_deref().unwrap_or("").contains("explorer.exe")
-                && d.as_deref().unwrap_or("").contains("not an explicit request")),
+                && d.as_deref().unwrap_or("").contains("not an explicit request")
+        ),
         "Recent activity says what was refused, who asked and how: {acts:?}"
     );
 
@@ -336,7 +336,7 @@ async fn explorer_copying_or_moving_a_file_out_still_downloads_it() {
     )
     .await;
     assert!(
-        !activity(&h).iter().any(|(m, _)| m.starts_with("Did not download")),
+        !activity(&h).iter().any(|(m, _)| m.starts_with("Not downloaded")),
         "{:?}",
         activity(&h)
     );

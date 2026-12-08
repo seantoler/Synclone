@@ -21,7 +21,7 @@ use synclone_core::*;
 
 use crate::paths::{self, Place};
 use crate::provider::{PinMark, SharedInner};
-use crate::requester::{refusal, Requester};
+use crate::requester::{reads_for_display, refusal, Requester};
 use crate::win;
 
 /// Bytes per transfer to Windows (a multiple of 4 KiB, as CfExecute needs).
@@ -212,24 +212,35 @@ impl SyncFilter for Filter {
         // downloads (staged) are its own; anyone else's request is logged,
         // and refused if it comes from a program reading in the background.
         let who = req.process().map(|p| Requester::from_process(&p));
-        let by = who.as_ref().map(Requester::describe);
+        let mut by = who.as_ref().map(Requester::describe);
         let explicit = info.explicit_hydration();
         if staged.is_none() {
             let by_text = by.clone().unwrap_or_else(|| "an unknown program".into());
             if let Some(why) = who
                 .as_ref()
                 .filter(|w| w.pid != std::process::id())
-                .and_then(|w| refusal(w, explicit))
+                .and_then(|w| refusal(w, explicit, || crate::explorer::is_selected(&path)))
             {
+                let range = info.required_file_range();
                 tracing::info!(
-                    "not downloading {}: requested by {by_text}, {why}, not by someone opening it",
-                    path.display()
+                    "not downloading {} ({size} bytes): requested by {by_text}, {} (priority {}, {}bytes {}..{})",
+                    path.display(),
+                    why.reason(),
+                    req.priority_hint(),
+                    if explicit { "explicit, " } else { "" },
+                    range.start,
+                    range.end
                 );
                 if let Some((d, rel)) = self.inner.locate(&path) {
                     let how = if explicit { "" } else { " (not an explicit request)" };
                     self.inner.note_refused(&d, &rel, &why, &format!("{by_text}{how}"));
                 }
                 return Err(CloudErrorKind::AccessDenied);
+            }
+            // Explorer reading without asking for the whole file gets here
+            // only for a file the person has selected (T4, D-047).
+            if !explicit && who.as_ref().is_some_and(reads_for_display) {
+                by = Some(format!("{by_text}, for the file selected in a File Explorer window"));
             }
             // How it was asked, for telling one kind of request from
             // another in the log (F3 of the 5 Dec retest): Windows' priority

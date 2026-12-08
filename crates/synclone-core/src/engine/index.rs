@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use synclone_rclone::{ErrorKind, ListOpts, RcloneError, RemoteEntry};
 
 use super::Engine;
-use crate::compare::{remote_meta, VersionRules};
+use crate::compare::{remote_meta, Verdict, VersionRules};
 use crate::db::{Db, Item};
 use crate::names::{case_collisions, unsyncable_reason};
 use crate::types::*;
@@ -243,10 +243,23 @@ impl Engine {
                     Some(k) if k.is_dir == meta.is_dir => {
                         let mut it = k.clone();
                         let was_absent = k.remote.is_none();
+                        let verdict = k.remote.as_ref().map(|r| rules.compare(r, &meta));
                         let differs = match &k.remote {
-                            Some(r) => !rules.same(r, &meta) || r.id != meta.id,
+                            Some(r) => verdict == Some(Verdict::Changed) || r.id != meta.id,
                             None => true,
                         };
+                        // A new time on the same ID and size (Drime): not
+                        // counted as a change, since the service does this
+                        // by itself, but a file with content here is
+                        // looked at, and its content compared (D-047).
+                        let restamped = !differs && verdict == Some(Verdict::Restamped);
+                        if restamped {
+                            it.remote = Some(meta.clone());
+                            Db::upsert_item_on(&tx, &it)?;
+                            if it.unsyncable.is_none() {
+                                changed.push((rel.clone(), RemoteChange::Modified));
+                            }
+                        }
                         if differs || it.unsyncable != reason {
                             it.remote = Some(meta.clone());
                             it.unsyncable = reason.clone();
@@ -394,7 +407,7 @@ impl Db {
     pub fn item_by_remote_id_on(c: &rusqlite::Connection, drive: DriveId, id: &str) -> rusqlite::Result<Option<Item>> {
         use rusqlite::OptionalExtension;
         let mut st = c.prepare_cached(
-            "SELECT drive_id, path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, synced_id FROM items INDEXED BY items_remote_id WHERE drive_id = ?1 AND remote_id = ?2 AND remote_size IS NOT NULL LIMIT 1",
+            "SELECT drive_id, path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, synced_id, synced_sum FROM items INDEXED BY items_remote_id WHERE drive_id = ?1 AND remote_id = ?2 AND remote_size IS NOT NULL LIMIT 1",
         )?;
         st.query_row(rusqlite::params![drive, id], crate::db::item_row)
             .optional()

@@ -319,8 +319,7 @@ fn write_note(root: &Path) {
             "{app} was uninstalled.\r\n\r\nThe files in this folder had content on this computer (files you \
              downloaded, or saved here), so they were kept as ordinary files. They no longer sync. Files \
              that were only in the cloud were removed from this folder; they are still in the cloud.\r\n\r\n\
-             Nothing was deleted from any cloud. Files you had deleted here but not yet removed with \
-             \"Empty trash\" are still in the cloud too.\r\n\r\nIf you install {app} again, it carries on \
+             Nothing was deleted from any cloud. Files that were still in {app}'s Trash are still \n             in the cloud too.\r\n\r\nIf you install {app} again, it carries on \
              with this folder. Otherwise copy anything you need, then you can delete this folder.\r\n",
             app = synclone_core::APP_NAME
         ),

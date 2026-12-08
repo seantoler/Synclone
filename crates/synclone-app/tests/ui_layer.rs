@@ -85,6 +85,93 @@ async fn wizard_flow_adds_a_drive_from_a_generated_form() {
     assert_eq!(again["name"], name, "the first name is free again after the rename");
 }
 
+/// T2 of the 7 Dec retest: the Trash window could restore selected items
+/// but delete from the cloud only everything at once. "Delete selected
+/// from the cloud" deletes the chosen entries and leaves the others in
+/// Synclone's Trash, and what it asks to confirm counts only those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_selected_trash_items_leaves_the_others() {
+    let d = daemon().await;
+    let c = &d.client;
+    for (n, data) in [("a.txt", &b"aaaa"[..]), ("b.txt", b"bb"), ("c.txt", b"c")] {
+        std::fs::write(d.cloud().join(n), data).unwrap();
+    }
+    let added = c
+        .add_drive(
+            json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let folder = std::path::PathBuf::from(added["folder"].as_str().unwrap());
+    c.ui_call("sync", json!({})).await.unwrap();
+    for n in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::remove_file(folder.join(format!("{n}{}", synclone_provider_stub_ext()))).unwrap();
+    }
+    wait_for("three trash entries", 20, || async {
+        c.ui_call("trash.list", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+            == 3
+    })
+    .await;
+    let list = c.ui_call("trash.list", json!({})).await.unwrap();
+    let id_of = |n: &str| {
+        list.as_array().unwrap().iter().find(|t| t["path"] == n).unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    // Unconfirmed: nothing happens, and the question counts the selection.
+    let asked = c
+        .ui_call("trash.empty", json!({"ids": [id_of("b.txt")]}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(asked.contains("1 item(s), 2 bytes"), "{asked}");
+    assert!(d.cloud().join("b.txt").exists());
+
+    let r = c
+        .ui_call("trash.empty", json!({"confirm": true, "ids": [id_of("b.txt")]}))
+        .await
+        .unwrap();
+    assert_eq!(r["emptied"]["count"], 1, "{r}");
+    assert_eq!(r["deleted"], 1, "{r}");
+    assert_eq!(r["left"]["count"], 2, "{r}");
+    assert!(
+        !d.cloud().join("b.txt").exists(),
+        "the selected one is deleted from the cloud"
+    );
+    assert!(
+        d.cloud().join("a.txt").exists() && d.cloud().join("c.txt").exists(),
+        "the others are still in the cloud"
+    );
+    let left = c.ui_call("trash.list", json!({})).await.unwrap();
+    let mut names: Vec<_> = left
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["path"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a.txt", "c.txt"], "and still in Synclone's Trash");
+    // An empty selection is not "everything".
+    assert!(c
+        .ui_call("trash.empty", json!({"confirm": true, "ids": []}))
+        .await
+        .is_err());
+    assert!(d.cloud().join("a.txt").exists());
+    // An entry that is no longer in the Trash is not deleted by its old ID.
+    c.ui_call("trash.restore", json!({"id": id_of("a.txt")})).await.unwrap();
+    let r = c
+        .ui_call("trash.empty", json!({"confirm": true, "ids": [id_of("a.txt")]}))
+        .await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(d.cloud().join("a.txt").exists());
+}
+
 /// Trash window: a local delete waits in the trash with the cloud copy
 /// intact; Restore brings it back; Empty deletes it from the cloud.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

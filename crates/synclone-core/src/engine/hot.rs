@@ -348,7 +348,10 @@ impl Engine {
             Some(d.id),
             Some(p),
             "remove",
-            &format!("{p} was deleted and restored in the cloud; moved the local copy to the trash"),
+            &format!(
+                "{p} was deleted and restored in the cloud; moved the local copy to {}",
+                crate::system_bin_name()
+            ),
             false,
         );
         self.enqueue_reconcile(d.id, p, 0)?;

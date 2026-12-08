@@ -73,6 +73,23 @@ pub fn notify_shell(path: &Path) {
     };
 }
 
+/// Tell Explorer that `path` is new in its folder. A placeholder made
+/// through the Cloud Files API does not appear in an open window by
+/// itself: a file restored on the cloud's website showed up only after a
+/// refresh (T5 of the 7 Dec retest). Returns at once.
+pub fn notify_created(path: &Path, is_dir: bool) {
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_CREATE, SHCNE_MKDIR, SHCNF_FLUSHNOWAIT, SHCNF_PATHW};
+    let w = wide(path);
+    unsafe {
+        SHChangeNotify(
+            if is_dir { SHCNE_MKDIR } else { SHCNE_CREATE },
+            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+            Some(w.as_ptr() as *const _),
+            None,
+        )
+    };
+}
+
 /// Tell Explorer that icons may have changed (its navigation pane caches
 /// the Synclone folder's icon). Returns at once.
 pub fn notify_icons_changed() {
@@ -156,10 +173,13 @@ pub fn recycle(path: &Path) -> Result<()> {
     };
     let rc = unsafe { SHFileOperationW(&mut op) };
     if rc != 0 {
-        bail!("moving {} to the Recycle Bin failed (code {rc:#x})", path.display());
+        bail!(
+            "moving {} to the Windows Recycle Bin failed (code {rc:#x})",
+            path.display()
+        );
     }
     if op.fAnyOperationsAborted.as_bool() {
-        bail!("moving {} to the Recycle Bin was cancelled", path.display());
+        bail!("moving {} to the Windows Recycle Bin was cancelled", path.display());
     }
     Ok(())
 }

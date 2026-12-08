@@ -137,6 +137,8 @@ async fn a_new_folder_is_taken_over_once_the_old_service_lets_go() {
     require_cloud_files!();
     let h = harness().await;
     let account = format!("{}-moved", h.account);
+    // Removed however this test ends (T6 of the 7 Dec retest).
+    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     let start = |root: &Path| {
         let mut cfg = WindowsProviderConfig::new(root);
         cfg.account = account.clone();

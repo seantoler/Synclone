@@ -70,7 +70,8 @@ async fn background_readers_do_not_download_and_downloads_name_who_asked() {
     assert!(!read.contains("quarterly"), "the indexer was given the content");
     let acts = h.eng.db.activity(50).unwrap();
     assert!(
-        acts.iter().any(|a| a.message.starts_with("Did not download report.txt")
+        acts.iter().any(|a| a.message.starts_with("Not downloaded: ")
+            && a.message.ends_with(" wanted to read report.txt")
             && a.details.as_deref().unwrap_or("").contains("SearchProtocolHost.exe")),
         "Recent activity says what was refused and who asked: {:?}",
         acts.iter().map(|a| (&a.message, &a.details)).collect::<Vec<_>>()
@@ -110,6 +111,8 @@ async fn a_leftover_probe_registration_is_swept() {
     let root = h.base.join("probe").join("Synclone");
     std::fs::create_dir_all(&root).unwrap();
     let account = format!("test-probe{}", std::process::id());
+    // Removed however this test ends (T6 of the 7 Dec retest).
+    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     let mut cfg = synclone_provider_windows::WindowsProviderConfig::new(&root);
     cfg.account = account.clone();
     let db = std::sync::Arc::new(synclone_core::db::Db::open(&h.base.join("probe").join("state.db")).unwrap());

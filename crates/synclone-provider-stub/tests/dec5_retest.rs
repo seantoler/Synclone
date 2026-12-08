@@ -347,8 +347,8 @@ async fn emptying_the_trash_is_in_recent_activity() {
     assert!(cloud_files(&h).is_empty(), "{:?}", cloud_files(&h));
     let acts = activity(&h);
     for want in [
-        "Deleted new-test.txt from the cloud (Synclone's Trash was emptied)",
-        "Deleted old and everything in it from the cloud (Synclone's Trash was emptied)",
+        "Deleted new-test.txt from the cloud (emptied from Synclone's Trash)",
+        "Deleted old and everything in it from the cloud (emptied from Synclone's Trash)",
     ] {
         assert!(
             acts.iter().any(|a| a.message == want && !a.is_error),

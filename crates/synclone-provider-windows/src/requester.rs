@@ -115,27 +115,79 @@ pub fn background_reader(r: &Requester) -> Option<String> {
 /// Programs a person uses that also read files by themselves. File
 /// Explorer asks for the whole file by name ("explicit") when a person
 /// opens a file, copies it, moves it or drags it out; that was measured
-/// (D-046). What it reads without that flag is for its own display: the
-/// picture it shows for the most recent file on its Home page downloaded
-/// that file every time a window opened (F3 of the 6 Dec retest).
-const READS_FOR_DISPLAY: &[(&str, &str)] = &[("explorer.exe", "File Explorer, to show a preview,")];
+/// (D-046). What it reads without that flag is mostly for its own display:
+/// the picture it shows for the most recent file on its Home page
+/// downloaded that file every time a window opened (F3 of the 6 Dec
+/// retest).
+///
+/// Not always, though: "Send to > Compressed (zipped) folder" reads the
+/// file the same plain way (T4 of the 7 Dec retest; measured, D-047:
+/// priority 5, the whole range, no flag, as on Home). Nothing in the
+/// request tells the two apart. What does is that a file a person sends
+/// somewhere is selected in the Explorer window showing its folder.
+const READS_FOR_DISPLAY: &[(&str, &str)] = &[("explorer.exe", "File Explorer")];
 
-/// Why this request may not download a file, in plain words, or `None`
-/// when it is a person opening the file. `explicit`: Windows was asked for
-/// the whole file by name (`CfHydratePlaceholder`), not just read from.
-pub fn refusal(r: &Requester, explicit: bool) -> Option<String> {
-    if let Some(why) = background_reader(r) {
-        return Some(why);
+/// Why a request does not download a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// Who asked, in plain words ("Windows Search indexing").
+    pub who: String,
+    /// A program a person uses, reading for its own display.
+    pub for_display: bool,
+}
+
+impl Refusal {
+    /// The line for Recent activity (T7 of the 7 Dec retest).
+    pub fn line(&self, file: &str) -> String {
+        if self.for_display {
+            format!("Not downloaded: {} wanted a preview of {file}", self.who)
+        } else {
+            format!("Not downloaded: {} wanted to read {file}", self.who)
+        }
+    }
+
+    /// The same for the log.
+    pub fn reason(&self) -> String {
+        if self.for_display {
+            format!("{}, for its own display of a file nobody selected", self.who)
+        } else {
+            self.who.clone()
+        }
+    }
+}
+
+/// Why this request may not download a file, or `None` when it is a person
+/// opening the file. `explicit`: Windows was asked for the whole file by
+/// name (`CfHydratePlaceholder`), not just read from. `selected`: whether
+/// the file is selected in an Explorer window showing its folder; asked
+/// only when everything else says "for display".
+pub fn refusal(r: &Requester, explicit: bool, selected: impl FnOnce() -> bool) -> Option<Refusal> {
+    if let Some(who) = background_reader(r) {
+        return Some(Refusal {
+            who,
+            for_display: false,
+        });
     }
     if !explicit {
         if let Some((_, what)) = READS_FOR_DISPLAY
             .iter()
             .find(|(exe, _)| r.exe.eq_ignore_ascii_case(exe))
         {
-            return Some((*what).to_string());
+            if !selected() {
+                return Some(Refusal {
+                    who: (*what).to_string(),
+                    for_display: true,
+                });
+            }
         }
     }
     None
+}
+
+/// Whether `r` is served only because the file is selected (for saying so
+/// in Recent activity).
+pub fn reads_for_display(r: &Requester) -> bool {
+    READS_FOR_DISPLAY.iter().any(|(exe, _)| r.exe.eq_ignore_ascii_case(exe))
 }
 
 #[cfg(test)]
@@ -180,17 +232,50 @@ mod tests {
     #[test]
     fn explorer_downloads_only_when_it_asks_for_the_whole_file() {
         let explorer = req("explorer.exe", 1);
-        assert!(refusal(&explorer, false).is_some(), "a read for its own display");
-        assert!(refusal(&req("Explorer.EXE", 1), false).is_some());
-        assert_eq!(refusal(&explorer, true), None, "open, copy, move, drag out");
+        let no = || false;
+        assert!(refusal(&explorer, false, no).is_some(), "a read for its own display");
+        assert!(refusal(&req("Explorer.EXE", 1), false, no).is_some());
+        assert_eq!(refusal(&explorer, true, no), None, "open, copy, move, drag out");
         // Other programs read as they always did.
         for exe in ["notepad.exe", "Photos.exe", "powershell.exe"] {
-            assert_eq!(refusal(&req(exe, 1), false), None, "{exe}");
-            assert_eq!(refusal(&req(exe, 1), true), None, "{exe}");
+            assert_eq!(refusal(&req(exe, 1), false, no), None, "{exe}");
+            assert_eq!(refusal(&req(exe, 1), true, no), None, "{exe}");
         }
         // Background readers stay refused however they ask.
-        assert!(refusal(&req("SearchProtocolHost.exe", 1), true).is_some());
-        assert!(refusal(&req("anything.exe", 0), true).is_some());
+        assert!(refusal(&req("SearchProtocolHost.exe", 1), true, no).is_some());
+        assert!(refusal(&req("anything.exe", 0), true, no).is_some());
+    }
+
+    /// T4 of the 7 Dec retest: "Send to > Compressed (zipped) folder" on
+    /// Test 1.txt was refused, "Error 0x8007018B". Its read looks exactly
+    /// like the one above; the file being selected is what differs.
+    #[test]
+    fn explorer_gets_a_file_the_person_has_selected() {
+        let explorer = req("explorer.exe", 1);
+        assert_eq!(refusal(&explorer, false, || true), None);
+        // The selection is not even looked at when it cannot matter.
+        let never = || -> bool { panic!("asked Explorer for nothing") };
+        assert_eq!(refusal(&explorer, true, never), None);
+        assert_eq!(refusal(&req("notepad.exe", 1), false, never), None);
+        // And it lets no background reader in.
+        assert!(refusal(&req("SearchProtocolHost.exe", 1), false, || true).is_some());
+        assert!(refusal(&req("dllhost.exe", 1), false, || true).is_some());
+    }
+
+    /// T7: "Did not download X: File Explorer, to show a preview, asked for
+    /// it, not someone opening it" was hard to read.
+    #[test]
+    fn a_refusal_reads_plainly() {
+        let r = refusal(&req("explorer.exe", 1), false, || false).unwrap();
+        assert_eq!(
+            r.line("Photos/a.jpg"),
+            "Not downloaded: File Explorer wanted a preview of Photos/a.jpg"
+        );
+        let r = refusal(&req("SearchProtocolHost.exe", 1), false, || false).unwrap();
+        assert_eq!(
+            r.line("a.txt"),
+            "Not downloaded: Windows Search indexing wanted to read a.txt"
+        );
     }
 
     #[test]

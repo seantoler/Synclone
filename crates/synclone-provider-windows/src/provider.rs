@@ -123,7 +123,7 @@ impl Inner {
     /// A background program asked for `rel` and was refused (finding 7 of
     /// the 4 Dec retest): Recent activity says so, at most every 10 minutes
     /// per file.
-    pub fn note_refused(&self, d: &Drive, rel: &RelPath, why: &str, by: &str) {
+    pub fn note_refused(&self, d: &Drive, rel: &RelPath, why: &crate::requester::Refusal, by: &str) {
         let key = format!("{}/{}", d.id, rel);
         {
             let mut m = self.refused.lock().unwrap();
@@ -138,7 +138,7 @@ impl Inner {
             Some(d.id),
             Some(rel),
             "download",
-            &format!("Did not download {rel}: {why} asked for it, not someone opening it"),
+            &why.line(rel.as_str()),
             Some(&format!(
                 "Requested by {by}. Synclone downloads a file when you open it, not when a program reads files in the background."
             )),
@@ -756,7 +756,10 @@ impl Provider for WindowsProvider {
         for it in items {
             let path = self.path_of(drive, &it.path);
             let r = match win::attributes(&path) {
-                None => self.inner.create_placeholder(drive, &pdir, it),
+                None => self
+                    .inner
+                    .create_placeholder(drive, &pdir, it)
+                    .inspect(|_| win::notify_created(&path, it.is_dir)),
                 // Rule 1: a placeholder takes the cloud's new size and time.
                 Some(a) if !it.is_dir && a.dehydrated() && a.reparse() => {
                     update_dehydrated(&self.inner, drive, &path, it)
@@ -1255,7 +1258,10 @@ impl Provider for WindowsProvider {
             original: PathBuf::new(),
             size: 0,
             deleted: 0,
-            info: copy.record.clone().ok_or_else(|| anyhow!("no Recycle Bin record"))?,
+            info: copy
+                .record
+                .clone()
+                .ok_or_else(|| anyhow!("no Windows Recycle Bin record"))?,
             content: copy.content.clone(),
         };
         crate::recycle_bin::take(&e, to)

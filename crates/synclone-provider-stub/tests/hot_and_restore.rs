@@ -219,7 +219,9 @@ async fn a_restored_download_comes_back_from_the_recycle_bin() {
     assert!(h.recycled().is_empty(), "taken out of the Recycle Bin");
     let act = h.eng.db.activity(10).unwrap();
     assert!(
-        act.iter().any(|a| a.message.contains("from the Recycle Bin")),
+        act.iter().any(|a| a
+            .message
+            .contains(&format!("from {}", synclone_core::system_bin_name()))),
         "{act:?}"
     );
     // Nothing to upload afterwards.

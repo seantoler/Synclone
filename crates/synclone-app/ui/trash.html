@@ -8,13 +8,13 @@
 <body>
 <main>
   <h1>Trash</h1>
-  <p class="lead">Files and folders you deleted here are still in the cloud. Restore them, or empty the trash to
-    delete them from the cloud too (to the service's own trash where it has one).</p>
+  <p class="lead">Files and folders you deleted here are in Synclone's Trash and still in the cloud. Restore
+    them, or delete them from the cloud too (to the service's own trash where it has one).</p>
   <table>
     <thead><tr><th><input type="checkbox" id="all" aria-label="Select all"></th><th>Name</th><th>Cloud drive</th><th>Deleted</th><th class="num">Size</th></tr></thead>
     <tbody id="rows"></tbody>
   </table>
-  <div id="empty" class="empty hidden">The trash is empty.</div>
+  <div id="empty" class="empty hidden">Synclone's Trash is empty.</div>
   <div id="confirm" class="confirm hidden">
     <p id="confirm-text"></p>
     <div class="actions">
@@ -25,7 +25,10 @@
   <div id="error" class="error hidden"></div>
   <div id="done" class="ok hidden"></div>
   <div class="actions">
-    <button id="restore" class="left" disabled>Restore selected</button>
+    <button id="restore" disabled>Restore selected</button>
+    <button id="delete-selected" class="danger left" disabled>Delete selected from the cloud</button>
+  </div>
+  <div class="actions">
     <button id="restore-all">Restore all</button>
     <button id="empty-trash" class="danger">Empty trash and delete from cloud</button>
   </div>
@@ -33,14 +36,38 @@
 <script src="common.js"></script>
 <script>
 let items = [];
+// The IDs in the list as last drawn. When they change, a question asked
+// about the old list and a note about the last action are out of date
+// (T3 of the 7 Dec retest: "Delete 3 items" with two left; "Restored."
+// still there later).
+let listKey = null;
+// What the open question is about: { ids } for selected items, { ids: null }
+// for everything.
+let asked = null;
+let busy = false;
+let confirmShownAt = 0;
 const isShown = (id) => !$(id).classList.contains('hidden');
+const plural = (n) => `${n} item${n === 1 ? '' : 's'}`;
 function selected() {
   return [...document.querySelectorAll('#rows input:checked')].map((c) => Number(c.dataset.id));
 }
-function update() {
-  $('restore').disabled = selected().length === 0;
+function closeQuestion() {
+  asked = null;
+  show('confirm', false);
 }
-async function load() {
+function update() {
+  const none = selected().length === 0;
+  $('restore').disabled = none || busy;
+  $('delete-selected').disabled = none || busy;
+  $('restore-all').disabled = items.length === 0 || busy;
+  $('empty-trash').disabled = items.length === 0 || busy;
+}
+function selectionChanged() {
+  // The question counted another selection.
+  closeQuestion();
+  update();
+}
+async function load(ownAction) {
   show('error', false);
   try {
     items = await rpc('trash.list');
@@ -49,26 +76,34 @@ async function load() {
     show('error', true);
     return;
   }
+  const key = items.map((t) => t.id).join(',');
+  if (listKey !== null && key !== listKey) {
+    closeQuestion();
+    if (!ownAction) show('done', false);
+  }
+  listKey = key;
+  const keep = new Set(selected());
   $('rows').replaceChildren(
-    ...items.map((t) =>
-      el('tr', { 'data-path': t.path },
-        el('td', {}, el('input', { type: 'checkbox', 'data-id': t.id, onchange: update, 'aria-label': `Select ${t.path}` })),
+    ...items.map((t) => {
+      const box = el('input', { type: 'checkbox', 'data-id': t.id, onchange: selectionChanged, 'aria-label': `Select ${t.path}` });
+      box.checked = keep.has(t.id);
+      return el('tr', { 'data-path': t.path },
+        el('td', {}, box),
         el('td', { text: t.path + (t.is_dir ? '/' : '') }),
         el('td', { text: t.drive || '' }),
         el('td', { text: when(t.deleted_at) }),
         el('td', { class: 'num', text: size(t.size) })
-      )
-    )
+      );
+    })
   );
   show('empty', items.length === 0);
-  $('restore-all').disabled = items.length === 0;
-  $('empty-trash').disabled = items.length === 0;
-  $('all').checked = false;
+  $('all').checked = items.length > 0 && selected().length === items.length;
   update();
 }
 async function act(fn, message) {
   show('error', false);
   show('done', false);
+  closeQuestion();
   try {
     await fn();
     $('done').textContent = message;
@@ -77,52 +112,72 @@ async function act(fn, message) {
     $('error').textContent = errorText(e);
     show('error', true);
   }
-  await load();
+  await load(true);
 }
 $('all').onchange = () => {
   for (const c of document.querySelectorAll('#rows input')) c.checked = $('all').checked;
-  update();
+  selectionChanged();
 };
 $('restore').onclick = () =>
   act(async () => { for (const id of selected()) await rpc('trash.restore', { id }); }, 'Restored.');
 $('restore-all').onclick = () => act(() => rpc('trash.restore', { all: true }), 'Restored everything.');
-$('empty-trash').onclick = () => {
-  const total = items.reduce((a, t) => a + (t.size || 0), 0);
+// Ask before deleting `ids` (null: everything) from the cloud, counting
+// exactly what would be deleted.
+function ask(ids) {
+  const chosen = ids === null ? items : items.filter((t) => ids.includes(t.id));
+  if (chosen.length === 0) return;
+  const total = chosen.reduce((a, t) => a + (t.size || 0), 0);
   $('confirm-text').textContent =
-    `Delete ${items.length} item${items.length === 1 ? '' : 's'} (${size(total) || '0 bytes'}) from the cloud? ` +
+    `Delete ${plural(chosen.length)} (${size(total) || '0 bytes'}) from the cloud? ` +
     'Where the service has its own trash they go there; otherwise they are gone for good.';
+  asked = { ids, count: chosen.length };
+  show('done', false);
   show('confirm', true);
   // The question must be on screen: in a long list it opened below the
   // bottom of the window, so the button seemed to do nothing (bug 8).
   confirmShownAt = Date.now();
   $('confirm').scrollIntoView({ block: 'center' });
   $('confirm-no').focus();
-};
-let confirmShownAt = 0;
-$('confirm-no').onclick = () => show('confirm', false);
+}
+$('empty-trash').onclick = () => ask(null);
+$('delete-selected').onclick = () => ask(selected());
+$('confirm-no').onclick = closeQuestion;
 $('confirm-yes').onclick = async () => {
-  // A double click on "Empty trash" is not a yes.
-  if (Date.now() - confirmShownAt < 600) return;
-  show('confirm', false);
-  const n = items.length;
-  for (const b of ['restore', 'restore-all', 'empty-trash']) $(b).disabled = true;
-  $('done').textContent = `Deleting ${n} item${n === 1 ? '' : 's'} from the cloud…`;
+  // A double click on the button that asked is not a yes.
+  if (Date.now() - confirmShownAt < 600 || !asked) return;
+  const { ids, count } = asked;
+  closeQuestion();
+  busy = true;
+  update();
+  $('done').textContent = `Deleting ${plural(count)} from the cloud…`;
   show('done', true);
   $('done').scrollIntoView({ block: 'nearest' });
   show('error', false);
   try {
-    await rpc('trash.empty', { confirm: true });
-    $('done').textContent = 'The trash was emptied.';
+    const r = await rpc('trash.empty', ids === null ? { confirm: true } : { confirm: true, ids });
+    const kept = count - r.deleted;
+    $('done').textContent =
+      (ids === null && kept === 0 ? "Synclone's Trash was emptied." : `Deleted ${plural(r.deleted)} from the cloud.`) +
+      (kept > 0 ? ` ${plural(kept)} had changed or gone in the cloud and ${kept === 1 ? 'was' : 'were'} not deleted; see Recent activity.` : '');
   } catch (e) {
     show('done', false);
     $('error').textContent = errorText(e);
     show('error', true);
   }
-  await load();
+  busy = false;
+  await load(true);
   $(isShown('error') ? 'error' : 'done').scrollIntoView({ block: 'nearest' });
 };
-load();
-setInterval(() => { if (!selected().length) load(); }, 5000);
+// The window was asked for again while it was open (tray, then Trash):
+// it starts over, as a newly opened one does.
+window.onReopen = () => {
+  closeQuestion();
+  show('done', false);
+  show('error', false);
+  return load(true);
+};
+load(true);
+setInterval(() => { if (!busy) load(false); }, 5000);
 </script>
 </body>
 </html>
