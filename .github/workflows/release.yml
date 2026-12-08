@@ -32,6 +32,8 @@ on:
       - 'scripts/sign-windows.ps1'
       - 'scripts/set-windows-sign-command.ps1'
       - 'scripts/rclone-*.txt'
+      - 'scripts/retest/**'
+      - 'docs/RETEST_MANUAL.md'
   workflow_dispatch:
 
 permissions:
@@ -166,6 +168,104 @@ jobs:
         # installer's and the uninstaller's real windows, because /S shows
         # no pages and run #31's uninstaller crashed on its first one.
         run: ./scripts/installer-test.ps1 -Setup (Get-ChildItem dist/*-setup.exe)[0].FullName
+      - name: Retest kit against the installed copy (local drives)
+        shell: powershell
+        # D-049: the kit the owner runs in the test account, here against
+        # the build as users get it (installed just for this account), on
+        # two drives backed by rclone's local backend, under Windows
+        # PowerShell 5.1. Then that copy is uninstalled with its data.
+        run: |
+          $setup = (Get-ChildItem dist/*-setup.exe)[0].FullName
+          $p = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "the installer exited with $($p.ExitCode)" }
+          $prog = Join-Path $env:LOCALAPPDATA 'Programs\Synclone'
+          $base = Join-Path $env:GITHUB_WORKSPACE 'target\tmp'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'target\retest-reports'
+          ./scripts/retest/retest.ps1 -Local -InstalledCopy -ServiceExe (Join-Path $prog 'Synclone.exe') -LocalBase $base -OutRoot $out
+          $code = $LASTEXITCODE
+          $u = Start-Process (Join-Path $prog 'uninstall.exe') -ArgumentList '/S', '/DELETEAPPDATA', "_?=$prog" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "the uninstaller exited with $($u.ExitCode)" }
+          if ($code -ne 0) { throw "the retest kit reported failures (exit code $code); its report is in the artifact retest-kit-installed-report" }
+      - name: Installer check, as the owner runs it in the test account
+        shell: powershell
+        # D-049: scripts/retest/installer-check.ps1 with the build installed
+        # just for this account and running: installed over, uninstalled
+        # keeping its settings, installed again. No cloud is connected;
+        # rclone keeps its settings in a temp file.
+        run: |
+          $setup = (Get-ChildItem dist/*-setup.exe)[0].FullName
+          $p = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "the installer exited with $($p.ExitCode)" }
+          $prog = Join-Path $env:LOCALAPPDATA 'Programs\Synclone'
+          $env:RCLONE_CONFIG = Join-Path $env:RUNNER_TEMP 'installer-check-rclone.conf'
+          Start-Process (Join-Path $prog 'Synclone.exe')
+          # The wizard's first step, where the Synclone folder goes, asked
+          # of the service as the wizard asks it.
+          $folder = Join-Path $env:GITHUB_WORKSPACE 'target\tmp\installer-check\Synclone'
+          New-Item -ItemType Directory -Force (Split-Path $folder -Parent) | Out-Null
+          function Ask([string]$method, $params) {
+            $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', "synclone-$($env:USERNAME -replace '[^A-Za-z0-9_\-]', '')", [System.IO.Pipes.PipeDirection]::InOut)
+            try {
+              $pipe.Connect(3000)
+              $bytes = [Text.Encoding]::UTF8.GetBytes((@{ jsonrpc = '2.0'; id = 1; method = $method; params = $params } | ConvertTo-Json -Compress) + "`n")
+              $pipe.Write($bytes, 0, $bytes.Length); $pipe.Flush()
+              $reader = New-Object System.IO.StreamReader($pipe)
+              while ($true) {
+                $line = $reader.ReadLine()
+                if ($null -eq $line) { throw "no answer to $method" }
+                $msg = $line | ConvertFrom-Json
+                if ($msg.method -eq 'event') { continue }
+                if ($msg.error) { throw "${method}: $($msg.error.message)" }
+                return $msg.result
+              }
+            } finally { $pipe.Dispose() }
+          }
+          $until = (Get-Date).AddSeconds(120); $set = $null
+          while (-not $set) { try { $set = Ask 'settings.get' @{} } catch { if ((Get-Date) -gt $until) { throw "Synclone did not start: $_" }; Start-Sleep -Milliseconds 500 } }
+          if ($set.first_run) {
+            $r = Ask 'location.set' @{ path = $folder }
+            if (-not $r.ok) { throw "the folder was refused: $($r.reason)" }
+          }
+          $until = (Get-Date).AddSeconds(120)
+          while ($true) {
+            try { $set = Ask 'settings.get' @{}; if (-not $set.first_run) { break } } catch { }
+            if ((Get-Date) -gt $until) { throw 'Synclone did not start again on its folder' }
+            Start-Sleep -Milliseconds 500
+          }
+          $more = @{}
+          if ((Get-AuthenticodeSignature $setup).Status -ne 'Valid') { $more['AllowUnsigned'] = $true }
+          ./scripts/retest/installer-check.ps1 -Setup $setup -AlsoUninstall -OutRoot (Join-Path $env:GITHUB_WORKSPACE 'target\retest-reports') @more
+          $code = $LASTEXITCODE
+          $prog = Join-Path $env:LOCALAPPDATA 'Programs\Synclone'
+          if (Test-Path (Join-Path $prog 'uninstall.exe')) {
+            $u = Start-Process (Join-Path $prog 'uninstall.exe') -ArgumentList '/S', '/DELETEAPPDATA', "_?=$prog" -Wait -PassThru
+            if ($u.ExitCode -ne 0) { throw "the uninstaller exited with $($u.ExitCode)" }
+          }
+          if ($code -ne 0) { throw "the installer check reported failures (exit code $code); its report is in the artifact retest-kit-installed-report" }
+      - name: Keep the retest kit's report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: retest-kit-installed-report
+          path: target/retest-reports/
+          if-no-files-found: ignore
+      - name: Put the retest kit together
+        shell: pwsh
+        # What the owner downloads next to the installer and runs in the
+        # test account (HUMAN_TODO 6). A workflow artifact only: it is not
+        # part of dist/, so it never becomes a release asset.
+        run: |
+          New-Item -ItemType Directory -Force kit | Out-Null
+          Copy-Item scripts/retest/* kit/ -Recurse
+          Copy-Item scripts/installer-gui.ps1 kit/
+          Copy-Item docs/RETEST_MANUAL.md kit/MANUAL-CHECKS.md
+          [IO.File]::WriteAllText("$PWD/kit/VERSION.txt", "$($env:GITHUB_SHA.Substring(0, 12)) (workflow run $env:GITHUB_RUN_ID)`n")
+          Get-ChildItem kit | ForEach-Object Name
+      - uses: actions/upload-artifact@v7
+        with:
+          name: synclone-retest-kit
+          path: kit/*
+          if-no-files-found: error
       - name: Check the installer's contents
         shell: pwsh
         run: |
