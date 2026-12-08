@@ -8,6 +8,7 @@ pub mod api;
 pub mod client;
 pub mod config_flow;
 pub mod daemon;
+pub mod drime;
 pub mod error;
 pub mod locate;
 pub mod mock;

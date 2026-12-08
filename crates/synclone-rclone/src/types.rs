@@ -14,6 +14,23 @@ fn time_or_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DateTi
     }
 }
 
+/// What a service reports, outside rclone, about which content a file
+/// entry holds (Drime only; see [`crate::drime`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentTag {
+    /// A name for the stored content: another one after every content
+    /// change, the same one through renames, moves and new times.
+    pub tag: String,
+    /// The entry's time when this was read, in seconds: the same time
+    /// rclone reports for it.
+    pub mtime_s: Option<i64>,
+    /// The content was saved in place at some point (never true of a file
+    /// as it was uploaded).
+    pub edited_in_place: bool,
+    /// The entry is in the service's trash.
+    pub deleted: bool,
+}
+
 /// One entry of `operations/list` / `operations/stat` (the lsjson format).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteEntry {

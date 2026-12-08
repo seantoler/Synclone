@@ -56,6 +56,14 @@ pub trait RcloneApi: Send + Sync {
     async fn stat(&self, fs: &str, remote: &str, opts: &ListOpts) -> Result<Option<RemoteEntry>>;
     async fn fsinfo(&self, fs: &str) -> Result<FsInfo>;
     async fn about(&self, fs: &str) -> Result<About>;
+    /// What the service itself reports about the content of the entry
+    /// `id` of `fs`, where Synclone knows how to ask (a remote of type
+    /// `drime`; see [`crate::drime`]). `None` when there is nothing to
+    /// ask: another type of remote, a wrapper around one, no token.
+    /// Read-only, and never counted as a cloud write.
+    async fn content_tag(&self, _fs: &str, _id: &str) -> Result<Option<ContentTag>> {
+        Ok(None)
+    }
     async fn hashsum_file(&self, fs: &str, remote: &str, hash_type: &str) -> Result<Option<String>>;
 
     // ---- writing (counted by the mock; see REMOTE_WRITE_CALLS) ----
