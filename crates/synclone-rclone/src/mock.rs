@@ -62,6 +62,14 @@ struct Inner {
     unlistable: HashSet<(String, String)>,
     /// Every cloud call fails as a network error (no network).
     offline: bool,
+    /// Whether the service answers [`RcloneApi::content_tag`].
+    content_tags: bool,
+    /// Content tags handed out, by ID: the tag and the digest of the
+    /// content it names.
+    tags: HashMap<String, (String, String)>,
+    tag_seq: u64,
+    /// IDs whose content was saved in place at some point.
+    edited: HashSet<String>,
 }
 
 /// One location a call named: which call, which fs, which path in it.
@@ -235,6 +243,22 @@ impl MockRclone {
         );
     }
 
+    /// Answer [`RcloneApi::content_tag`] as Drime's own API does (measured
+    /// 2026-12-08, D-048): each file has a name for its stored content
+    /// that is new after every content change, a save in place included,
+    /// and the same through renames, moves and new times. Off by default:
+    /// a drive without it (the request fails, the remote is a wrapper) is
+    /// the case the content comparison of D-047 stays for.
+    pub fn with_content_tags(self) -> Self {
+        self.inner.lock().unwrap().content_tags = true;
+        self
+    }
+
+    /// Turn the answers of [`RcloneApi::content_tag`] on or off.
+    pub fn set_content_tags(&self, on: bool) {
+        self.inner.lock().unwrap().content_tags = on;
+    }
+
     /// The provider ID of the file at `path`.
     pub fn id_of(&self, fs: &str, path: &str) -> Option<String> {
         self.store(fs).files.get(path.trim_matches('/')).map(|o| o.id.clone())
@@ -269,6 +293,10 @@ impl MockRclone {
             o.data = Arc::new(data.to_vec());
             let t = o.mod_time.timestamp() + secs_later.max(1);
             o.mod_time = DateTime::from_timestamp(t, 0).unwrap_or(o.mod_time);
+            // Every save stores the content anew, the same bytes too.
+            let id = o.id.clone();
+            g.tags.remove(&id);
+            g.edited.insert(id);
         }
     }
 
@@ -1044,6 +1072,43 @@ impl RcloneApi for MockRclone {
             free: Some((1 << 40) - used),
             trashed: None,
         })
+    }
+
+    async fn content_tag(&self, fs: &str, id: &str) -> Result<Option<ContentTag>> {
+        self.enter("drime/file-entry")?;
+        self.pause().await;
+        let mut g = self.inner.lock().unwrap();
+        if !g.content_tags || is_local(fs) {
+            return Ok(None);
+        }
+        // By ID, wherever in the account the entry is (as the service does).
+        let (name, _) = crate::api::split_remote(fs);
+        let found = g
+            .stores
+            .iter()
+            .filter(|(k, _)| crate::api::split_remote(k).0 == name)
+            .flat_map(|(_, s)| s.files.values())
+            .find(|o| o.id == id)
+            .cloned();
+        let Some(o) = found else {
+            return Err(not_found("drime/file-entry", "no such file entry"));
+        };
+        let sum = md5_hex(&o.data);
+        let tag = match g.tags.get(id) {
+            Some((tag, of)) if *of == sum => tag.clone(),
+            _ => {
+                g.tag_seq += 1;
+                let tag = format!("stored-{}", g.tag_seq);
+                g.tags.insert(id.to_string(), (tag.clone(), sum));
+                tag
+            }
+        };
+        Ok(Some(ContentTag {
+            tag,
+            mtime_s: Some(o.mod_time.timestamp()),
+            edited_in_place: g.edited.contains(id),
+            deleted: false,
+        }))
     }
 
     async fn hashsum_file(&self, fs: &str, remote: &str, hash_type: &str) -> Result<Option<String>> {

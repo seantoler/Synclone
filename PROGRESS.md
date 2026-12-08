@@ -1,8 +1,25 @@
 # Progress
 
-_Last updated: 2026-12-07 (Windows 11 PC session; what the 7 Dec retest found, D-047)._
+_Last updated: 2026-12-08 (Windows 11 PC session; Drime changes without reading files back, D-048)._
 
-## Current work: what the 7 Dec retest found (D-047)
+## Current work: Drime content signal (D-048)
+
+The owner gave a Drime API token to measure what Drime's own API reports, so that changes on Drime are detected without reading files back (D-047's cost). The version stays `0.1.0-alpha.1`; no tag, nothing published. One PR on branch `drime-content-signal`; **not to be merged without the owner's yes**.
+
+- [x] Measured on the real Drime, inside a scratch folder that is gone again (table in D-048): `file_hash` is an MD5 that exists only after a save in place; the version list grows at each save in place; `file_name` (the stored object) is new after every content change and the same through rename, move, metadata write, trash and back. The website's editor saves with `POST file-entries/{id}/replace-content`.
+- [x] `synclone-rclone`: `drime.rs` (one read-only request), `RcloneApi::content_tag` (default: no answer), `RcClient` answers for a remote of type `drime` with the token from rclone's configuration; the fake cloud answers in Drime mode with `with_content_tags()`.
+- [x] `synclone-core`: schema 8 `items.synced_tag`; `synced_content_still_there` asks the name first and reads back only without one; the name is noted at upload and download, and learned once for files already in sync; a drive that does not answer is left alone for ten minutes.
+- [x] Tests, engine (`synclone-provider-stub` `tests/drime_content_signal.rs`, 13): nothing read back after an upload Drime restamps, after a rename there or here, when an opened file is restamped; a same-size in-place edit downloaded; an edit here against one there gives a conflict copy and is never uploaded over; an edit here after a restamp uploads with nothing read; the Trash's check; names learned without reads; no name on record means one read, then none; a failing API and a drive with no answer behave as PR #19. Ten of the 13 failed with the new path switched off (the other three assert what PR #19 already did). Unit: `drime::tests` (4). `dec7_retest.rs` and `dec6_retest.rs` unchanged.
+- [ ] The owner's retest (HUMAN_TODO 6), and revoking the test token (HUMAN_TODO 6, first line).
+
+Recorded runs (2026-12-08):
+- Local, Windows 11 (26300): `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace`: all passed.
+- By hand against the real Drime, read-only: `drime::tests::live_content_tag` (a name, a 404 for an entry that is not the account's, a 403 for a wrong token with nothing of the token in the error).
+- Drime afterwards: `_synclone-test/claude-api-probe` is no longer in `_synclone-test` (it is in Drime's trash, which was not emptied); the 25 other entries of `_synclone-test` have the IDs, sizes and times they had before.
+
+Not verified: a workspace other than the default; files of several GB; Drime's own restamp after an upload was not seen in this run (D-048 says why the name is expected to survive it); nothing was tried in the installed app.
+
+## Earlier: what the 7 Dec retest found (D-047)
 
 The owner retested the signed release run 47756441844 (dcdd0fb, with PR #18) in the trial account test_user_01. The version stays `0.1.0-alpha.1`; no tag, nothing published. One PR on branch `dec7-retest-fixes`; **not to be merged without the owner's yes**. Each item's test failed before its fix unless it says otherwise.
 

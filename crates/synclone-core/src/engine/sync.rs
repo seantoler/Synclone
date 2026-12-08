@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, Context, Result};
-use synclone_rclone::{ListOpts, RcloneError};
+use synclone_rclone::{ContentTag, ListOpts, RcloneError};
 
 use super::index::RemoteChange;
 use super::Engine;
@@ -36,6 +36,14 @@ pub enum Want {
     Sync,
     /// The user opened the placeholder or asked to save it.
     Download,
+}
+
+/// What shows that the cloud still holds the content last synced.
+pub(crate) struct Kept {
+    /// Its digest, where the content was read.
+    pub sum: Option<String>,
+    /// The service's name for it, where the service gave one.
+    pub tag: Option<String>,
 }
 
 impl Engine {
@@ -356,6 +364,8 @@ impl Engine {
         it.synced = it.remote.clone();
         // What Windows was just given is the cloud's content of this moment.
         it.synced_sum = self.sum_to_keep(&d, p, served);
+        it.synced_tag = None;
+        let ask_for_tag = self.tags_work(&d);
         it.local_base = Some(served);
         it.local_state = LocalState::Downloaded;
         it.dirty = false;
@@ -364,6 +374,10 @@ impl Engine {
         self.provider.set_state(&d, p, LocalState::Downloaded)?;
         // A "hydrate" op queued for the same open is now done.
         self.db.cancel_ops(drive, "hydrate", p)?;
+        if ask_for_tag {
+            // The name of its content is asked for by a look at the file.
+            self.enqueue_reconcile(drive, p, 0)?;
+        }
         let details = by.map(|b| {
             let how = match explicit {
                 Some(true) => {
@@ -768,17 +782,30 @@ impl Engine {
                 // from it (T1 of the 7 Dec retest).
                 let (mut it, mut base) = (it, base);
                 let remote_changed = match rules.compare(&base, &r) {
-                    Verdict::Same => false,
+                    Verdict::Same => {
+                        // In sync with this very version and its content's
+                        // name not on record yet (synced before names were
+                        // kept, or opened through Windows): ask once, so
+                        // that a later new time costs no read.
+                        if it.synced_tag.is_none() {
+                            if let Some(t) = self.tag_to_keep(d, &r).await {
+                                it.synced_tag = Some(t.tag);
+                                self.db.upsert_item(&it)?;
+                            }
+                        }
+                        false
+                    }
                     Verdict::Changed => true,
                     Verdict::Restamped => {
                         let clean = (!local_changed).then_some(fp);
                         match self.synced_content_still_there(d, p, &it, clean, &r).await? {
-                            Some(sum) => {
+                            Some(kept) => {
                                 // The same content under a new time: that
                                 // time is now the synced version's.
                                 it.synced = Some(r.clone());
                                 it.remote = Some(r.clone());
-                                it.synced_sum = Some(sum);
+                                it.synced_sum = kept.sum;
+                                it.synced_tag = kept.tag;
                                 self.db.upsert_item(&it)?;
                                 base = r.clone();
                                 false
@@ -1129,6 +1156,7 @@ impl Engine {
             dirty: false,
             unsyncable: None,
             synced_sum: None,
+            synced_tag: None,
         });
         it.unsyncable = Some(why.into());
         self.db.upsert_item(&it)?;
@@ -1152,12 +1180,78 @@ impl Engine {
         it.synced = Some(r);
         // The local file was just found to hold the cloud's content.
         it.synced_sum = self.sum_to_keep(d, p, fp);
+        it.synced_tag = None;
+        if self.tags_work(d) {
+            // Its content's name is asked for by a look at the file.
+            self.enqueue_reconcile(d.id, p, 0)?;
+        }
         it.local_base = Some(fp);
         it.local_state = LocalState::Downloaded;
         it.dirty = false;
         self.db.upsert_item(&it)?;
         self.provider.set_state(d, p, LocalState::Downloaded)?;
         Ok(Outcome::Done)
+    }
+
+    /// How long a drive whose service did not answer about content is not
+    /// asked again. Until then every question is settled the slow way, by
+    /// comparing content.
+    pub(crate) const TAG_RETRY_MS: i64 = 10 * 60 * 1000;
+
+    /// Whether asking the service of `d` about more files is worth a
+    /// request each: it has answered in this run, or has not been asked
+    /// yet. Once it fails to answer, only a question that needs an answer
+    /// (a new time on a synced file) tries it again, after a while.
+    pub(crate) fn tags_work(&self, d: &Drive) -> bool {
+        self.rules(d).id_marks_version && !matches!(self.tags.lock().unwrap().get(&d.id), Some(Some(_)))
+    }
+
+    /// What the service itself reports about the content of the cloud
+    /// file `r` (see `synclone_rclone::drime`, D-048). `None` whenever it
+    /// reports nothing usable: another kind of drive, no ID, the request
+    /// failed, the file is in the service's trash. Nothing may depend on
+    /// an answer: every caller has the content comparison of D-047 to
+    /// fall back on.
+    pub(crate) async fn content_tag_of(&self, d: &Drive, r: &RemoteMeta) -> Option<ContentTag> {
+        if !self.rules(d).id_marks_version {
+            return None;
+        }
+        let id = r.id.as_deref()?;
+        if let Some(Some(until)) = self.tags.lock().unwrap().get(&d.id) {
+            if self.now() < *until {
+                return None;
+            }
+        }
+        let answer = match self.api.content_tag(&d.fs(), id).await {
+            Ok(t) => t,
+            // One file that is gone says nothing about the service.
+            Err(e) if e.is_not_found() => return None,
+            Err(e) => {
+                tracing::info!(
+                    "{} did not say which content a file holds ({e}); comparing content instead for a while",
+                    d.display_name
+                );
+                None
+            }
+        };
+        let state = if answer.is_some() {
+            None
+        } else {
+            Some(self.now() + Self::TAG_RETRY_MS)
+        };
+        self.tags.lock().unwrap().insert(d.id, state);
+        answer.filter(|t| !t.deleted)
+    }
+
+    /// The service's name for the content of `r`, to keep as the name of
+    /// what is in sync here: only when it was read while the file still
+    /// had the time `r` reports. Anything that changes a file moves that
+    /// time, so a name read under the same time is the name of the content
+    /// `r` describes.
+    async fn tag_to_keep(&self, d: &Drive, r: &RemoteMeta) -> Option<ContentTag> {
+        let t = self.content_tag_of(d, r).await?;
+        let stamped = r.mtime_ns.map(|ns| ns.div_euclid(1_000_000_000));
+        (t.mtime_s.is_some() && t.mtime_s == stamped).then_some(t)
     }
 
     /// The digest to keep of the local file at `p`, which holds the content
@@ -1180,9 +1274,11 @@ impl Engine {
     /// for a file synced before digests were kept, the local file itself
     /// when it has not changed since (`clean`).
     ///
-    /// This is the only way to tell Drime restamping a file from an edit
-    /// made in its website's editor (D-047). It costs one read of the
-    /// cloud's copy; nothing on this computer is touched.
+    /// Through rclone this is the only way to tell Drime restamping a file
+    /// from an edit made in its website's editor (D-047). It costs one read
+    /// of the cloud's copy; nothing on this computer is touched. It is the
+    /// fallback: where the service itself names the content and that name
+    /// was kept at the last sync, the name answers instead (D-048).
     pub(crate) async fn synced_content_still_there(
         &self,
         d: &Drive,
@@ -1190,7 +1286,24 @@ impl Engine {
         it: &Item,
         clean: Option<LocalFingerprint>,
         now: &RemoteMeta,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Kept>> {
+        // Where the service names the stored content (Drime, D-048), that
+        // name settles it with one small request and nothing read back:
+        // it is new after every content change, a save in place included,
+        // and the same through renames, moves and new times.
+        let tag = self.content_tag_of(d, now).await.map(|t| t.tag);
+        if let (Some(known), Some(t)) = (&it.synced_tag, &tag) {
+            let same = known == t;
+            tracing::info!(
+                "{p} in {}: the cloud reports a new time for the same file and size; the service says its content is {}",
+                d.display_name,
+                if same { "the same" } else { "new" }
+            );
+            return Ok(same.then(|| Kept {
+                sum: it.synced_sum.clone(),
+                tag,
+            }));
+        }
         let (stage_dir, stage_name) = self.stage_path(d)?;
         let staged = stage_dir.join(&stage_name);
         let cloud_sum = async {
@@ -1224,7 +1337,15 @@ impl Engine {
                 (false, false) => "not known here, so taken as changed",
             }
         );
-        Ok(same.then_some(cloud_sum))
+        // A name read before the content was: if the content is still what
+        // was synced, the name is its name (a save in between would have
+        // made the content differ; a later one gets a newer name). With
+        // no answer, the name on record stays: at worst it is the name of
+        // an older save of the same bytes, and the file is fetched once.
+        Ok(same.then_some(Kept {
+            sum: Some(cloud_sum),
+            tag: tag.or_else(|| it.synced_tag.clone()),
+        }))
     }
 
     /// Whether the local file has the same content as the remote object.
@@ -1370,6 +1491,17 @@ impl Engine {
         it.dirty = after != LocalStatus::File(fp);
         // Written to while it was sent: what arrived is not known.
         it.synced_sum = sum.filter(|_| !it.dirty);
+        // The service's name for what arrived. A file as it was uploaded
+        // has never been saved in place: one that has was edited on the
+        // website in the moment since, and its name is not this upload's.
+        it.synced_tag = match (&it.synced, it.dirty) {
+            (Some(r), false) => self
+                .tag_to_keep(d, r)
+                .await
+                .filter(|t| !t.edited_in_place)
+                .map(|t| t.tag),
+            _ => None,
+        };
         self.db.upsert_item(&it)?;
         self.provider.set_state(d, p, LocalState::Downloaded)?;
         self.db.log_activity_with(
@@ -1405,6 +1537,11 @@ impl Engine {
             return Ok(self.defer("paused"));
         }
         let r = it.remote.clone().ok_or_else(|| anyhow!("{p} is not in the cloud"))?;
+        // The service's name for the content, asked before it is read: if
+        // the file is saved again in between, what arrives is newer than
+        // the name, and the next new time finds another name and fetches
+        // it again. Asked afterwards, such a save could go unseen.
+        let tag = self.content_tag_of(d, &r).await.map(|t| t.tag);
         let (stage_dir, stage_name) = self.stage_path(d)?;
         let staged = stage_dir.join(&stage_name);
         let result = async {
@@ -1452,6 +1589,7 @@ impl Engine {
             it.remote = Some(r.clone());
             it.synced = Some(r.clone());
             it.synced_sum = sum;
+            it.synced_tag = tag;
             it.local_base = Some(fp);
             it.local_state = LocalState::Downloaded;
             it.dirty = false;

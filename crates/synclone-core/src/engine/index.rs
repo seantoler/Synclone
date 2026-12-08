@@ -218,6 +218,8 @@ impl Engine {
         let mut subdirs = Vec::new();
         let mut placeholders: Vec<ItemMeta> = Vec::new();
         let mut changed: Vec<(RelPath, RemoteChange)> = Vec::new();
+        let tags_work = self.tags_work(drive);
+        let mut learn: Vec<RelPath> = Vec::new();
         let mut rename_candidates: Vec<(RelPath, crate::types::RemoteMeta, Item)> = Vec::new();
         {
             let mut conn = self.db.lock();
@@ -259,6 +261,20 @@ impl Engine {
                             if it.unsyncable.is_none() {
                                 changed.push((rel.clone(), RemoteChange::Modified));
                             }
+                        }
+                        // In sync, on a service that names its content and
+                        // answers (D-048), and the name not on record yet:
+                        // a look at the file asks for it, once.
+                        if tags_work
+                            && verdict == Some(Verdict::Same)
+                            && !differs
+                            && !meta.is_dir
+                            && it.synced.is_some()
+                            && it.synced_tag.is_none()
+                            && it.local_state == LocalState::Downloaded
+                            && it.unsyncable.is_none()
+                        {
+                            learn.push(rel.clone());
                         }
                         if differs || it.unsyncable != reason {
                             it.remote = Some(meta.clone());
@@ -370,6 +386,9 @@ impl Engine {
                 tracing::warn!("placeholders in {}: {e}", task.path);
             }
         }
+        for p in &learn {
+            self.enqueue_reconcile(drive.id, p, 0)?;
+        }
         for (p, c) in changed {
             self.on_remote_change(drive, &p, &c, task.pinned)?;
         }
@@ -407,7 +426,7 @@ impl Db {
     pub fn item_by_remote_id_on(c: &rusqlite::Connection, drive: DriveId, id: &str) -> rusqlite::Result<Option<Item>> {
         use rusqlite::OptionalExtension;
         let mut st = c.prepare_cached(
-            "SELECT drive_id, path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, synced_id, synced_sum FROM items INDEXED BY items_remote_id WHERE drive_id = ?1 AND remote_id = ?2 AND remote_size IS NOT NULL LIMIT 1",
+            "SELECT drive_id, path, is_dir, remote_id, remote_size, remote_mtime, remote_hash, local_state, pinned, synced_size, synced_mtime, synced_hash, local_size, local_mtime, dirty, unsyncable, synced_id, synced_sum, synced_tag FROM items INDEXED BY items_remote_id WHERE drive_id = ?1 AND remote_id = ?2 AND remote_size IS NOT NULL LIMIT 1",
         )?;
         st.query_row(rusqlite::params![drive, id], crate::db::item_row)
             .optional()

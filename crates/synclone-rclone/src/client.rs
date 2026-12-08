@@ -31,6 +31,9 @@ impl std::fmt::Debug for Endpoint {
 /// multi-gigabyte transfer (see Nimbus issue #180 in PLAN.md §1.6).
 pub struct RcClient {
     http: reqwest::Client,
+    /// For the one request that goes to a service itself (see
+    /// [`crate::drime`]); the user's proxy settings apply to it.
+    outside: reqwest::Client,
     endpoint: Endpoint,
     group_seq: AtomicU64,
     /// Upper bound on how long one synchronous rc request may take.
@@ -45,8 +48,14 @@ impl RcClient {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .expect("building an HTTP client cannot fail with these options");
+        let outside = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .https_only(true)
+            .build()
+            .expect("building an HTTP client cannot fail with these options");
         Self {
             http,
+            outside,
             endpoint,
             group_seq: AtomicU64::new(0),
             request_timeout: Duration::from_secs(120),
@@ -330,6 +339,29 @@ impl RcloneApi for RcClient {
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    async fn content_tag(&self, fs: &str, id: &str) -> Result<Option<ContentTag>> {
+        // Only a remote that is itself Drime: through a wrapper (crypt,
+        // chunker...) an entry is not the file, and nothing is asked.
+        let (name, _) = crate::api::split_remote(fs);
+        let Some(name) = name.strip_suffix(':').filter(|n| !n.is_empty()) else {
+            return Ok(None); // a local folder
+        };
+        let cfg = self.config_get(name).await?;
+        if cfg.get("type").and_then(Value::as_str) != Some("drime") {
+            return Ok(None);
+        }
+        // The token stays in rclone's configuration: it is read for this
+        // one request and kept nowhere else.
+        let Some(token) = cfg
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        else {
+            return Ok(None);
+        };
+        crate::drime::content_tag(&self.outside, crate::drime::API, token, id).await
     }
 
     async fn fsinfo(&self, fs: &str) -> Result<FsInfo> {
