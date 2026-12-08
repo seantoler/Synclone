@@ -1,0 +1,1750 @@
+<#
+.SYNOPSIS
+  Synclone's retest kit: does the file work of a retest round in the test
+  drives, checks the results itself and writes one report (DECISIONS.md
+  D-049).
+
+.DESCRIPTION
+  Run it in the test account, as a standard user, in Windows PowerShell 5.1,
+  with Synclone installed and running and the test drives connected by hand
+  (each on a cloud folder named _synclone-test):
+
+    powershell -ExecutionPolicy Bypass -File retest.ps1
+
+  What it does, and only this:
+  - ordinary file operations inside a per-run subfolder (_retest-<time>) of
+    each test drive's folder, and the attributes Explorer's "Always keep on
+    this device" and "Free up space" set;
+  - reads Synclone's state through the service's own interface (the one the
+    tray and the windows use), and takes only actions a person can take
+    from the tray: Refresh, Pause, Resume, Disconnect, connect again, the
+    Trash's Restore selected and Delete selected, marking a conflict done;
+  - lists and changes the cloud side with the rclone that Synclone ships,
+    using the account's existing sign-ins, only inside that subfolder. It
+    never reads, prints or copies the sign-ins themselves.
+
+  It never empties the whole Trash and needs no administrator rights. A
+  failed check does not stop the run. Output: a folder
+  C:\Users\Public\synclone-retest-<time>\ with report.txt (paste it into a
+  chat) and logs.zip (logs and database copies, taken before any cleanup).
+  Exit code 0 only if every check passed.
+
+.PARAMETER Drives
+  Names of the drives to test. Default: every connected drive whose cloud
+  folder is _synclone-test.
+
+.PARAMETER LargeFileMB
+  Also upload a file of this many MB and time it (off by default).
+
+.PARAMETER KeepRunFolder
+  Leave the run's subfolders (here and in the cloud) for inspection.
+
+.PARAMETER Local
+  Prove the kit itself: start a developer build of Synclone's service on
+  two drives backed by rclone's local backend, in a folder of its own, and
+  run the same checks there. No cloud account, no real Synclone folder and
+  no real rclone settings are used. Needs -ServiceExe.
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File retest.ps1
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File retest.ps1 -Drives Drime_synclone-test -LargeFileMB 200
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File scripts\retest\retest.ps1 -Local -ServiceExe target\debug\synclonectl.exe
+#>
+[CmdletBinding()]
+param(
+    [string[]]$Drives,
+    [int]$LargeFileMB = 0,
+    [switch]$KeepRunFolder,
+    # Make (or remove) the folder _retest-manual in each test drive, with the
+    # files the manual checks start from, each showing the icon its step needs.
+    [switch]$PrepareManual,
+    [switch]$RemoveManual,
+    # How long the Drime check waits after its rename before it looks.
+    [int]$DrimeWaitMinutes = 4,
+    # Where the report folder is made.
+    [string]$OutRoot,
+    # Every timeout is multiplied by this (a slow connection: 2).
+    [double]$TimeoutScale = 1,
+    [switch]$Local,
+    # -Local: a developer build of the service (synclonectl.exe or Synclone.exe).
+    [string]$ServiceExe,
+    # -Local: the rclone to use (default: the repository's pinned copy).
+    [string]$Rclone,
+    # -Local: where the test drives live (default: target\tmp of the repository).
+    [string]$LocalBase,
+    # -Local, CI only: -ServiceExe is an installed Synclone.exe (a build
+    # for users). Its own data folder and Explorer entry are used.
+    [switch]$InstalledCopy,
+    # Run only these checks (1 to 8), for working on the kit; the cleanup
+    # and the final status check always run.
+    [string[]]$Only
+)
+
+$ErrorActionPreference = 'Stop'
+# Which kit this is: the commit it was packed from, when it came from a
+# build (VERSION.txt beside it); otherwise it is run from the repository.
+$script:KitVersion = 'from the repository'
+$versionFile = Join-Path $PSScriptRoot 'VERSION.txt'
+if (Test-Path -LiteralPath $versionFile) { $script:KitVersion = (Get-Content -LiteralPath $versionFile -TotalCount 1).Trim() }
+$script:Stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+$script:RunName = if ($PrepareManual -or $RemoveManual) { '_retest-manual' } else { "_retest-$($script:Stamp)" }
+$script:Started = Get-Date
+$script:Results = New-Object System.Collections.ArrayList
+$script:StatusLog = New-Object System.Collections.ArrayList
+$script:LastStatusAt = [datetime]::MinValue
+$script:Paused = @{}
+$script:Disconnected = @{}
+$script:Notes = New-Object System.Collections.ArrayList
+$script:Scale = [Math]::Max(0.2, $TimeoutScale)
+$script:Only = $Only
+$script:LocalMode = [bool]$Local
+$script:RcloneConfigArgs = @()
+$script:LocalService = $null
+
+# The service's calls this kit makes: reading, and what the tray and its
+# windows let a person do. Nothing else is ever sent.
+$script:AllowedMethods = @(
+    'status', 'drive.list', 'settings.get', 'activity', 'ops', 'attention', 'trash.list', 'conflicts.list',
+    'sync', 'drive.pause', 'drive.resume', 'drive.remove', 'drive.connect', 'trash.restore', 'trash.empty',
+    'conflicts.resolve'
+)
+
+function Say([string]$text) {
+    Write-Host ("[{0}] {1}" -f (Get-Date).ToString('HH:mm:ss'), $text)
+}
+
+# ---------------------------------------------------------------------
+# The service's interface: JSON-RPC, one object per line, on its pipe.
+
+function Invoke-Rpc {
+    param([string]$Method, $Params = @{}, [int]$TimeoutSec = 180, [switch]$Setup)
+    if (-not $Setup) {
+        if ($script:AllowedMethods -notcontains $Method) { throw "the kit does not call '$Method'" }
+        if ($Method -eq 'trash.empty') {
+            # Never the whole Trash: only entries of this run, by ID.
+            $ids = @($Params['ids'])
+            if ($ids.Count -eq 0) { throw 'the kit never empties the whole Trash' }
+            $own = @(Get-OwnTrash | ForEach-Object { [int64]$_.id })
+            foreach ($i in $ids) { if ($own -notcontains [int64]$i) { throw "Trash entry $i is not this run's" } }
+        }
+        if ($Method -eq 'drive.connect' -and -not $Params.ContainsKey('drive_id')) { throw 'the kit only connects a drive again' }
+        if ($Method -eq 'drive.remove' -and ($Params['forget'] -or $Params['sign_out'])) { throw 'the kit never forgets a drive or signs out' }
+    }
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $script:PipeName, [System.IO.Pipes.PipeDirection]::InOut)
+    try {
+        try { $pipe.Connect(5000) } catch { throw "Synclone's service does not answer (is Synclone running?)" }
+        $req = @{ jsonrpc = '2.0'; id = 1; method = $Method; params = $Params } | ConvertTo-Json -Compress -Depth 8
+        $bytes = [Text.Encoding]::UTF8.GetBytes($req + "`n")
+        $pipe.Write($bytes, 0, $bytes.Length)
+        $pipe.Flush()
+        $reader = New-Object System.IO.StreamReader($pipe, (New-Object System.Text.UTF8Encoding($false)))
+        $until = (Get-Date).AddSeconds($TimeoutSec * $script:Scale)
+        while ($true) {
+            $task = $reader.ReadLineAsync()
+            $left = [int][Math]::Max(1, ($until - (Get-Date)).TotalMilliseconds)
+            if (-not $task.Wait($left)) { throw "Synclone's service did not answer '$Method' in $([int]($TimeoutSec * $script:Scale)) s" }
+            $line = $task.Result
+            if ($null -eq $line) { throw "Synclone's service closed the connection during '$Method'" }
+            $msg = $line | ConvertFrom-Json
+            if ($msg.method -eq 'event') { continue }
+            if ($msg.error) { throw "${Method}: $($msg.error.message)" }
+            return $msg.result
+        }
+    } finally {
+        $pipe.Dispose()
+    }
+}
+
+function Get-Status { Invoke-Rpc 'status' }
+
+# The tray's headline, sampled while the kit waits: a check can ask later
+# whether it ever said "Attention needed".
+function Watch-Status {
+    if (((Get-Date) - $script:LastStatusAt).TotalSeconds -lt 2) { return }
+    $script:LastStatusAt = Get-Date
+    try {
+        $s = Get-Status
+        $key = "$($s.state)|$($s.failed)|$($s.conflicts)|$($s.unsyncable)|$($s.drives_needing_attention)"
+        $last = if ($script:StatusLog.Count) { $script:StatusLog[$script:StatusLog.Count - 1] } else { $null }
+        if (-not $last -or $last.Key -ne $key) {
+            [void]$script:StatusLog.Add(@{ At = Get-Date; Key = $key; State = "$($s.state)"; Failed = [int]$s.failed; Conflicts = [int]$s.conflicts; Unsyncable = [int]$s.unsyncable; Held = [int]$s.drives_needing_attention })
+        }
+    } catch { }
+}
+
+# Poll until the condition holds; never a fixed sleep.
+function Wait-Until {
+    param([scriptblock]$__Cond, [int]$TimeoutSec = 90, [string]$What = 'a condition', [scriptblock]$Detail, [int]$EveryMs = 500)
+    $__secs = [int]($TimeoutSec * $script:Scale)
+    $__deadline = (Get-Date).AddSeconds($__secs)
+    while ($true) {
+        $__v = & $__Cond
+        if ($__v) { return }
+        if ((Get-Date) -gt $__deadline) {
+            $__more = ''
+            if ($Detail) { try { $__more = ' (' + ((& $Detail) -join '; ') + ')' } catch { } }
+            throw "timed out after $__secs s waiting for: $What$__more"
+        }
+        Watch-Status
+        Start-Sleep -Milliseconds $EveryMs
+    }
+}
+
+# "Nothing happens" can only be shown by letting time pass: wait until
+# $Seconds have gone by since $Since (less if they already have).
+function Wait-Quiet([datetime]$Since, [int]$Seconds) {
+    while (((Get-Date) - $Since).TotalSeconds -lt $Seconds) {
+        Watch-Status
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+function Assert([bool]$Ok, [string]$Message) { if (-not $Ok) { throw $Message } }
+
+# A check's own "throw" is its reason as written; anything else is a fault
+# in the kit or the system, and says where.
+function Get-ErrorText($Err) {
+    $m = "$($Err.Exception.Message)"
+    $own = ($Err.Exception -is [System.Management.Automation.RuntimeException]) -and $Err.Exception.WasThrownFromThrowStatement
+    if (-not $own -and $Err.InvocationInfo) { $m += " (kit line $($Err.InvocationInfo.ScriptLineNumber))" }
+    return $m
+}
+
+# ---------------------------------------------------------------------
+# Paths. Everything the kit touches is addressed relative to the run's own
+# subfolder, here and in the cloud; nothing outside it can be named.
+
+function Test-RunRel([string]$Rel) {
+    if ($null -eq $Rel) { throw 'no path' }
+    $parts = @($Rel -split '[\\/]' | Where-Object { $_ -ne '' })
+    if ($Rel -match '^[\\/]' -or $Rel -match ':' -or ($parts -contains '..') -or ($parts -contains '.')) {
+        throw "the kit refuses the path '$Rel': it must stay inside the run's own folder"
+    }
+    return ($parts -join '/')
+}
+
+# A local path inside the drive's run folder.
+function Get-LocalPath($D, [string]$Rel) {
+    $r = Test-RunRel $Rel
+    if ($r -eq '') { return $D.RunLocal }
+    return (Join-Path $D.RunLocal ($r -replace '/', '\'))
+}
+
+# The same file as Synclone names it: relative to the drive.
+function Get-DrivePath([string]$Rel) {
+    $r = Test-RunRel $Rel
+    if ($r -eq '') { return $script:RunName }
+    return "$($script:RunName)/$r"
+}
+
+# The same file for rclone: inside the run folder of the drive's cloud folder.
+function Get-CloudPath($D, [string]$Rel) {
+    $r = Test-RunRel $Rel
+    $base = "$($D.Remote):"
+    if ($D.CloudFolder) { $base += "$($D.CloudFolder)/" }
+    $p = $base + $script:RunName
+    if ($r -ne '') { $p += "/$r" }
+    return $p
+}
+
+function Test-InRunLocal([string]$Path) {
+    foreach ($d in $script:AllDrives) {
+        $root = $d.RunLocal.TrimEnd('\') + '\'
+        if (($Path.TrimEnd('\') + '\').StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+# ---------------------------------------------------------------------
+# Programs (rclone, attrib): started without a shell, output captured.
+
+function Join-Arguments([string[]]$List) {
+    $out = foreach ($a in $List) {
+        if ($a -match '^[A-Za-z0-9_\-\.:/\\=,+@]+$') { $a }
+        else { '"' + (($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
+    }
+    return ($out -join ' ')
+}
+
+function Start-Tool([string]$Exe, [string[]]$Arguments, [int]$TimeoutSec = 300) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = Join-Arguments $Arguments
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    [void]$p.Start()
+    $out = $p.StandardOutput.ReadToEndAsync()
+    $err = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit([int]($TimeoutSec * 1000 * $script:Scale))) {
+        try { $p.Kill() } catch { }
+        throw "$(Split-Path $Exe -Leaf) did not finish in $([int]($TimeoutSec * $script:Scale)) s"
+    }
+    $p.WaitForExit()
+    return @{ Code = $p.ExitCode; Out = $out.Result; Err = (Protect-Text $err.Result) }
+}
+
+# Whatever a tool printed goes through this before it is kept: nothing that
+# looks like a sign-in is ever written down.
+function Protect-Text([string]$Text) {
+    if (-not $Text) { return '' }
+    $t = $Text -replace '(?i)("?(access_token|refresh_token|token|password|pass|client_secret|bearer)"?\s*[:=]\s*)("[^"]*"|\{[^}]*\}|\S+)', '$1<hidden>'
+    $t = $t -replace '(?i)(Authorization:\s*)(\S+\s+)?\S+', '$1<hidden>'
+    return $t.Trim()
+}
+
+function Invoke-Rclone([string[]]$Arguments, [int]$TimeoutSec = 300) {
+    $all = @($script:RcloneConfigArgs) + $Arguments + @('--retries', '2', '--low-level-retries', '3', '--contimeout', '20s')
+    return (Start-Tool $script:RcloneExe $all $TimeoutSec)
+}
+
+function Get-LastLine([string]$Text) {
+    $l = @($Text -split "`r?`n" | Where-Object { $_.Trim() })
+    if ($l.Count) { return $l[$l.Count - 1].Trim() }
+    return ''
+}
+
+# Files in the cloud under a folder of the run: name (with / inside) to size.
+function Get-CloudFiles($D, [string]$Rel = '') {
+    $r = Invoke-Rclone @('lsjson', '-R', '--files-only', '--no-mimetype', (Get-CloudPath $D $Rel))
+    $map = @{}
+    if ($r.Code -eq 3) { return $map }     # no such folder
+    if ($r.Code -ne 0) { throw "could not list the cloud folder of $($D.Name): $(Get-LastLine $r.Err)" }
+    # Windows PowerShell 5.1 hands a JSON list on as one object when it is
+    # piped on; a variable in between makes it a list again.
+    $list = $r.Out | ConvertFrom-Json
+    foreach ($f in @($list)) {
+        if ($f -and $f.Path) { $map["$($f.Path)"] = [int64]$f.Size }
+    }
+    return $map
+}
+
+function Show-Cloud($D, [string]$Rel = '') {
+    $m = Get-CloudFiles $D $Rel
+    if ($m.Count -eq 0) { return 'the cloud folder is empty' }
+    return 'in the cloud: ' + ((@($m.Keys | Sort-Object) | ForEach-Object { "$_ ($($m[$_]))" }) -join ', ')
+}
+
+function Get-TempFile {
+    $dir = Join-Path $script:OutDir 'tmp'
+    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir) }
+    return (Join-Path $dir ([Guid]::NewGuid().ToString('N')))
+}
+
+# Put content at a path in the cloud, as an edit on the service's side.
+function Set-CloudFile($D, [string]$Rel, [byte[]]$Bytes) {
+    $tmp = Get-TempFile
+    [IO.File]::WriteAllBytes($tmp, $Bytes)
+    try {
+        # --ignore-times: a service without times or hashes would otherwise
+        # take a same-size file for unchanged and send nothing.
+        $r = Invoke-Rclone @('copyto', '--ignore-times', $tmp, (Get-CloudPath $D $Rel))
+        if ($r.Code -ne 0) { throw "could not change $Rel in the cloud of $($D.Name): $(Get-LastLine $r.Err)" }
+    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+
+function Get-CloudSha($D, [string]$Rel) {
+    $tmp = Get-TempFile
+    try {
+        $r = Invoke-Rclone @('copyto', '--ignore-times', (Get-CloudPath $D $Rel), $tmp)
+        if ($r.Code -ne 0) { throw "could not read $Rel from the cloud of $($D.Name): $(Get-LastLine $r.Err)" }
+        if (-not (Test-Path -LiteralPath $tmp)) { return (Get-Sha (New-Object byte[] 0)) }
+        return (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
+    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+
+function Remove-CloudFile($D, [string]$Rel) {
+    if ((Test-RunRel $Rel) -eq '') { throw 'not a file' }
+    $r = Invoke-Rclone @('deletefile', (Get-CloudPath $D $Rel))
+    if ($r.Code -ne 0) { throw "could not delete $Rel in the cloud of $($D.Name): $(Get-LastLine $r.Err)" }
+}
+
+# ---------------------------------------------------------------------
+# Files, as a person's programs make them.
+
+function Get-Sha([byte[]]$Bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return (([BitConverter]::ToString($sha.ComputeHash($Bytes))) -replace '-', '') } finally { $sha.Dispose() }
+}
+
+function New-Bytes([int]$Count, [int]$Seed) {
+    $b = New-Object byte[] $Count
+    (New-Object System.Random($Seed)).NextBytes($b)
+    return , $b
+}
+
+function Text([string]$s) { return , [Text.Encoding]::UTF8.GetBytes($s) }
+
+function New-RunFolder($D, [string]$Rel) {
+    $p = Get-LocalPath $D $Rel
+    if (-not (Test-Path -LiteralPath $p)) { [void](New-Item -ItemType Directory -Path $p -Force) }
+}
+
+function Write-RunFile($D, [string]$Rel, [byte[]]$Bytes) {
+    $p = Get-LocalPath $D $Rel
+    $dir = Split-Path $p -Parent
+    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+    [IO.File]::WriteAllBytes($p, $Bytes)
+}
+
+# New > Text Document: the file exists empty first.
+function New-EmptyRunFile($D, [string]$Rel) {
+    $p = Get-LocalPath $D $Rel
+    $dir = Split-Path $p -Parent
+    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+    [IO.File]::Create($p).Dispose()
+}
+
+function Rename-RunFile($D, [string]$From, [string]$To) { [IO.File]::Move((Get-LocalPath $D $From), (Get-LocalPath $D $To)) }
+function Remove-RunFile($D, [string]$Rel) {
+    if ((Test-RunRel $Rel) -eq '') { throw 'not a file' }
+    [IO.File]::Delete((Get-LocalPath $D $Rel))
+}
+function Test-RunFile($D, [string]$Rel) { return [IO.File]::Exists((Get-LocalPath $D $Rel)) }
+function Read-RunFile($D, [string]$Rel) { return , [IO.File]::ReadAllBytes((Get-LocalPath $D $Rel)) }
+function Get-LocalNames($D, [string]$Rel) {
+    $p = Get-LocalPath $D $Rel
+    if (-not (Test-Path -LiteralPath $p)) { return @() }
+    return @(Get-ChildItem -LiteralPath $p -Force | ForEach-Object { $_.Name } | Sort-Object)
+}
+
+# What Explorer's "Free up space" sets, and "Always keep on this device".
+function Set-FreeUpSpace($D, [string]$Rel) {
+    $r = Start-Tool (Join-Path $env:SystemRoot 'System32\attrib.exe') @('+U', '-P', (Get-LocalPath $D $Rel)) 60
+    if ($r.Code -ne 0 -or $r.Out.Trim()) { throw "Free up space on $Rel was refused: $($r.Out.Trim())" }
+}
+
+# FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: the content is in the cloud only.
+function Test-CloudOnly($D, [string]$Rel) {
+    $a = [int][IO.File]::GetAttributes((Get-LocalPath $D $Rel))
+    return (($a -band 0x400000) -ne 0)
+}
+
+# The status icon Explorer draws (System.StorageProviderState): 1 cloud,
+# 2 available on this device, 3 always kept, 4 to 6 sync arrows, 7 error.
+function Get-Icon($D, [string]$Rel) {
+    $p = Get-LocalPath $D $Rel
+    try {
+        $sh = New-Object -ComObject Shell.Application
+        $item = $sh.NameSpace((Split-Path $p -Parent)).ParseName((Split-Path $p -Leaf))
+        $v = $item.ExtendedProperty('System.StorageProviderState')
+        if ($null -eq $v -or "$v" -eq '') { return 0 }
+        return [int]$v
+    } catch { return -1 }
+}
+
+function Get-IconName([int]$i) {
+    switch ($i) {
+        0 { 'no icon' } 1 { 'cloud' } 2 { 'outlined check' } 3 { 'solid check' }
+        { $_ -in 4, 5, 6 } { 'sync arrows' } 7 { 'error' } default { "state $i" }
+    }
+}
+
+function Wait-Icon($D, [string]$Rel, [int[]]$Want, [string]$When) {
+    Wait-Until { $Want -contains (Get-Icon $D $Rel) } -TimeoutSec 45 -What "$Rel to show $((@($Want) | ForEach-Object { Get-IconName $_ }) -join ' or ') $When" -Detail { "it shows $(Get-IconName (Get-Icon $D $Rel))" }
+}
+
+# ---------------------------------------------------------------------
+# Synclone's own account of what it did.
+
+function Get-ActivityMark {
+    $a = @(Invoke-Rpc 'activity' @{ limit = 1 })
+    if ($a.Count -and $a[0]) { return [int64]$a[0].id }
+    return [int64]0
+}
+
+# Recent activity of a drive since a mark; $Rel: one file of the run, or
+# with -Under everything below a folder of it.
+function Get-Act {
+    param($D, [string]$Rel, [string[]]$Kind, [int64]$Mark = 0, [switch]$Under, [switch]$WholeDrive)
+    $all = @(Invoke-Rpc 'activity' @{ limit = 1000 })
+    $want = if ($WholeDrive) { '' } else { Get-DrivePath $Rel }
+    $out = foreach ($a in $all) {
+        if (-not $a -or [int64]$a.id -le $Mark -or $a.drive_id -ne $D.Id) { continue }
+        if ($Kind -and ($Kind -notcontains "$($a.kind)")) { continue }
+        if (-not $WholeDrive) {
+            $p = "$($a.path)"
+            if ($Under) { if (-not ($p -eq $want -or $p.StartsWith("$want/"))) { continue } }
+            elseif ($p -ne $want) { continue }
+        }
+        $a
+    }
+    return @($out | Sort-Object { [int64]$_.id })
+}
+
+function Get-RunOps($D, [string]$Rel = '', [string[]]$State = @('pending', 'running')) {
+    $want = Get-DrivePath $Rel
+    return @(@(Invoke-Rpc 'ops') | Where-Object {
+            $_ -and $_.drive_id -eq $D.Id -and ($State -contains "$($_.state)") -and ("$($_.path)" -eq $want -or "$($_.path)".StartsWith("$want/"))
+        })
+}
+
+function Get-OwnTrash($D = $null, [string]$Rel = '') {
+    $want = Get-DrivePath $Rel
+    $ids = @($script:AllDrives | ForEach-Object { $_.Id })
+    return @(@(Invoke-Rpc 'trash.list') | Where-Object {
+            $_ -and ($ids -contains $_.drive_id) -and (-not $D -or $_.drive_id -eq $D.Id) -and ("$($_.path)" -eq $want -or "$($_.path)".StartsWith("$want/"))
+        })
+}
+
+function Get-OwnConflicts($D = $null, [string]$Rel = '') {
+    $want = Get-DrivePath $Rel
+    $ids = @($script:AllDrives | ForEach-Object { $_.Id })
+    return @(@(Invoke-Rpc 'conflicts.list') | Where-Object {
+            $_ -and ($ids -contains $_.drive_id) -and (-not $D -or $_.drive_id -eq $D.Id) -and ("$($_.path)" -eq $want -or "$($_.path)".StartsWith("$want/"))
+        })
+}
+
+function Get-DriveNow($D) {
+    return @(@(Invoke-Rpc 'drive.list') | Where-Object { $_.id -eq $D.Id })[0]
+}
+
+# Refresh in the drive's tray menu.
+function Invoke-Refresh($D) { [void](Invoke-Rpc 'sync' @{ drive_id = $D.Id } 300) }
+
+function Suspend-Drive($D) {
+    $script:Paused[$D.Id] = $true
+    [void](Invoke-Rpc 'drive.pause' @{ drive_id = $D.Id })
+    Assert ([bool](Get-DriveNow $D).paused) "$($D.Name) did not pause"
+}
+
+function Resume-Drive($D) {
+    [void](Invoke-Rpc 'drive.resume' @{ drive_id = $D.Id })
+    $script:Paused.Remove($D.Id)
+}
+
+# Wait for an "Uploaded" entry and for the cloud to hold the file.
+function Wait-Uploaded {
+    param($D, [string]$Rel, [int64]$Size, [int64]$Mark, [int]$TimeoutSec = 120)
+    Wait-Until { @(Get-Act $D $Rel 'upload' $Mark).Count -ge 1 } -TimeoutSec $TimeoutSec -What "an ""Uploaded"" entry for $Rel" -Detail { Show-Stuck $D $Rel }
+    $folder = Split-Path $Rel -Parent
+    $leaf = Split-Path $Rel -Leaf
+    Wait-Until { $c = Get-CloudFiles $D $folder; $c.ContainsKey($leaf) -and $c[$leaf] -eq $Size } -TimeoutSec 60 -What "$Rel in the cloud with $Size bytes" -Detail { Show-Cloud $D $folder } -EveryMs 1000
+}
+
+# What Synclone says about a file that is not getting anywhere.
+function Show-Stuck($D, [string]$Rel) {
+    $out = @()
+    foreach ($o in @(Get-RunOps $D $Rel @('pending', 'running', 'failed'))) {
+        $out += "step '$($o.kind)' is $($o.state), tried $($o.attempts) time(s)" + $(if ($o.last_error) { ": $($o.last_error)" } else { '' })
+    }
+    $d = Get-DriveNow $D
+    if ($d.paused) { $out += 'the drive is paused' }
+    if ($d.attention) { $out += "the drive needs attention: $($d.attention)" }
+    if (-not $out.Count) { $out += 'Synclone has no step waiting for it' }
+    return $out
+}
+
+# ---------------------------------------------------------------------
+# The service's log, for the lines a failure quotes.
+
+function Get-LogPath { return (Join-Path $script:StateDir 'logs\daemon.log') }
+
+function Get-LogLength {
+    $p = Get-LogPath
+    if (Test-Path -LiteralPath $p) { return (Get-Item -LiteralPath $p).Length }
+    return [int64]0
+}
+
+function Get-LogLines([int64]$From, [string[]]$Needles, [int]$Max = 12) {
+    $p = Get-LogPath
+    if (-not (Test-Path -LiteralPath $p)) { return @() }
+    $fs = New-Object System.IO.FileStream($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        if ($From -gt 0 -and $From -le $fs.Length) { [void]$fs.Seek($From, [IO.SeekOrigin]::Begin) }
+        $sr = New-Object System.IO.StreamReader($fs, [Text.Encoding]::UTF8)
+        $hits = New-Object System.Collections.ArrayList
+        while ($null -ne ($line = $sr.ReadLine())) {
+            foreach ($n in $Needles) {
+                if ($n -and $line.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    [void]$hits.Add((Protect-Text ($line -replace ([string][char]27 + '\[[0-9;]*m'), '')))
+                    break
+                }
+            }
+        }
+    } finally { $fs.Dispose() }
+    if ($Max -gt 0 -and $hits.Count -gt $Max) { return @($hits[($hits.Count - $Max)..($hits.Count - 1)]) }
+    return @($hits)
+}
+
+# ---------------------------------------------------------------------
+# Results.
+
+function Add-Result {
+    param([string]$Id, [string]$Drive, [string]$Status, [double]$Seconds, [string]$Title, [string]$Reason, [string[]]$Context)
+    [void]$script:Results.Add(@{ Id = $Id; Drive = $Drive; Status = $Status; Seconds = $Seconds; Title = $Title; Reason = $Reason; Context = @($Context) })
+    $line = "{0}  {1,-4} {2,-26} {3,6:0.0}s  {4}" -f $Status, $Id, $Drive, $Seconds, $Title
+    Say $line
+    if ($Status -ne 'PASS' -and $Reason) { Write-Host "             $Reason" }
+}
+
+function Test-Wanted([string]$Id) {
+    if (-not $script:Only) { return $true }
+    return ($script:Only -contains $Id) -or ($script:Only -contains ($Id -replace '[a-z]+$', ''))
+}
+
+# Lines for a failed check: what Synclone's Recent activity and log say
+# about the files it used.
+function Get-FailureContext($D, [int64]$Mark, [int64]$LogFrom, [string]$Folder) {
+    $out = @()
+    try {
+        foreach ($a in @(Get-Act $D $Folder -Mark $Mark -Under) | Select-Object -Last 12) {
+            $out += "activity: $($a.line)" + $(if ($a.details) { " [$(($a.details -split "`n")[0])]" } else { '' })
+        }
+        foreach ($l in @(Get-LogLines $LogFrom @((Get-DrivePath $Folder)) 10)) { $out += "log: $l" }
+    } catch { $out += "(could not read Synclone's activity or log: $($_.Exception.Message))" }
+    return $out
+}
+
+# One check: every stage runs for every drive (and variant) before the next
+# stage starts, so the waits of one drive pass while the other works.
+function Invoke-Check {
+    param(
+        [string]$Id, [string]$Title, [object[]]$Variants, [scriptblock[]]$Stages,
+        [string]$OnlyType, [string]$SkipLocal, [object[]]$On
+    )
+    if (-not (Test-Wanted $Id)) { return }
+    if (-not $Variants) { $Variants = @(@{ Key = ''; Name = $Title }) }
+    $units = New-Object System.Collections.ArrayList
+    $drives = if ($On) { $On } else { $script:AllDrives }
+    $logFrom = Get-LogLength
+    foreach ($d in $drives) {
+        foreach ($v in $Variants) {
+            $u = @{ D = $d; V = $v; S = @{ Folder = "c$Id"; Note = '' }; Fail = $null; Skip = $null; T0 = Get-Date; T1 = Get-Date; Mark = [int64]0 }
+            if ($script:LocalMode -and $SkipLocal) { $u.Skip = $SkipLocal }
+            elseif ($OnlyType -and $d.Type -ne $OnlyType) { $u.Skip = "only for $OnlyType drives" }
+            elseif ($d.Broken) { $u.Skip = "not run: $($d.Broken)" }
+            [void]$units.Add($u)
+        }
+    }
+    $mark = Get-ActivityMark
+    foreach ($u in $units) { $u.Mark = $mark; $u.S.Mark = $mark }
+    foreach ($stage in $Stages) {
+        foreach ($u in $units) {
+            if ($u.Fail -or $u.Skip) { continue }
+            try { & $stage $u.D $u.S $u.V }
+            catch { $u.Fail = Get-ErrorText $_ }
+            $u.T1 = Get-Date
+        }
+    }
+    foreach ($u in $units) {
+        $name = if ($u.V.Name) { $u.V.Name } else { $Title }
+        $rid = "$Id$($u.V.Key)"
+        $secs = ($u.T1 - $u.T0).TotalSeconds
+        if ($u.Skip) { Add-Result $rid $u.D.Name 'SKIP' 0 $name $u.Skip }
+        elseif ($u.Fail) { Add-Result $rid $u.D.Name 'FAIL' $secs $name $u.Fail (Get-FailureContext $u.D $u.Mark $logFrom $(if ($u.S.Rel) { $u.S.Rel } else { $u.S.Folder })) }
+        else { Add-Result $rid $u.D.Name 'PASS' $secs $name $u.S.Note }
+    }
+}
+
+# ---------------------------------------------------------------------
+# -Local: a service of its own on two drives backed by rclone's local
+# backend. Its folder, settings, pipe and Explorer entry are its own.
+
+function Start-LocalService {
+    if (-not $ServiceExe) { throw '-Local needs -ServiceExe (a developer build: target\debug\synclonectl.exe or Synclone.exe)' }
+    $exe = (Resolve-Path -LiteralPath $ServiceExe).Path
+    $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+    if ($InstalledCopy -and -not $env:GITHUB_ACTIONS) {
+        throw '-InstalledCopy runs only in CI: an installed copy keeps its settings and its Explorer entry in the account''s own places, which a test run on a person''s account must never use.'
+    }
+    $rc = $Rclone
+    if (-not $rc -and $InstalledCopy) { $rc = Join-Path (Split-Path $exe -Parent) 'rclone.exe' }
+    if (-not $rc) { $rc = Join-Path $repo 'vendor\rclone\windows-amd64\rclone.exe' }
+    if (-not (Test-Path -LiteralPath $rc)) { throw "rclone was not found at $rc (run scripts/fetch-rclone, or give -Rclone)" }
+    $script:RcloneExe = (Resolve-Path -LiteralPath $rc).Path
+    $baseRoot = $LocalBase
+    if (-not $baseRoot) {
+        # Windows refuses a Synclone folder under %TEMP%; the repository's
+        # own temp folder is the place.
+        if (-not (Test-Path -LiteralPath (Join-Path $repo 'Cargo.toml'))) { throw '-Local outside the repository needs -LocalBase (a folder for the test drives, not under %TEMP%)' }
+        $baseRoot = Join-Path $repo 'target\tmp'
+    }
+    if (-not (Test-Path -LiteralPath $baseRoot)) { [void](New-Item -ItemType Directory -Path $baseRoot -Force) }
+    $base = Join-Path (Resolve-Path -LiteralPath $baseRoot).Path "retest-local-$PID"
+    if (Test-Path -LiteralPath $base) { throw "$base exists already" }
+    $account = "test-$PID-retest"
+    $conf = Join-Path $base 'rclone.conf'
+    $root = Join-Path $base 'Synclone'
+    $state = if ($InstalledCopy) { Join-Path $env:LOCALAPPDATA 'Synclone' } else { Join-Path $base 'state' }
+    foreach ($p in $base, $state, (Join-Path $state 'logs')) { [void](New-Item -ItemType Directory -Path $p -Force) }
+    if (-not $InstalledCopy) { [void](New-Item -ItemType Directory -Path $root -Force) }
+    # Each "cloud" is a folder, reached through an rclone alias. The alias
+    # points below a folder named _synclone-test, which Synclone never
+    # takes over by itself as a drive (the live-test rule, D-034); the
+    # drives are connected below, each on its own _synclone-test folder,
+    # as a person does in the wizard.
+    $text = ''
+    foreach ($n in 'a', 'b') {
+        $cloud = Join-Path $base "_synclone-test\cloud-$n"
+        [void](New-Item -ItemType Directory -Path (Join-Path $cloud '_synclone-test') -Force)
+        $text += "[retest-$n]`ntype = alias`nremote = $cloud`n`n"
+    }
+    [IO.File]::WriteAllText($conf, $text, (New-Object System.Text.UTF8Encoding($false)))
+    $script:RcloneConfigArgs = @('--config', $conf)
+    if ($InstalledCopy) {
+        # A distribution build ignores every developer setting; rclone's
+        # own RCLONE_CONFIG is the one thing it honours.
+        $script:PipeName = Get-PipeName
+        $vars = @{ RCLONE_CONFIG = $conf }
+    } else {
+        $script:PipeName = "synclone-retest-$PID"
+        $vars = @{
+            SYNCLONE_STATE_DIR = $state; SYNCLONE_ROOT = $root; SYNCLONE_SOCKET = "\\.\pipe\$($script:PipeName)"
+            SYNCLONE_RCLONE_CONFIG = $conf; SYNCLONE_RCLONE = $script:RcloneExe; SYNCLONE_SYNC_ROOT_ACCOUNT = $account
+            RCLONE_CONFIG = $conf
+            # A folder on this disk is copied in no time; a limit makes an
+            # upload last long enough to be renamed while it runs.
+            SYNCLONE_RCLONE_ARGS = '--bwlimit 3M'
+        }
+    }
+    $arg = if ((Split-Path $exe -Leaf) -like 'synclonectl*') { 'daemon' } else { '--service' }
+    $script:LocalService = @{ Base = $base; BaseRoot = (Resolve-Path -LiteralPath $baseRoot).Path; Account = $account; Exe = $exe; Process = $null; Installed = [bool]$InstalledCopy }
+    # Through cmd only so that the service's log goes to a file; no window.
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $env:ComSpec
+    $psi.Arguments = '/d /s /c ""' + $exe + '" ' + $arg + ' 2>>"' + (Join-Path $state 'logs\daemon.log') + '""'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    foreach ($k in $vars.Keys) { $psi.EnvironmentVariables[$k] = "$($vars[$k])" }
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $script:LocalService.Process = $proc
+    $script:StateDir = $state
+    Say "Local mode: started $(Split-Path $exe -Leaf) (process $($proc.Id)) on $base"
+    # The first registration of a Synclone folder can be refused for a
+    # while on some machines ("do not attach the filter"); the service
+    # retries, and so does this wait.
+    $answers = {
+        if ($proc.HasExited) { throw "the service stopped while starting (exit code $($proc.ExitCode)): $((Get-LogLines 0 @('error', 'Error') 4) -join ' | ')" }
+        try { [void](Invoke-Rpc 'status'); $true } catch { $false }
+    }
+    Wait-Until $answers -TimeoutSec 120 -What 'the local service to answer'
+    if ($InstalledCopy) {
+        # A new install asks first where its folder goes (the wizard's
+        # first step); the service then starts again on that folder.
+        if ((Invoke-Rpc 'settings.get').first_run) {
+            $r = Invoke-Rpc 'location.set' @{ path = $root } 60 -Setup
+            if (-not $r.ok) { throw "the Synclone folder $root was refused: $($r.reason)" }
+            $moved = {
+                if ($proc.HasExited) { throw "the service stopped while moving to its folder (exit code $($proc.ExitCode))" }
+                try { $st = Invoke-Rpc 'settings.get'; (-not $st.first_run) -and ("$($st.sync_root)".TrimEnd('\') -eq $root) } catch { $false }
+            }
+            Wait-Until $moved -TimeoutSec 120 -What "the service to start again on $root" -Detail { try { "$((Invoke-Rpc 'settings.get').location_error)" } catch { 'it does not answer' } }
+        }
+        $script:StateDir = "$((Invoke-Rpc 'settings.get').state_dir)"
+    }
+    foreach ($n in 'a', 'b') {
+        # What a person does once in the wizard: one folder of a cloud.
+        [void](Invoke-Rpc 'drive.connect' @{ remote = "retest-${n}:_synclone-test"; name = "Local-${n}_synclone-test" } -Setup)
+    }
+}
+
+function Stop-LocalService {
+    $s = $script:LocalService
+    if (-not $s) { return }
+    try { [void](Invoke-Rpc 'shutdown' @{} 20 -Setup) } catch { }
+    if ($s.Process -and -not $s.Process.WaitForExit(30000)) {
+        try { [void](Start-Tool (Join-Path $env:SystemRoot 'System32\taskkill.exe') @('/PID', "$($s.Process.Id)", '/T', '/F') 30) } catch { }
+    }
+    if ($s.Installed) {
+        # The installed copy's folder is released by its own uninstaller.
+        Say "Left for the uninstaller: $($s.Base)"
+        return
+    }
+    # Its Explorer entry goes before its folder does: a folder deleted
+    # while registered leaves a record only an administrator can remove.
+    try {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $mgr = [Windows.Storage.Provider.StorageProviderSyncRootManager, Windows.Storage.Provider, ContentType = WindowsRuntime]
+        $mgr::Unregister("Synclone!$sid!$($s.Account)")
+    } catch { Say "The local run's Explorer entry could not be removed: $($_.Exception.Message)" }
+    if ($KeepRunFolder) { Say "Kept: $($s.Base)"; return }
+    # Only the folder this run made, inside the base it was given.
+    if ((Split-Path $s.Base -Leaf) -eq "retest-local-$PID" -and (Split-Path $s.Base -Parent) -eq $s.BaseRoot) {
+        for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $s.Base); $i++) {
+            Remove-Item -LiteralPath $s.Base -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $s.Base) { Start-Sleep -Milliseconds 500 }
+        }
+        if (Test-Path -LiteralPath $s.Base) { Say "Could not delete $($s.Base)" }
+    }
+}
+
+# ---------------------------------------------------------------------
+# Start: where Synclone is, which drives, where the report goes.
+
+function Get-PipeName {
+    $user = ($env:USERNAME -replace '[^A-Za-z0-9_\-]', '')
+    if (-not $user) { $user = 'user' }
+    return "synclone-$user"
+}
+
+function Initialize-Run {
+    if ($script:LocalMode) {
+        if (-not $OutRoot) {
+            $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+            $script:OutRootUsed = Join-Path $repo 'target\retest-reports'
+        } else { $script:OutRootUsed = $OutRoot }
+    } else {
+        $script:OutRootUsed = if ($OutRoot) { $OutRoot } else { Join-Path $env:PUBLIC '' }
+    }
+    $script:OutRootUsed = $script:OutRootUsed.TrimEnd('\')
+    $script:OutDir = Join-Path $script:OutRootUsed "synclone-retest-$($script:Stamp)"
+    [void](New-Item -ItemType Directory -Path $script:OutDir -Force)
+
+    if ($script:LocalMode) {
+        Start-LocalService
+        $script:SyncloneExe = $script:LocalService.Exe
+    } else {
+        $script:PipeName = Get-PipeName
+        try { [void](Get-Status) } catch { throw "Synclone is not running in this account (its service does not answer). Start Synclone, wait for its icon next to the clock, and run this again." }
+        $proc = @(Get-Process -Name Synclone -ErrorAction SilentlyContinue | Where-Object { $_.Path }) | Select-Object -First 1
+        if (-not $proc) { throw 'Synclone.exe is not running in this account.' }
+        $script:SyncloneExe = $proc.Path
+        $script:RcloneExe = Join-Path (Split-Path $proc.Path -Parent) 'rclone.exe'
+        if (-not (Test-Path -LiteralPath $script:RcloneExe)) { throw "the rclone that Synclone ships was not found next to $($proc.Path)" }
+        $script:StateDir = "$((Invoke-Rpc 'settings.get').state_dir)"
+    }
+
+    $all = @(Invoke-Rpc 'drive.list')
+    $script:AllDrives = New-Object System.Collections.ArrayList
+    $chosen = @()
+    if ($Drives) {
+        $names = @($Drives | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        foreach ($n in $names) {
+            $d = @($all | Where-Object { $_.name -eq $n })
+            if (-not $d.Count) { throw "there is no drive named '$n' (drives: $((@($all | ForEach-Object { $_.name })) -join ', '))" }
+            $chosen += $d[0]
+        }
+    } else {
+        $chosen = @($all | Where-Object { $_.state -eq 'connected' -and (@("$($_.cloud_folder)" -split '/') -contains '_synclone-test') })
+    }
+    if (-not $chosen.Count) { throw "no test drive found: connect a drive on a cloud folder named _synclone-test first (drives: $((@($all | ForEach-Object { "$($_.name) [$($_.cloud_folder)]" })) -join ', '))" }
+    foreach ($d in $chosen) {
+        # The safety this kit rests on: it works only in drives made on a
+        # folder named _synclone-test, never in a whole cloud.
+        if (@("$($d.cloud_folder)" -split '/') -notcontains '_synclone-test') { throw "'$($d.name)' is not on a cloud folder named _synclone-test (it shows '$($d.cloud_folder)'); the kit does not run there" }
+        if ($d.state -ne 'connected') { throw "'$($d.name)' is disconnected; connect it again first" }
+        if ($d.paused) { throw "'$($d.name)' is paused; resume it first" }
+        [void]$script:AllDrives.Add(@{
+                Id = $d.id; Name = "$($d.name)"; Type = "$($d.type)"; Remote = "$($d.remote)"; CloudFolder = "$($d.cloud_folder)".Trim('/')
+                Folder = "$($d.folder)"; RunLocal = (Join-Path "$($d.folder)" $script:RunName); Broken = $null; Store = @{}
+            })
+    }
+}
+
+function Get-BuildLines {
+    $out = @()
+    $s = Get-Status
+    $commit = if ($s.commit) { ", commit $($s.commit)" } else { '' }
+    $out += "Build: $($s.app) $($s.version)$commit"
+    try {
+        $exe = $script:SyncloneExe
+        $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower()
+        $sig = Get-AuthenticodeSignature -LiteralPath $exe
+        $signed = if ($sig.Status -eq 'Valid') { "signed by $($sig.SignerCertificate.Subject)" } else { "not signed ($($sig.Status))" }
+        $out += "  $exe"
+        $out += "  SHA-256 $hash, built $((Get-Item -LiteralPath $exe).LastWriteTime.ToString('yyyy-MM-dd HH:mm')), $signed"
+    } catch { $out += "  (could not read the program file: $($_.Exception.Message))" }
+    try {
+        $v = Start-Tool $script:RcloneExe @('version') 30
+        $out += "  rclone: $((@($v.Out -split "`r?`n"))[0])"
+    } catch { }
+    $os = [Environment]::OSVersion.Version
+    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $out += "Windows $os, PowerShell $($PSVersionTable.PSVersion), account $env:USERNAME ($(if ($admin) { 'running as administrator' } else { 'standard rights' }))"
+    $out += "Synclone folder: $($s.sync_root)"
+    foreach ($d in $script:AllDrives) { $out += "Drive: $($d.Name) ($($d.Type), cloud folder $($d.CloudFolder))" }
+    return $out
+}
+
+# ---------------------------------------------------------------------
+# The checks. Numbers follow the retest list.
+
+function Invoke-Preflight {
+    $t = Get-Date
+    foreach ($d in $script:AllDrives) {
+        try {
+            $r = Invoke-Rclone @('lsjson', '--max-depth', '1', "$($d.Remote):$($d.CloudFolder)") 120
+            if ($r.Code -ne 0) { throw "rclone cannot list its cloud folder with this account's sign-in: $(Get-LastLine $r.Err)" }
+            if (-not (Test-Path -LiteralPath $d.Folder)) { throw "its folder $($d.Folder) is not there" }
+            [void](New-Item -ItemType Directory -Path $d.RunLocal -Force)
+            Add-Result '0' $d.Name 'PASS' ((Get-Date) - $t).TotalSeconds 'Ready: the drive answers here and in the cloud' ''
+        } catch {
+            $d.Broken = "$($_.Exception.Message)"
+            Add-Result '0' $d.Name 'FAIL' ((Get-Date) - $t).TotalSeconds 'Ready: the drive answers here and in the cloud' $d.Broken
+        }
+    }
+    $s = Get-Status
+    if ($s.state -eq 'Attention needed') {
+        [void]$script:Notes.Add("Before the run Synclone already said ""Attention needed"" (failed: $($s.failed), conflicts: $($s.conflicts), not synced: $($s.unsyncable)); checks that look at the status are affected.")
+    }
+    $script:TrashBefore = @(@(Invoke-Rpc 'trash.list') | ForEach-Object { [int64]$_.id })
+}
+
+# 1. New > Text Document, sync, free, read back.
+function Invoke-Check1 {
+    $big = New-Bytes (3 * 1024 * 1024 + 517) 11
+    $variants = @(
+        @{ Key = 'a'; Name = 'New file left empty: synced, freed, read back'; File = 'empty.txt'; Bytes = (New-Object byte[] 0); Late = $false }
+        @{ Key = 'b'; Name = 'New text file, empty then written: freed and read back, bytes identical'; File = 'New Text Document.txt'; Bytes = (Text "A small file made the way New > Text Document does.`r`n"); Late = $false }
+        @{ Key = 'c'; Name = 'New file of 3 MB, empty then written: freed and read back, bytes identical'; File = 'three-megabytes.bin'; Bytes = $big; Late = $false }
+        @{ Key = 'd'; Name = 'File first synced while empty, then written: freed and read back, bytes identical'; File = 'synced-empty-first.txt'; Bytes = (Text "Written after the empty file had already been synced.`r`n"); Late = $true }
+    )
+    Invoke-Check -Id '1' -Title 'New files' -Variants $variants -Stages @(
+        {
+            param($D, $S, $V)
+            $S.Rel = "c1/$($V.File)"
+            New-EmptyRunFile $D $S.Rel
+            if (-not $V.Late -and $V.Bytes.Length) {
+                Start-Sleep -Milliseconds 400
+                Write-RunFile $D $S.Rel $V.Bytes
+            }
+        },
+        {
+            param($D, $S, $V)
+            $size = if ($V.Late) { 0 } else { $V.Bytes.Length }
+            Wait-Uploaded $D $S.Rel $size $S.Mark 180
+            if ($V.Late) {
+                $S.Mark2 = Get-ActivityMark
+                Write-RunFile $D $S.Rel $V.Bytes
+            }
+        },
+        {
+            param($D, $S, $V)
+            if ($V.Late) { Wait-Uploaded $D $S.Rel $V.Bytes.Length $S.Mark2 120 }
+            Wait-Icon $D $S.Rel @(2, 3) 'after its upload'
+            $S.Uploads = @(Get-Act $D $S.Rel 'upload' $S.Mark).Count
+            Set-FreeUpSpace $D $S.Rel
+        },
+        {
+            param($D, $S, $V)
+            if ($V.Bytes.Length) {
+                Wait-Until { Test-CloudOnly $D $S.Rel } -TimeoutSec 60 -What "$($S.Rel) to be cloud-only after Free up space" -Detail { "it shows $(Get-IconName (Get-Icon $D $S.Rel))" }
+                Wait-Icon $D $S.Rel @(1) 'after Free up space'
+            }
+            $S.Mark3 = Get-ActivityMark
+            $got = Read-RunFile $D $S.Rel
+            $S.ReadAt = Get-Date
+            Assert ($got.Length -eq $V.Bytes.Length) "read back $($got.Length) bytes, expected $($V.Bytes.Length)"
+            Assert ((Get-Sha $got) -eq (Get-Sha $V.Bytes)) "the bytes read back are not the bytes written ($($got.Length) bytes; zeros: $(@($got | Where-Object { $_ -ne 0 }).Count -eq 0))"
+        },
+        {
+            param($D, $S, $V)
+            if ($V.Bytes.Length) {
+                Wait-Until { @(Get-Act $D $S.Rel 'download' $S.Mark3).Count -ge 1 } -TimeoutSec 30 -What "a ""Downloaded"" entry for $($S.Rel) after reading it"
+            }
+            Wait-Quiet $S.ReadAt 12
+            $up = @(Get-Act $D $S.Rel 'upload' $S.Mark3)
+            Assert ($up.Count -eq 0) "uploaded again after being read back: $(($up | ForEach-Object { $_.line }) -join ' / ')"
+            $c = Get-CloudFiles $D 'c1'
+            Assert ($c[$V.File] -eq $V.Bytes.Length) "the cloud copy has $($c[$V.File]) bytes, expected $($V.Bytes.Length)"
+            $dl = @(Get-Act $D $S.Rel 'download' $S.Mark3).Count
+            $S.Note = "$($V.Bytes.Length) bytes; uploads before freeing: $($S.Uploads); after reading back: $dl download, no upload"
+        }
+    )
+}
+
+# 2. Renames and deletes around the first upload.
+function Invoke-Check2 {
+    $t0 = Get-Date
+    $big = New-Bytes (8 * 1024 * 1024 + 33) 12
+    $variants = @(
+        @{ Key = 'a'; Name = 'Renamed before the first upload: one copy, final name only'; Body = (Text 'renamed before its first upload'); FinalName = 'report final.txt' }
+        @{ Key = 'b'; Name = 'Deleted before the first upload: nothing in the cloud, nothing in the Trash'; Body = (Text 'deleted before its first upload'); FinalName = $null }
+        @{ Key = 'c'; Name = 'Six quick renames of a new file: one copy, final name only'; Body = (Text 'renamed six times quickly'); FinalName = 'quick 6.txt' }
+        @{ Key = 'd'; Name = 'Three quick renames of a synced file: one copy, final name only'; Body = (Text 'renamed three times, synced'); FinalName = 'synced 3.txt' }
+        @{ Key = 'e'; Name = 'Renamed while its upload runs (8 MB): one copy, final name only'; Body = $big; FinalName = 'movie final.bin' }
+        @{ Key = 'f'; Name = 'Copied, then the original deleted: one copy under the new name'; Body = (Text 'copied, the original deleted.'); FinalName = 'copy of notes.txt' }
+    )
+    foreach ($v in $variants) { $v.Final = @{}; if ($v.FinalName) { $v.Final[$v.FinalName] = [int64]$v.Body.Length } }
+    Invoke-Check -Id '2' -Title 'Renames and deletes' -Variants $variants -Stages @(
+        {
+            param($D, $S, $V)
+            $S.Folder = "c2/$($V.Key)"
+            $f = $S.Folder
+            New-RunFolder $D $f
+            switch ($V.Key) {
+                'a' { Write-RunFile $D "$f/report draft.txt" $V.Body; Start-Sleep -Milliseconds 250; Rename-RunFile $D "$f/report draft.txt" "$f/report final.txt" }
+                'b' { Write-RunFile $D "$f/not wanted.txt" $V.Body; Start-Sleep -Milliseconds 250; Remove-RunFile $D "$f/not wanted.txt" }
+                'c' {
+                    Write-RunFile $D "$f/quick 0.txt" $V.Body
+                    for ($i = 1; $i -le 6; $i++) { Start-Sleep -Milliseconds 250; Rename-RunFile $D "$f/quick $($i - 1).txt" "$f/quick $i.txt" }
+                }
+                'd' { Write-RunFile $D "$f/synced 0.txt" $V.Body }
+                'e' { Write-RunFile $D "$f/movie.bin" $V.Body; $S.Wrote = Get-Date }
+                'f' { Write-RunFile $D "$f/notes.txt" $V.Body }
+            }
+        },
+        {
+            param($D, $S, $V)
+            $f = $S.Folder
+            switch ($V.Key) {
+                'd' {
+                    Wait-Uploaded $D "$f/synced 0.txt" $V.Body.Length $S.Mark
+                    Wait-Icon $D "$f/synced 0.txt" @(2, 3) 'after its upload'
+                    for ($i = 1; $i -le 3; $i++) { Rename-RunFile $D "$f/synced $($i - 1).txt" "$f/synced $i.txt"; Start-Sleep -Milliseconds 250 }
+                }
+                'e' {
+                    # Rename once Synclone is sending it; if that moment is
+                    # never seen (a very fast upload), rename anyway.
+                    $S.SawUpload = $false
+                    $until = $S.Wrote.AddSeconds(20 * $script:Scale)
+                    while ((Get-Date) -lt $until) {
+                        if (@(Get-RunOps $D "$f/movie.bin" @('running')).Count) { $S.SawUpload = $true; break }
+                        if (@(Get-Act $D "$f/movie.bin" 'upload' $S.Mark).Count) { break }
+                        Start-Sleep -Milliseconds 100
+                    }
+                    Rename-RunFile $D "$f/movie.bin" "$f/movie final.bin"
+                }
+                'f' {
+                    Wait-Uploaded $D "$f/notes.txt" $V.Body.Length $S.Mark
+                    Copy-Item -LiteralPath (Get-LocalPath $D "$f/notes.txt") -Destination (Get-LocalPath $D "$f/copy of notes.txt")
+                    Remove-RunFile $D "$f/notes.txt"
+                }
+            }
+            $S.ActedAt = Get-Date
+        },
+        {
+            param($D, $S, $V)
+            $f = $S.Folder
+            $want = $V.Final
+            $same = {
+                $c = Get-CloudFiles $D $f
+                if ($c.Count -ne $want.Count) { return $false }
+                foreach ($k in $want.Keys) { if (-not $c.ContainsKey($k) -or $c[$k] -ne $want[$k]) { return $false } }
+                return $true
+            }
+            Wait-Until { (& $same) -and (@(Get-RunOps $D $f).Count -eq 0) } -TimeoutSec 240 -What "the cloud to hold exactly: $(if ($want.Count) { (@($want.Keys) -join ', ') } else { 'nothing' })" -Detail { @(Show-Cloud $D $f) + @(Show-Stuck $D $f) } -EveryMs 1000
+            $S.SettledAt = Get-Date
+        },
+        {
+            param($D, $S, $V)
+            $f = $S.Folder
+            # Still so a while later: a second copy under an old name has
+            # arrived late before.
+            Wait-Quiet $S.SettledAt 15
+            $c = Get-CloudFiles $D $f
+            $names = @($c.Keys | Sort-Object)
+            Assert ($names.Count -eq $V.Final.Count -and -not (@($names | Where-Object { -not $V.Final.ContainsKey($_) }).Count)) "the cloud holds: $(if ($names.Count) { $names -join ', ' } else { 'nothing' }); expected only: $((@($V.Final.Keys)) -join ', ')"
+            $here = @(Get-LocalNames $D $f)
+            Assert (($here -join '|') -eq ((@($V.Final.Keys | Sort-Object)) -join '|')) "this PC holds: $($here -join ', '); expected only: $((@($V.Final.Keys)) -join ', ')"
+            $tr = @(Get-OwnTrash $D $f)
+            Assert ($tr.Count -eq 0) "Synclone's Trash holds: $((@($tr | ForEach-Object { $_.path })) -join ', ')"
+            $failed = @(Get-RunOps $D $f @('failed'))
+            Assert ($failed.Count -eq 0) "a ""Could not sync"" item: $((@($failed | ForEach-Object { "$($_.kind) $($_.path): $($_.last_error)" })) -join ' / ')"
+            $errs = @(Get-Act $D $f -Mark $S.Mark -Under | Where-Object { $_.is_error })
+            Assert ($errs.Count -eq 0) "Recent activity has an error: $((@($errs | ForEach-Object { $_.line })) -join ' / ')"
+            foreach ($k in $V.Final.Keys) { Wait-Icon $D "$f/$k" @(2, 3) 'at the end' }
+            $up = @(Get-Act $D $f 'upload' $S.Mark -Under).Count
+            $S.Note = "uploads: $up" + $(if ($V.Key -eq 'e') { "; the upload was $(if ($S.SawUpload) { 'running' } else { 'not seen running' }) at the rename" } else { '' })
+        }
+    )
+    if (-not (Test-Wanted '2')) { return }
+    # The tray's headline during all of the above.
+    $bad = @($script:StatusLog | Where-Object { $_.At -ge $t0 -and $_.State -eq 'Attention needed' })
+    $secs = ((Get-Date) - $t0).TotalSeconds
+    if ($bad.Count) {
+        $b = $bad[0]
+        Add-Result '2g' '(all drives)' 'FAIL' $secs 'The status never said "Attention needed" during the renames' "at $($b.At.ToString('HH:mm:ss')): failed $($b.Failed), conflicts $($b.Conflicts), not synced $($b.Unsyncable), drives on hold $($b.Held)"
+    } else {
+        Add-Result '2g' '(all drives)' 'PASS' $secs 'The status never said "Attention needed" during the renames' ''
+    }
+}
+
+# 3. A same-size edit; one save, one upload.
+function Invoke-Check3 {
+    $variants = @(
+        @{ Key = 'a'; Name = 'Same-size edit saved in place: reaches the cloud, one upload'; File = 'same-size.txt'; V1 = (Text "version AAAA of this file`r`n"); V2 = (Text "version BBBB of this file`r`n"); Replace = $false }
+        @{ Key = 'b'; Name = 'Edit saved by replacing the file (as Office does): reaches the cloud, one upload'; File = 'replaced-on-save.txt'; V1 = (Text "first version`r`n"); V2 = (Text "second version, saved through a temporary file`r`n"); Replace = $true }
+    )
+    Invoke-Check -Id '3' -Title 'Edits' -Variants $variants -Stages @(
+        { param($D, $S, $V) $S.Rel = "c3/$($V.File)"; Write-RunFile $D $S.Rel $V.V1 },
+        {
+            param($D, $S, $V)
+            Wait-Uploaded $D $S.Rel $V.V1.Length $S.Mark
+            Wait-Icon $D $S.Rel @(2, 3) 'after its upload'
+            $S.Mark2 = Get-ActivityMark
+            if ($V.Replace) {
+                $tmp = "c3/~$($V.File).tmp"
+                Write-RunFile $D $tmp $V.V2
+                [IO.File]::Replace((Get-LocalPath $D $tmp), (Get-LocalPath $D $S.Rel), [NullString]::Value)
+            } else {
+                Write-RunFile $D $S.Rel $V.V2
+            }
+        },
+        {
+            param($D, $S, $V)
+            Wait-Uploaded $D $S.Rel $V.V2.Length $S.Mark2
+            $S.UploadedAt = Get-Date
+            Assert ((Get-CloudSha $D $S.Rel) -eq (Get-Sha $V.V2)) 'the cloud copy does not have the edited content'
+        },
+        {
+            param($D, $S, $V)
+            Wait-Quiet $S.UploadedAt 12
+            $up = @(Get-Act $D $S.Rel 'upload' $S.Mark2)
+            Assert ($up.Count -eq 1) "one save gave $($up.Count) uploads"
+            $extra = @((Get-CloudFiles $D 'c3').Keys | Where-Object { $_ -like '*.tmp' })
+            Assert ($extra.Count -eq 0) "a temporary file reached the cloud: $($extra -join ', ')"
+            Wait-Icon $D $S.Rel @(2, 3) 'at the end'
+            $S.Note = "$($V.V1.Length) to $($V.V2.Length) bytes; 1 upload"
+        }
+    )
+}
+
+# 4. A conflict: edited here while paused, changed in the cloud, resumed.
+function Invoke-Check4 {
+    $v1 = Text "the version both sides start from`r`n"
+    $here = Text "edited on this PC while the drive was paused, and longer than before`r`n"
+    $there = Text "changed in the cloud`r`n"
+    Invoke-Check -Id '4' -Title 'Conflict: the cloud keeps the name, this PC''s edit is in a conflict copy; a deleted copy stays gone' -Stages @(
+        { param($D, $S, $V) $S.Folder = 'c4'; $S.Rel = 'c4/both changed.txt'; Write-RunFile $D $S.Rel $v1 },
+        {
+            param($D, $S, $V)
+            Wait-Uploaded $D $S.Rel $v1.Length $S.Mark
+            Suspend-Drive $D
+            Write-RunFile $D $S.Rel $here
+            Set-CloudFile $D $S.Rel $there
+            $S.Mark2 = Get-ActivityMark
+            Resume-Drive $D
+            Invoke-Refresh $D
+        },
+        {
+            param($D, $S, $V)
+            $copies = { @(Get-LocalNames $D 'c4' | Where-Object { $_ -like 'both changed (conflict - *).txt' }) }
+            Wait-Until { @(& $copies).Count -ge 1 -and @(Get-OwnConflicts $D 'c4').Count -ge 1 } -TimeoutSec 120 -What 'a conflict copy and an entry in Conflicts' -Detail { @("here: $((Get-LocalNames $D 'c4') -join ', ')") + @(Show-Stuck $D $S.Rel) }
+            $list = @(& $copies)
+            Assert ($list.Count -eq 1) "expected one conflict copy, found: $($list -join ', ')"
+            $S.Copy = "c4/$($list[0])"
+            Wait-Until { $c = Get-CloudFiles $D 'c4'; $c['both changed.txt'] -eq $there.Length -and $c[$list[0]] -eq $here.Length } -TimeoutSec 120 -What "the cloud to hold its own version under the name and this PC's edit as the copy" -Detail { Show-Cloud $D 'c4' } -EveryMs 1000
+            Assert ((Get-CloudSha $D $S.Rel) -eq (Get-Sha $there)) "the cloud's version was overwritten"
+            Assert ((Get-Sha (Read-RunFile $D $S.Rel)) -eq (Get-Sha $there)) "the file here does not have the cloud's content"
+            Assert ((Get-Sha (Read-RunFile $D $S.Copy)) -eq (Get-Sha $here)) "the conflict copy does not have this PC's edit"
+            $n = @(Get-OwnConflicts $D 'c4').Count
+            Assert ($n -eq 1) "Conflicts shows $n for this file, expected 1"
+            Remove-RunFile $D $S.Copy
+            $S.DeletedAt = Get-Date
+        },
+        {
+            param($D, $S, $V)
+            Wait-Quiet $S.DeletedAt 12
+            Invoke-Refresh $D
+            Wait-Quiet $S.DeletedAt 20
+            Assert (-not (Test-RunFile $D $S.Copy)) 'the deleted conflict copy came back'
+            $n = @(Get-OwnConflicts $D 'c4').Count
+            Assert ($n -eq 0) "Conflicts still shows $n after its copy was deleted"
+            Assert ((Get-Sha (Read-RunFile $D $S.Rel)) -eq (Get-Sha $there)) "the file no longer has the cloud's content"
+            $S.Note = "copy: $(Split-Path $S.Copy -Leaf); Conflicts 1, then 0 after the copy was deleted"
+        }
+    )
+}
+
+# 5. Replaced in the cloud, same size, other content.
+function Invoke-Check5 {
+    $v1 = Text "same size, content ONE`r`n"
+    $v2 = Text "same size, content TWO`r`n"
+    Invoke-Check -Id '5' -Title 'Replaced in the cloud with the same size and other content: noticed and downloaded' -Stages @(
+        { param($D, $S, $V) $S.Rel = 'c5/replaced there.txt'; Write-RunFile $D $S.Rel $v1 },
+        {
+            param($D, $S, $V)
+            Wait-Uploaded $D $S.Rel $v1.Length $S.Mark
+            Wait-Icon $D $S.Rel @(2, 3) 'after its upload'
+            $S.Mark2 = Get-ActivityMark
+            Set-CloudFile $D $S.Rel $v2
+            Invoke-Refresh $D
+        },
+        {
+            param($D, $S, $V)
+            # First that Synclone noticed by itself; only then is it read.
+            Wait-Until { @(Get-Act $D $S.Rel 'download' $S.Mark2).Count -ge 1 } -TimeoutSec 120 -What "a ""Downloaded"" entry for $($S.Rel)" -Detail { Show-Stuck $D $S.Rel }
+            Assert ((Get-Sha (Read-RunFile $D $S.Rel)) -eq (Get-Sha $v2)) 'the file here still has the old content'
+            $up = @(Get-Act $D $S.Rel 'upload' $S.Mark2)
+            Assert ($up.Count -eq 0) 'the old content was uploaded over the replacement'
+            $S.Note = "$($v2.Length) bytes both times"
+        }
+    )
+}
+
+# 6. Drime: nothing is read back after an upload or a rename. Started
+# early and looked at last, so the minutes in between are not spent waiting.
+function Start-Check6 {
+    if (-not (Test-Wanted '6')) { return }
+    foreach ($d in $script:AllDrives) {
+        $d.Store.C6 = @{ Fail = $null; T0 = Get-Date }
+        $c = $d.Store.C6
+        if ($d.Broken) { continue }
+        try {
+            $c.LogFrom = Get-LogLength
+            $c.Mark = Get-ActivityMark
+            if ($d.Type -eq 'drime' -and -not $script:LocalMode) {
+                $c.Bytes = New-Bytes (5 * 1024 * 1024 + 91) 16
+                Write-RunFile $d 'c6/picture.bin' $c.Bytes
+            }
+            if ($LargeFileMB -gt 0) {
+                $p = Get-LocalPath $d 'c6/large.bin'
+                New-RunFolder $d 'c6'
+                $fs = [IO.File]::Create($p)
+                try {
+                    $rng = New-Object System.Random(17)
+                    $block = New-Object byte[] (1024 * 1024)
+                    for ($i = 0; $i -lt $LargeFileMB; $i++) { $rng.NextBytes($block); $fs.Write($block, 0, $block.Length) }
+                } finally { $fs.Dispose() }
+                $c.LargeAt = Get-Date
+            }
+        } catch { $c.Fail = "$($_.Exception.Message)" }
+    }
+    foreach ($d in $script:AllDrives) {
+        $c = $d.Store.C6
+        if ($d.Broken -or $c.Fail -or -not $c.Bytes) { continue }
+        try {
+            Wait-Uploaded $d 'c6/picture.bin' $c.Bytes.Length $c.Mark 300
+            Wait-Icon $d 'c6/picture.bin' @(2, 3) 'after its upload'
+            $c.Modified = [IO.File]::GetLastWriteTimeUtc((Get-LocalPath $d 'c6/picture.bin'))
+            Rename-RunFile $d 'c6/picture.bin' 'c6/picture renamed.bin'
+            $c.RenamedAt = Get-Date
+        } catch { $c.Fail = "$($_.Exception.Message)" }
+    }
+}
+
+function Complete-Check6 {
+    if (-not (Test-Wanted '6')) { return }
+    $title = 'Drime: an uploaded and renamed file is not downloaded or compared, its time unchanged'
+    foreach ($d in $script:AllDrives) {
+        $c = $d.Store.C6
+        if ($script:LocalMode) { Add-Result '6a' $d.Name 'SKIP' 0 $title 'the local backend does not move a file''s time by itself as Drime does'; continue }
+        if ($d.Type -ne 'drime') { Add-Result '6a' $d.Name 'SKIP' 0 $title 'only for drime drives'; continue }
+        if ($d.Broken) { Add-Result '6a' $d.Name 'SKIP' 0 $title "not run: $($d.Broken)"; continue }
+        try {
+            if ($c.Fail) { throw $c.Fail }
+            $left = [int]($DrimeWaitMinutes * 60 - ((Get-Date) - $c.RenamedAt).TotalSeconds)
+            if ($left -gt 0) { Say "Drime: waiting $left s more, so that $DrimeWaitMinutes minutes have passed since the rename" }
+            Wait-Quiet $c.RenamedAt ($DrimeWaitMinutes * 60)
+            Invoke-Refresh $d
+            Wait-Until { @(Get-RunOps $d 'c6').Count -eq 0 } -TimeoutSec 120 -What 'Synclone to finish with the renamed file' -Detail { Show-Stuck $d 'c6' }
+            $cl = Get-CloudFiles $d 'c6'
+            Assert ($cl['picture renamed.bin'] -eq $c.Bytes.Length -and -not $cl.ContainsKey('picture.bin')) "the rename did not arrive: $(Show-Cloud $d 'c6')"
+            $dl = @(Get-Act $d 'c6' 'download' $c.Mark -Under | Where-Object { "$($_.path)" -like '*picture*' })
+            Assert ($dl.Count -eq 0) "downloaded again: $((@($dl | ForEach-Object { $_.line })) -join ' / ')"
+            $lines = @(Get-LogLines $c.LogFrom @("$(Get-DrivePath 'c6')/picture") 0)
+            $compared = @($lines | Where-Object { $_ -like '*its content was compared with what was synced*' })
+            Assert ($compared.Count -eq 0) "its content was read back and compared: $($compared[0])"
+            $asked = @($lines | Where-Object { $_ -like '*the service says its content is*' }).Count
+            $now = [IO.File]::GetLastWriteTimeUtc((Get-LocalPath $d 'c6/picture renamed.bin'))
+            Assert ($now -eq $c.Modified) "its Modified time changed from $($c.Modified.ToString('o')) to $($now.ToString('o'))"
+            Wait-Icon $d 'c6/picture renamed.bin' @(2, 3) 'at the end'
+            Add-Result '6a' $d.Name 'PASS' ((Get-Date) - $c.T0).TotalSeconds $title "$([int]((Get-Date) - $c.RenamedAt).TotalSeconds) s after the rename: no download, nothing read back; Drime moved its time $asked time(s) and was asked for its content's name instead"
+        } catch {
+            Add-Result '6a' $d.Name 'FAIL' ((Get-Date) - $c.T0).TotalSeconds $title "$($_.Exception.Message)" (Get-FailureContext $d $c.Mark $c.LogFrom 'c6')
+        }
+    }
+    if ($LargeFileMB -le 0) { return }
+    $title = "A file of $LargeFileMB MB: uploaded, timed, not read back"
+    foreach ($d in $script:AllDrives) {
+        $c = $d.Store.C6
+        if ($d.Broken) { Add-Result '6b' $d.Name 'SKIP' 0 $title "not run: $($d.Broken)"; continue }
+        try {
+            if ($c.Fail) { throw $c.Fail }
+            $size = [int64]$LargeFileMB * 1024 * 1024
+            Wait-Uploaded $d 'c6/large.bin' $size $c.Mark ([Math]::Max(600, $LargeFileMB * 20))
+            $up = @(Get-Act $d 'c6/large.bin' 'upload' $c.Mark)[0]
+            $took = [Math]::Max(0.1, ([DateTimeOffset]::FromUnixTimeMilliseconds([int64]$up.at).LocalDateTime - $c.LargeAt).TotalSeconds)
+            Wait-Quiet (Get-Date) 20
+            Invoke-Refresh $d
+            $dl = @(Get-Act $d 'c6/large.bin' 'download' $c.Mark)
+            Assert ($dl.Count -eq 0) 'it was downloaded again after its upload'
+            $compared = @(Get-LogLines $c.LogFrom @("$(Get-DrivePath 'c6')/large.bin") 0 | Where-Object { $_ -like '*its content was compared with what was synced*' })
+            Assert ($compared.Count -eq 0) "its content was read back and compared: $($compared[0])"
+            Add-Result '6b' $d.Name 'PASS' $took $title ("{0:0} s from saved to uploaded, {1:0.0} MB/s (includes the usual short wait before an upload starts); not read back" -f $took, ($LargeFileMB / $took))
+        } catch {
+            Add-Result '6b' $d.Name 'FAIL' ((Get-Date) - $c.T0).TotalSeconds $title "$($_.Exception.Message)" (Get-FailureContext $d $c.Mark $c.LogFrom 'c6')
+        }
+    }
+}
+
+# 7. Deletes, there and here, and the Trash's two "selected" buttons.
+function Invoke-Check7 {
+    $body = Text "a file to delete`r`n"
+    Invoke-Check -Id '7a' -Title 'Deleted in the cloud: the copy here goes too' -Stages @(
+        { param($D, $S, $V) $S.Folder = 'c7'; $S.Rel = 'c7/deleted there.txt'; Write-RunFile $D $S.Rel $body },
+        {
+            param($D, $S, $V)
+            Wait-Uploaded $D $S.Rel $body.Length $S.Mark
+            Wait-Icon $D $S.Rel @(2, 3) 'after its upload'
+            Remove-CloudFile $D $S.Rel
+            Invoke-Refresh $D
+        },
+        {
+            param($D, $S, $V)
+            Wait-Until { -not (Test-RunFile $D $S.Rel) } -TimeoutSec 120 -What 'the file to go from this PC' -Detail { Show-Stuck $D $S.Rel }
+            Assert (@(Get-OwnTrash $D $S.Rel).Count -eq 0) "it went into Synclone's Trash, though it was deleted in the cloud"
+            $S.Note = "its copy here went to the Windows Recycle Bin"
+        }
+    )
+    Invoke-Check -Id '7b' -Title 'Deleted here: into Synclone''s Trash and still in the cloud; Restore selected; Delete selected removes only that one' -Stages @(
+        {
+            param($D, $S, $V)
+            $S.Folder = 'c7t'
+            foreach ($n in 'restore me.txt', 'delete me.txt', 'leave me.txt') { Write-RunFile $D "c7t/$n" $body }
+        },
+        {
+            param($D, $S, $V)
+            foreach ($n in 'restore me.txt', 'delete me.txt', 'leave me.txt') { Wait-Uploaded $D "c7t/$n" $body.Length $S.Mark }
+            foreach ($n in 'restore me.txt', 'delete me.txt', 'leave me.txt') { Remove-RunFile $D "c7t/$n" }
+            $S.DeletedAt = Get-Date
+        },
+        {
+            param($D, $S, $V)
+            Wait-Until { @(Get-OwnTrash $D 'c7t').Count -eq 3 } -TimeoutSec 60 -What "three entries in Synclone's Trash" -Detail { "it holds: $((@(Get-OwnTrash $D 'c7t' | ForEach-Object { $_.path })) -join ', ')" }
+            Wait-Quiet $S.DeletedAt 10
+            $c = Get-CloudFiles $D 'c7t'
+            Assert ($c.Count -eq 3) "a local delete changed the cloud: $(Show-Cloud $D 'c7t')"
+            $id = { param($n) [int64](@(Get-OwnTrash $D "c7t/$n")[0].id) }
+            [void](Invoke-Rpc 'trash.restore' @{ id = (& $id 'restore me.txt') })
+            Wait-Until { Test-RunFile $D 'c7t/restore me.txt' } -TimeoutSec 60 -What 'the restored file to be back here'
+            $r = Invoke-Rpc 'trash.empty' @{ confirm = $true; ids = @((& $id 'delete me.txt')) } 300
+            Assert ([int]$r.deleted -eq 1) "Delete selected reported $($r.deleted) deleted, expected 1"
+        },
+        {
+            param($D, $S, $V)
+            Wait-Until { $c = Get-CloudFiles $D 'c7t'; -not $c.ContainsKey('delete me.txt') } -TimeoutSec 90 -What 'the selected file to go from the cloud' -Detail { Show-Cloud $D 'c7t' } -EveryMs 1000
+            $c = Get-CloudFiles $D 'c7t'
+            Assert ($c.ContainsKey('restore me.txt') -and $c.ContainsKey('leave me.txt')) "more than the selected file went from the cloud: $(Show-Cloud $D 'c7t')"
+            $left = @(Get-OwnTrash $D 'c7t' | ForEach-Object { Split-Path "$($_.path)" -Leaf })
+            Assert (($left -join '|') -eq 'leave me.txt') "Synclone's Trash should hold only 'leave me.txt' of these; it holds: $($left -join ', ')"
+            Assert ((Get-Sha (Read-RunFile $D 'c7t/restore me.txt')) -eq (Get-Sha $body)) 'the restored file does not have its content'
+            $S.Note = 'restored 1, deleted 1 from the cloud, 1 left in the Trash'
+        }
+    )
+}
+
+# 8. Between drives; pause; disconnect and connect again.
+function Invoke-Check8 {
+    if ((Test-Wanted '8a')) {
+        $ok = @($script:AllDrives | Where-Object { -not $_.Broken })
+        $title = 'Moved to the other drive: arrives there, and stays in the first cloud'
+        if ($ok.Count -lt 2) {
+            foreach ($d in $script:AllDrives) { Add-Result '8a' $d.Name 'SKIP' 0 $title 'needs two drives' }
+        } else {
+            $pairs = @(@{ From = $ok[0]; To = $ok[1] }, @{ From = $ok[1]; To = $ok[0] })
+            $body = Text "moved from one cloud drive to the other`r`n"
+            foreach ($p in $pairs) { $p.T0 = Get-Date; $p.Fail = $null; $p.Mark = Get-ActivityMark; $p.LogFrom = Get-LogLength; $p.Name = "from $($p.From.Name).txt" }
+            foreach ($p in $pairs) { try { New-RunFolder $p.To 'c8'; Write-RunFile $p.From "c8/$($p.Name)" $body } catch { $p.Fail = "$($_.Exception.Message)" } }
+            foreach ($p in $pairs) {
+                if ($p.Fail) { continue }
+                try {
+                    Wait-Uploaded $p.From "c8/$($p.Name)" $body.Length $p.Mark
+                    Wait-Icon $p.From "c8/$($p.Name)" @(2, 3) 'after its upload'
+                    [IO.File]::Move((Get-LocalPath $p.From "c8/$($p.Name)"), (Get-LocalPath $p.To "c8/$($p.Name)"))
+                    $p.MovedAt = Get-Date
+                } catch { $p.Fail = "$($_.Exception.Message)" }
+            }
+            foreach ($p in $pairs) {
+                if (-not $p.Fail) {
+                    try {
+                        $n = $p.Name
+                        Wait-Until { (Get-CloudFiles $p.To 'c8')[$n] -eq $body.Length } -TimeoutSec 120 -What "the file in the cloud of $($p.To.Name)" -Detail { @(Show-Cloud $p.To 'c8') + @(Show-Stuck $p.To "c8/$n") } -EveryMs 1000
+                        Wait-Quiet $p.MovedAt 10
+                        Assert ((Get-CloudFiles $p.From 'c8')[$n] -eq $body.Length) "it is gone from the cloud of $($p.From.Name)"
+                        Assert (@(Get-OwnTrash $p.From "c8/$n").Count -eq 0) "it went into Synclone's Trash on $($p.From.Name)"
+                        Wait-Until { Test-RunFile $p.From "c8/$n" } -TimeoutSec 60 -What "the file to show again in $($p.From.Name), as a cloud-only file"
+                        Assert ((Get-Sha (Read-RunFile $p.To "c8/$n")) -eq (Get-Sha $body)) 'the moved file does not have its content'
+                    } catch { $p.Fail = "$($_.Exception.Message)" }
+                }
+                $secs = ((Get-Date) - $p.T0).TotalSeconds
+                if ($p.Fail) { Add-Result '8a' "$($p.From.Name) >" 'FAIL' $secs $title $p.Fail (@(Get-FailureContext $p.From $p.Mark $p.LogFrom 'c8') + @(Get-FailureContext $p.To $p.Mark $p.LogFrom 'c8')) }
+                else { Add-Result '8a' "$($p.From.Name) >" 'PASS' $secs $title "to $($p.To.Name); in both clouds afterwards" }
+            }
+        }
+    }
+    $v1 = Text "before the pause`r`n"
+    $v2 = Text "edited while the drive was paused`r`n"
+    Invoke-Check -Id '8b' -Title 'Pause holds an edit back; Resume sends it' -Stages @(
+        { param($D, $S, $V) $S.Folder = 'c8p'; $S.Rel = 'c8p/held back.txt'; Write-RunFile $D $S.Rel $v1 },
+        {
+            param($D, $S, $V)
+            Wait-Uploaded $D $S.Rel $v1.Length $S.Mark
+            Suspend-Drive $D
+            $S.Mark2 = Get-ActivityMark
+            Write-RunFile $D $S.Rel $v2
+            $S.EditedAt = Get-Date
+        },
+        {
+            param($D, $S, $V)
+            Wait-Quiet $S.EditedAt 20
+            $up = @(Get-Act $D $S.Rel 'upload' $S.Mark2)
+            Assert ($up.Count -eq 0) 'the edit was uploaded while the drive was paused'
+            Assert ((Get-CloudFiles $D 'c8p')['held back.txt'] -eq $v1.Length) "the cloud copy changed while the drive was paused: $(Show-Cloud $D 'c8p')"
+            Resume-Drive $D
+        },
+        {
+            param($D, $S, $V)
+            Wait-Uploaded $D $S.Rel $v2.Length $S.Mark2
+            Assert ((Get-CloudSha $D $S.Rel) -eq (Get-Sha $v2)) 'the cloud copy does not have the edit'
+            $S.Note = 'held for 20 s while paused; uploaded after Resume'
+        }
+    )
+    Invoke-Check -Id '8c' -Title 'Disconnect and connect again: resumes with no uploads, downloads or conflicts' -Stages @(
+        {
+            param($D, $S, $V)
+            $S.Folder = 'c8p'
+            $S.Rel = 'c8p/held back.txt'
+            Assert (Test-RunFile $D $S.Rel) "the file this check uses ($($S.Rel)) is not there"
+            Wait-Until { @(Get-RunOps $D '').Count -eq 0 } -TimeoutSec 120 -What 'the drive to be idle before disconnecting' -Detail { Show-Stuck $D '' }
+            $S.Before = Get-Sha (Read-RunFile $D $S.Rel)
+            $S.Mark2 = Get-ActivityMark
+            $script:Disconnected[$D.Id] = $true
+            [void](Invoke-Rpc 'drive.remove' @{ drive_id = $D.Id } 300)
+            Wait-Until { "$((Get-DriveNow $D).state)" -eq 'disconnected' } -TimeoutSec 60 -What 'the drive to be disconnected'
+            Assert (Test-RunFile $D $S.Rel) 'a downloaded file did not stay in the folder after Disconnect'
+            Assert ((Get-Sha (Read-RunFile $D $S.Rel)) -eq $S.Before) 'a downloaded file changed at Disconnect'
+            [void](Invoke-Rpc 'drive.connect' @{ drive_id = $D.Id } 300)
+            $script:Disconnected.Remove($D.Id)
+        },
+        {
+            param($D, $S, $V)
+            Wait-Until { "$((Get-DriveNow $D).state)" -eq 'connected' } -TimeoutSec 60 -What 'the drive to be connected again'
+            Invoke-Refresh $D
+            Wait-Until { @(Get-RunOps $D '').Count -eq 0 } -TimeoutSec 180 -What 'the drive to be idle after connecting again' -Detail { Show-Stuck $D '' }
+            $S.BackAt = Get-Date
+        },
+        {
+            param($D, $S, $V)
+            Wait-Quiet $S.BackAt 15
+            $moved = @(Get-Act $D '' @('upload', 'download', 'conflict') $S.Mark2 -WholeDrive)
+            Assert ($moved.Count -eq 0) "after connecting again: $((@($moved | Select-Object -First 4 | ForEach-Object { $_.line })) -join ' / ')"
+            Assert (@(Get-OwnConflicts $D '').Count -eq 0) 'a conflict appeared after connecting again'
+            Assert ((Get-Sha (Read-RunFile $D $S.Rel)) -eq $S.Before) 'the file changed over the disconnect'
+            $c = Get-CloudFiles $D 'c8p'
+            Assert ($c.ContainsKey('held back.txt')) "the cloud copy is gone: $(Show-Cloud $D 'c8p')"
+            Wait-Icon $D $S.Rel @(2, 3) 'after connecting again'
+            $S.Note = 'no uploads, downloads or conflicts on the whole drive'
+        }
+    )
+}
+
+# ---------------------------------------------------------------------
+# After the checks: copies for the report, then cleanup, then check 9.
+
+function Save-Evidence {
+    $dir = Join-Path $script:OutDir 'logs'
+    [void](New-Item -ItemType Directory -Path $dir -Force)
+    try {
+        $src = Join-Path $script:StateDir 'logs'
+        if (Test-Path -LiteralPath $src) { Copy-Item -Path (Join-Path $src '*') -Destination $dir -Recurse -Force -ErrorAction SilentlyContinue }
+        Get-ChildItem -LiteralPath $script:StateDir -Filter 'state.db*' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $dir -Force -ErrorAction SilentlyContinue }
+        $enc = New-Object System.Text.UTF8Encoding($false)
+        foreach ($m in 'status', 'drive.list', 'activity', 'ops', 'trash.list', 'conflicts.list', 'attention') {
+            try {
+                $p = if ($m -eq 'activity') { @{ limit = 1000 } } elseif ($m -eq 'conflicts.list') { @{ all = $true } } else { @{} }
+                [IO.File]::WriteAllText((Join-Path $dir "$m.json"), (ConvertTo-Json @(Invoke-Rpc $m $p) -Depth 8), $enc)
+            } catch { }
+        }
+        $lines = foreach ($e in $script:StatusLog) { "$($e.At.ToString('HH:mm:ss'))  $($e.State)  failed=$($e.Failed) conflicts=$($e.Conflicts) not-synced=$($e.Unsyncable) on-hold=$($e.Held)" }
+        [IO.File]::WriteAllLines((Join-Path $dir 'status-during-the-run.txt'), [string[]]@($lines), $enc)
+    } catch { [void]$script:Notes.Add("Copying the logs failed: $($_.Exception.Message)") }
+}
+
+# What this run sent to the Windows Recycle Bin (files Synclone removed
+# here because they were deleted in the cloud): only entries that came from
+# a run folder are removed.
+function Clear-OwnRecycleBin {
+    $removed = 0
+    try {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $vols = @($script:AllDrives | ForEach-Object { [IO.Path]::GetPathRoot($_.Folder) } | Sort-Object -Unique)
+        foreach ($v in $vols) {
+            $bin = Join-Path $v ('$Recycle.Bin\' + $sid)
+            if (-not (Test-Path -LiteralPath $bin)) { continue }
+            foreach ($i in @(Get-ChildItem -LiteralPath $bin -Force -Filter '$I*' -ErrorAction SilentlyContinue)) {
+                try {
+                    $b = [IO.File]::ReadAllBytes($i.FullName)
+                    if ($b.Length -lt 28) { continue }
+                    $ver = [BitConverter]::ToInt64($b, 0)
+                    if ($ver -eq 2) { $n = [BitConverter]::ToInt32($b, 24); $orig = [Text.Encoding]::Unicode.GetString($b, 28, [Math]::Max(0, [Math]::Min($b.Length - 28, $n * 2))) }
+                    else { $orig = [Text.Encoding]::Unicode.GetString($b, 24, $b.Length - 24) }
+                    $orig = $orig.Trim([char]0)
+                    if (-not (Test-InRunLocal $orig)) { continue }
+                    $data = Join-Path $bin ('$R' + $i.Name.Substring(2))
+                    if (Test-Path -LiteralPath $data) { Remove-Item -LiteralPath $data -Force -Recurse }
+                    Remove-Item -LiteralPath $i.FullName -Force
+                    $removed++
+                } catch { }
+            }
+        }
+    } catch { }
+    return $removed
+}
+
+function Restore-Drives {
+    foreach ($d in $script:AllDrives) {
+        try { if ($script:Paused[$d.Id]) { Resume-Drive $d } } catch { [void]$script:Notes.Add("$($d.Name) may still be paused: $($_.Exception.Message)") }
+        try {
+            if ($script:Disconnected[$d.Id]) { [void](Invoke-Rpc 'drive.connect' @{ drive_id = $d.Id } 300); $script:Disconnected.Remove($d.Id) }
+        } catch { [void]$script:Notes.Add("$($d.Name) may still be disconnected (connect it again from the tray): $($_.Exception.Message)") }
+    }
+}
+
+# 9. Remove what the run made, then: Up to date, nothing needing attention.
+function Invoke-Cleanup {
+    $title = 'The run''s folder is gone from this PC, the cloud and the Trash'
+    foreach ($d in $script:AllDrives) {
+        $t = Get-Date
+        if ($KeepRunFolder) { Add-Result '9a' $d.Name 'SKIP' 0 $title "kept for inspection: $($d.RunLocal) and $($script:RunName) in the cloud folder"; continue }
+        $left = @()
+        try {
+            # Conflicts of this run that are still open are marked done, as
+            # the Conflicts window's button does.
+            foreach ($c in @(Get-OwnConflicts $d '')) { [void](Invoke-Rpc 'conflicts.resolve' @{ id = [int64]$c.id }) }
+            Wait-Until { @(Get-RunOps $d '').Count -eq 0 } -TimeoutSec 120 -What 'the drive to be idle before cleaning up' -Detail { Show-Stuck $d '' }
+            if (Test-Path -LiteralPath $d.RunLocal) {
+                if (-not (Test-InRunLocal $d.RunLocal)) { throw 'not a run folder' }
+                for ($i = 0; $i -lt 5 -and (Test-Path -LiteralPath $d.RunLocal); $i++) {
+                    Remove-Item -LiteralPath $d.RunLocal -Recurse -Force -ErrorAction SilentlyContinue
+                    if (Test-Path -LiteralPath $d.RunLocal) { Start-Sleep -Milliseconds 800 }
+                }
+            }
+            # The deletes arrive in Synclone's Trash; "Delete selected from
+            # the cloud" on exactly those entries, until none come any more.
+            $quietSince = Get-Date
+            $rounds = 0
+            while (((Get-Date) - $quietSince).TotalSeconds -lt 8 -and $rounds -lt 12) {
+                $own = @(Get-OwnTrash $d '')
+                if ($own.Count -and @(Get-RunOps $d '').Count -eq 0) {
+                    [void](Invoke-Rpc 'trash.empty' @{ confirm = $true; ids = @($own | ForEach-Object { [int64]$_.id }) } 600)
+                    $quietSince = Get-Date
+                    $rounds++
+                }
+                Watch-Status
+                Start-Sleep -Milliseconds 700
+            }
+            # What Synclone did not remove (it never knew it, or kept it
+            # because it changed): the run's own cloud folder is removed
+            # with rclone, and Synclone is told to look.
+            $probe = Invoke-Rclone @('lsjson', '--max-depth', '1', (Get-CloudPath $d '')) 120
+            if ($probe.Code -eq 0) {
+                $r = Invoke-Rclone @('purge', (Get-CloudPath $d '')) 300
+                if ($r.Code -ne 0 -and $r.Code -ne 3) { $left += "the cloud folder $($script:RunName) could not be removed: $(Get-LastLine $r.Err)" }
+                Invoke-Refresh $d
+            }
+            Wait-Until { @(Get-RunOps $d '').Count -eq 0 } -TimeoutSec 120 -What 'the drive to be idle after cleaning up' -Detail { Show-Stuck $d '' }
+            if (Test-Path -LiteralPath $d.RunLocal) {
+                Remove-Item -LiteralPath $d.RunLocal -Recurse -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $d.RunLocal) { $left += "the folder $($d.RunLocal) is still on this PC" }
+            }
+            $probe = Invoke-Rclone @('lsjson', '--max-depth', '1', (Get-CloudPath $d '')) 120
+            if ($probe.Code -eq 0) { $left += "the folder $($script:RunName) is still in the cloud folder of $($d.Name)" }
+            $own = @(Get-OwnTrash $d '')
+            if ($own.Count) { $left += "$($own.Count) of this run's items are still in Synclone's Trash (delete or restore them there): $((@($own | Select-Object -First 3 | ForEach-Object { $_.path })) -join ', ')" }
+        } catch { $left += "$($_.Exception.Message)" }
+        if ($left.Count) { Add-Result '9a' $d.Name 'FAIL' ((Get-Date) - $t).TotalSeconds $title ($left -join '; ') }
+        else { Add-Result '9a' $d.Name 'PASS' ((Get-Date) - $t).TotalSeconds $title 'deleted items are in the service''s own trash, where it has one' }
+    }
+    $n = Clear-OwnRecycleBin
+    if ($n) { [void]$script:Notes.Add("Removed $n of this run's files from the Windows Recycle Bin (files Synclone put there when they were deleted in the cloud).") }
+    # Entries in the Trash that were there before the run are untouched.
+    $now = @(@(Invoke-Rpc 'trash.list') | ForEach-Object { [int64]$_.id })
+    $gone = @($script:TrashBefore | Where-Object { $now -notcontains $_ })
+    if ($gone.Count) { [void]$script:Notes.Add("WARNING: $($gone.Count) Trash entries from before the run are no longer listed.") }
+}
+
+function Invoke-FinalStatus {
+    $t = Get-Date
+    $title = 'At the end: "Up to date", nothing needing attention'
+    try {
+        Wait-Until { "$((Get-Status).state)" -eq 'Up to date' } -TimeoutSec 120 -What 'the status to be "Up to date"' -Detail {
+            $s = Get-Status
+            $a = @((Invoke-Rpc 'attention').items | ForEach-Object { "$($_.title)" })
+            @("it says ""$($s.state)"" (waiting: $($s.pending), failed: $($s.failed), conflicts: $($s.conflicts), not synced: $($s.unsyncable))") + $a
+        }
+        $s = Get-Status
+        $items = @((Invoke-Rpc 'attention').items)
+        Assert ($items.Count -eq 0) "something needs attention: $((@($items | ForEach-Object { $_.title })) -join ' / ')"
+        Add-Result '9b' '(all drives)' 'PASS' ((Get-Date) - $t).TotalSeconds $title "Trash ($($s.trash.count)), Conflicts ($($s.conflicts))"
+    } catch {
+        Add-Result '9b' '(all drives)' 'FAIL' ((Get-Date) - $t).TotalSeconds $title "$($_.Exception.Message)"
+    }
+}
+
+# ---------------------------------------------------------------------
+# -PrepareManual / -RemoveManual: the files the manual checks start from
+# (docs/RETEST_MANUAL.md), each in the state its step needs.
+
+function New-Picture([string]$Label) {
+    Add-Type -AssemblyName System.Drawing
+    $bmp = New-Object System.Drawing.Bitmap 1280, 800
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.Clear([System.Drawing.Color]::FromArgb(40, 90, 160))
+        $rng = New-Object System.Random(5)
+        for ($i = 0; $i -lt 60; $i++) {
+            $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb($rng.Next(256), $rng.Next(256), $rng.Next(256)))
+            $g.FillEllipse($brush, $rng.Next(1280), $rng.Next(800), 80 + $rng.Next(200), 80 + $rng.Next(200))
+            $brush.Dispose()
+        }
+        $font = New-Object System.Drawing.Font 'Segoe UI', 44
+        $g.DrawString($Label, $font, [System.Drawing.Brushes]::White, 40, 40)
+        $font.Dispose()
+        $ms = New-Object System.IO.MemoryStream
+        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        return , $ms.ToArray()
+    } finally { $g.Dispose(); $bmp.Dispose() }
+}
+
+function Invoke-PrepareManual {
+    $files = @(
+        @{ Name = 'home picture.png'; Bytes = (New-Picture 'Synclone manual check: Home'); State = 'cloud' }
+        @{ Name = 'zip one.txt'; Bytes = (Text "The first file to zip. If you can read this inside the zip, it worked.`r`n"); State = 'cloud' }
+        @{ Name = 'zip two.txt'; Bytes = (Text "The second file to zip.`r`n"); State = 'cloud' }
+        @{ Name = 'zip picture.png'; Bytes = (New-Picture 'Synclone manual check: zip'); State = 'cloud' }
+        @{ Name = 'compress to.txt'; Bytes = (Text "For Windows 11's own Compress to > ZIP file.`r`n"); State = 'cloud' }
+        @{ Name = 'look cloud only.txt'; Bytes = (Text "This one should show the cloud icon.`r`n"); State = 'cloud' }
+        @{ Name = 'look on this device.txt'; Bytes = (Text "This one should show the outlined check.`r`n"); State = 'device' }
+        @{ Name = 'look always kept.txt'; Bytes = (Text "This one should show the solid check.`r`n"); State = 'kept' }
+        @{ Name = 'editor same size.txt'; Bytes = (Text 'cloud edit here'); State = 'device'; Drime = $true }
+        @{ Name = 'editor conflict.txt'; Bytes = (Text 'cloud edit here'); State = 'device'; Drime = $true }
+    )
+    $bad = 0
+    foreach ($d in $script:AllDrives) {
+        if ($d.Broken) { Say "$($d.Name): not prepared: $($d.Broken)"; $bad++; continue }
+        try {
+            $mine = @($files | Where-Object { -not $_.Drime -or $d.Type -eq 'drime' -or $script:LocalMode })
+            $mark = Get-ActivityMark
+            foreach ($f in $mine) { if (-not (Test-RunFile $d $f.Name)) { Write-RunFile $d $f.Name $f.Bytes } }
+            foreach ($f in $mine) {
+                Wait-Until { (Get-CloudFiles $d '')[$f.Name] -eq $f.Bytes.Length -and @(Get-RunOps $d $f.Name).Count -eq 0 } -TimeoutSec 180 -What "$($f.Name) in the cloud" -Detail { Show-Stuck $d $f.Name } -EveryMs 1000
+                Wait-Icon $d $f.Name @(1, 2, 3) 'after its upload'
+            }
+            foreach ($f in $mine) {
+                if ($f.State -eq 'cloud') { Set-FreeUpSpace $d $f.Name }
+                elseif ($f.State -eq 'kept') {
+                    $r = Start-Tool (Join-Path $env:SystemRoot 'System32\attrib.exe') @('+P', '-U', (Get-LocalPath $d $f.Name)) 60
+                    if ($r.Code -ne 0 -or $r.Out.Trim()) { throw "Always keep on this device on $($f.Name) was refused: $($r.Out.Trim())" }
+                }
+            }
+            foreach ($f in $mine) {
+                $want = switch ($f.State) { 'cloud' { 1 } 'kept' { 3 } default { 2 } }
+                Wait-Icon $d $f.Name @($want) 'for the manual checks'
+            }
+            Write-Host ''
+            Write-Host "$($d.Name): ready in $($d.RunLocal)"
+            Write-Host "  cloud icon:      $((@($mine | Where-Object { $_.State -eq 'cloud' } | ForEach-Object { $_.Name })) -join ', ')"
+            Write-Host "  outlined check:  $((@($mine | Where-Object { $_.State -eq 'device' } | ForEach-Object { $_.Name })) -join ', ')"
+            Write-Host "  solid check:     $((@($mine | Where-Object { $_.State -eq 'kept' } | ForEach-Object { $_.Name })) -join ', ')"
+        } catch { Say "$($d.Name): NOT ready: $(Get-ErrorText $_)"; $bad++ }
+    }
+    Write-Host ''
+    Write-Host 'Now follow the manual page (MANUAL-CHECKS.md). When you are done: retest.ps1 -RemoveManual'
+    return $bad
+}
+
+function Write-Report {
+    $pass = @($script:Results | Where-Object { $_.Status -eq 'PASS' }).Count
+    $fail = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
+    $skip = @($script:Results | Where-Object { $_.Status -eq 'SKIP' }).Count
+    $took = (Get-Date) - $script:Started
+    $out = New-Object System.Collections.ArrayList
+    [void]$out.Add("Synclone retest report (kit $($script:KitVersion))")
+    [void]$out.Add("Run $($script:RunName), started $($script:Started.ToString('yyyy-MM-dd HH:mm:ss')), took $([int]$took.TotalMinutes) min $($took.Seconds) s")
+    [void]$out.Add($(if ($script:LocalMode) { 'Mode: LOCAL TEST DRIVES (rclone''s local backend, a developer build; no cloud account)' } else { 'Mode: the installed Synclone and its connected test drives' }))
+    foreach ($l in $script:BuildLines) { [void]$out.Add($l) }
+    $opts = @()
+    if ($LargeFileMB -gt 0) { $opts += "large file $LargeFileMB MB" }
+    if ($KeepRunFolder) { $opts += 'run folder kept' }
+    if ($script:Only) { $opts += "only checks $($script:Only -join ', ')" }
+    if ($opts.Count) { [void]$out.Add("Options: $($opts -join '; ')") }
+    [void]$out.Add('')
+    [void]$out.Add("RESULT: $(if ($fail) { 'FAILED' } else { 'PASSED' }): $pass passed, $fail failed, $skip skipped")
+    [void]$out.Add('')
+    foreach ($r in $script:Results) {
+        [void]$out.Add(("{0}  {1,-3} {2,-24} {3,6:0.0}s  {4}" -f $r.Status, $r.Id, $r.Drive, $r.Seconds, $r.Title))
+        if ($r.Reason) { [void]$out.Add("      $(if ($r.Status -eq 'FAIL') { 'WHY: ' } else { '' })$($r.Reason)") }
+        foreach ($c in @($r.Context)) { if ($c) { [void]$out.Add("        $c") } }
+    }
+    if ($script:Notes.Count) {
+        [void]$out.Add('')
+        [void]$out.Add('Notes:')
+        foreach ($n in $script:Notes) { [void]$out.Add("- $n") }
+    }
+    [void]$out.Add('')
+    [void]$out.Add("Logs and database copies: $(Join-Path $script:OutDir 'logs.zip')")
+    $path = Join-Path $script:OutDir 'report.txt'
+    [IO.File]::WriteAllLines($path, [string[]]@($out), (New-Object System.Text.UTF8Encoding($true)))
+    return @{ Path = $path; Fail = $fail; Lines = $out }
+}
+
+# ---------------------------------------------------------------------
+
+$exit = 2
+if ($PrepareManual -or $RemoveManual) {
+    # Not a retest run: no checks, no report.
+    try {
+        Initialize-Run
+        if ($PrepareManual) {
+            foreach ($d in $script:AllDrives) { [void](New-Item -ItemType Directory -Path $d.RunLocal -Force) }
+            $exit = [int]((Invoke-PrepareManual) -gt 0)
+        } else {
+            Invoke-Cleanup
+            $exit = [int](@($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count -gt 0)
+        }
+    } catch {
+        Write-Host "Stopped: $(Get-ErrorText $_)"
+        $exit = 1
+    } finally {
+        if ($script:OutDir -and (Test-Path -LiteralPath $script:OutDir)) { Remove-Item -LiteralPath $script:OutDir -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($script:LocalMode) { Stop-LocalService }
+    }
+    exit $exit
+}
+try {
+    Initialize-Run
+    $script:BuildLines = @(Get-BuildLines)
+    foreach ($l in $script:BuildLines) { Say $l }
+    Say "Run folder: $($script:RunName) in each drive. Report: $($script:OutDir)"
+    Invoke-Preflight
+    Start-Check6
+    Invoke-Check1
+    Invoke-Check2
+    Invoke-Check3
+    Invoke-Check4
+    Invoke-Check5
+    Invoke-Check7
+    Invoke-Check8
+    Complete-Check6
+} catch {
+    Add-Result '-' '(the kit)' 'FAIL' 0 'The run stopped early' (Get-ErrorText $_)
+} finally {
+    try {
+        if ($script:AllDrives) {
+            Restore-Drives
+            Save-Evidence
+            try { Invoke-Cleanup; Invoke-FinalStatus } catch { Add-Result '9' '(the kit)' 'FAIL' 0 'Cleanup' (Get-ErrorText $_) }
+        }
+        if ($script:OutDir -and (Test-Path -LiteralPath $script:OutDir)) {
+            if (-not $script:BuildLines) { $script:BuildLines = @() }
+            $tmp = Join-Path $script:OutDir 'tmp'
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+            $logs = Join-Path $script:OutDir 'logs'
+            if (Test-Path -LiteralPath $logs) {
+                try {
+                    Compress-Archive -Path (Join-Path $logs '*') -DestinationPath (Join-Path $script:OutDir 'logs.zip') -Force
+                    Remove-Item -LiteralPath $logs -Recurse -Force -ErrorAction SilentlyContinue
+                } catch { [void]$script:Notes.Add("Could not zip the logs; they are in $logs ($($_.Exception.Message))") }
+            }
+            $rep = Write-Report
+            Write-Host ''
+            foreach ($l in $rep.Lines) { Write-Host $l }
+            Write-Host ''
+            Write-Host "Report: $($rep.Path)"
+            $exit = if ($rep.Fail -eq 0 -and $script:Results.Count -gt 0) { 0 } else { 1 }
+        }
+    } finally {
+        if ($script:LocalMode) { Stop-LocalService }
+    }
+}
+exit $exit
