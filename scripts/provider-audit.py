@@ -74,7 +74,7 @@ NOTES = {
     "drive": "Google Docs, Sheets and Slides are not files: they have no size and are exported, not downloaded. Two files may share a name.",
     "webdav": "Depends on the vendor option. Nextcloud and ownCloud: SHA-1 or MD5 and kept times (rclone measured Nextcloud). Any other server: often no hash and no kept times. See docs/plans/webdav.md.",
     "mega": "Two files may share a name. No hashes rclone can use and times are not kept.",
-    "ftp": "No hashes. Times are kept only by servers that support MFMT or the like.",
+    "ftp": "No hashes. Times are kept only on servers that let a client set them; on others Synclone finds out when the drive is connected and reads back when in doubt.",
     "sftp": "Hashes need shell access (md5sum or sha1sum on the server) and are slow, so Synclone does not use them: size and time.",
     "smb": "No hashes: size and time.",
     "s3": "No real folders (an empty folder does not exist), no rename (a rename is a copy and a delete), large uploads have no MD5, reading a file's time costs a request per file.",
@@ -90,21 +90,21 @@ NOTES = {
     "pcloud": "Stable IDs and change notices; a good candidate.",
     "jottacloud": "No change notices: changes are found by looking.",
     "protondrive": "End-to-end encrypted, through an unofficial library; rclone rates it low for reliability.",
-    "iclouddrive": "rclone has not measured it (no test account), sign-in needs a trusted device, and Apple's protection of data in transit must be off.",
+    "iclouddrive": "rclone has not measured it (no test account). Sign-in needs a code from a trusted Apple device or phone, and again whenever Apple ends the session.",
     "sharefile": "rclone has not measured it (no test account).",
     "fichier": "Two files may share a name; times are not kept; its hash (Whirlpool) is slow to compute here.",
     "putio": "Two files may share a name. Its hash is CRC-32, which catches accidents, not every change.",
     "gofile": "Two files may share a name.",
     "ulozto": "Two files may share a name.",
-    "pikpak": "Times are not kept. Its MD5 is reported as a hash but is not always the file's own.",
+    "pikpak": "Times cannot be set after an upload. Some files have no MD5 on the service; those are compared as on a service with none.",
     "huaweidrive": "Times are not kept.",
-    "kdrive": "Its hash (xxh3) is not a cryptographic one; rclone has not rated its integrity.",
+    "kdrive": "Large files have no hash rclone can compare; those are compared by size and time. A file written over keeps its old versions, which count against the quota.",
     "seafile": "No hashes and times are not kept. Encrypted libraries need a password per library.",
     "zoho": "No hashes and times are not kept. Documents made in Zoho's editors are not plain files.",
     "sugarsync": "No hashes and times are not kept.",
     "premiumizeme": "No hashes and times are not kept.",
     "internxt": "No hashes, times are not kept, no rename.",
-    "filelu": "No hashes rclone reports, times are not kept, a folder cannot be renamed.",
+    "filelu": "rclone's documentation says MD5 and modified times; what rclone measured says neither. Treated as neither until someone tries it. A folder cannot be renamed.",
     "shade": "No hashes and times are not kept.",
     "hdfs": "A cluster file system: no hashes; size and time.",
     "filefabric": "No hashes; size and time.",
@@ -184,7 +184,7 @@ def audit(rclone, id_types):
         hashes = [h.lower() for h in (o.get("Hashes") or [])]
         virtual = bool(o.get("Virtual"))
         # rclone lists no features for a type it has no test account for.
-        measured = bool(features) or bool(hashes) or virtual
+        measured = bool(features) or virtual
         precision = int(o.get("Precision") or 0)
         keeps_times = measured and not virtual and precision < NOT_SUPPORTED
         slow_hash = "SlowHash" in features
@@ -207,7 +207,9 @@ def audit(rclone, id_types):
                 care.append("no hash and times are not kept: a doubtful change is read back")
             if has("DuplicateFiles"):
                 care.append("two files may share a name")
-            if has("BucketBased"):
+            # (SMB lists its shares the way object stores list buckets;
+            # inside a share folders are real.)
+            if has("BucketBased") and name != "smb":
                 care.append("no real folders")
             if not has("Move"):
                 care.append("no rename: a rename is an upload and a delete" if not has("Copy") else "no rename: a rename is a copy and a delete")
@@ -286,7 +288,7 @@ def render(version, rows):
     w(f"- File IDs that survive a rename: {count(real, lambda r: r['file_ids'])} of {len(real)}.")
     w(f"- No rename of a file on the service: {count(known, lambda r: not r['rename'])}: {names(known, lambda r: not r['rename'])}.")
     w(f"- Two files may share a name: {names(known, lambda r: r['duplicate_names'])}.")
-    w(f"- Tell rclone about changes (no need to look): {names(known, lambda r: r['change_notify'])}.")
+    w(f"- Can announce changes to rclone (Synclone does not use this yet; it looks): {names(known, lambda r: r['change_notify'])}.")
     w(f"- Groups: tested {count(rows, lambda r: r['group'] == 'tested')}, should work {count(rows, lambda r: r['group'] == 'should work')}, needs care {count(rows, lambda r: r['group'] == 'needs care')}, not a place for a synced folder {count(rows, lambda r: r['group'] == 'not a drive')}, wrappers {count(rows, lambda r: r['group'] == 'wrapper')}.")
     w("")
     w("## How Synclone tells a changed file from an unchanged one")
@@ -300,7 +302,7 @@ def render(version, rows):
     for title, group in (("Tested", "tested"), ("Should work, not tested", "should work"), ("Needs care", "needs care")):
         w(f"## {title}")
         w("")
-        w("| Type | Compared by | Hashes | Times | File IDs | Rename (file / folder) | Change notices | Tier | Needs care because | Note (*doc*) |")
+        w("| Type | Compared by | Hashes | Times | File IDs | Rename (file / folder) | Announces changes | Tier | Needs care because | Note (*doc*) |")
         w("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
         for r in rows:
             if r["group"] != group:

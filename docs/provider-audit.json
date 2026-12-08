@@ -911,7 +911,7 @@
     "a folder cannot be renamed in one step"
    ],
    "why_not_a_drive": null,
-   "note": "No hashes rclone reports, times are not kept, a folder cannot be renamed."
+   "note": "rclone's documentation says MD5 and modified times; what rclone measured says neither. Treated as neither until someone tries it. A folder cannot be renamed."
   },
   {
    "type": "filen",
@@ -1038,7 +1038,7 @@
    "group": "should work",
    "care": [],
    "why_not_a_drive": null,
-   "note": "No hashes. Times are kept only by servers that support MFMT or the like."
+   "note": "No hashes. Times are kept only on servers that let a client set them; on others Synclone finds out when the drive is connected and reads back when in doubt."
   },
   {
    "type": "gofile",
@@ -1400,7 +1400,7 @@
    "group": "needs care",
    "care": [],
    "why_not_a_drive": null,
-   "note": "rclone has not measured it (no test account), sign-in needs a trusted device, and Apple's protection of data in transit must be off."
+   "note": "rclone has not measured it (no test account). Sign-in needs a code from a trusted Apple device or phone, and again whenever Apple ends the session."
   },
   {
    "type": "imagekit",
@@ -1619,7 +1619,7 @@
    "group": "should work",
    "care": [],
    "why_not_a_drive": null,
-   "note": "Its hash (xxh3) is not a cryptographic one; rclone has not rated its integrity."
+   "note": "Large files have no hash rclone can compare; those are compared by size and time. A file written over keeps its old versions, which count against the quota."
   },
   {
    "type": "koofr",
@@ -2179,7 +2179,7 @@
    "group": "should work",
    "care": [],
    "why_not_a_drive": null,
-   "note": "Times are not kept. Its MD5 is reported as a hash but is not always the file's own."
+   "note": "Times cannot be set after an upload. Some files have no MD5 on the service; those are compared as on a service with none."
   },
   {
    "type": "pixeldrain",
@@ -2632,16 +2632,16 @@
    "description": "Citrix Sharefile",
    "tier": "Tier 5",
    "integrity": "Modtime",
-   "measured_by_rclone": true,
+   "measured_by_rclone": false,
    "wrapper": false,
    "hashes": [
     "md5"
    ],
    "hash_synclone_uses": "md5",
    "slow_hash": false,
-   "time_precision_ns": 1000000000,
-   "keeps_times": true,
-   "time_precision": "1 s",
+   "time_precision_ns": null,
+   "keeps_times": false,
+   "time_precision": "not measured",
    "file_ids": true,
    "rename": false,
    "rename_folder": false,
@@ -2652,13 +2652,10 @@
    "bucket_based": false,
    "empty_folders": false,
    "features": [],
-   "method": "hash",
-   "method_text": "content hash (md5)",
+   "method": "unknown",
+   "method_text": "not measured by rclone; decided when the drive is connected",
    "group": "needs care",
-   "care": [
-    "no rename: a rename is an upload and a delete",
-    "empty folders are not kept"
-   ],
+   "care": [],
    "why_not_a_drive": null,
    "note": "rclone has not measured it (no test account)."
   },
@@ -2734,10 +2731,8 @@
    ],
    "method": "time",
    "method_text": "size and modified time",
-   "group": "needs care",
-   "care": [
-    "no real folders"
-   ],
+   "group": "should work",
+   "care": [],
    "why_not_a_drive": null,
    "note": "No hashes: size and time."
   },

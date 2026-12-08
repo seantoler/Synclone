@@ -43,6 +43,11 @@ jobs:
         run: cargo test --workspace -- --nocapture
       - name: synclonectl --version
         run: cargo run -q -p synclone-cli -- --version
+      # D-050: docs/PROVIDER_AUDIT.md is generated from the pinned rclone;
+      # it must not drift from it or from the script.
+      - name: The provider audit matches the pinned rclone
+        if: runner.os == 'Windows'
+        run: python scripts/provider-audit.py --check
       # The retest kit (scripts/retest, D-049) proves itself here: the same
       # checks the owner runs in the test account, against two drives
       # backed by rclone's local backend, under Windows PowerShell 5.1.
