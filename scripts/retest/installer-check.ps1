@@ -326,6 +326,11 @@ if ($AlsoUninstall -and $go) {
     $go = Invoke-Step 'I5' 'Uninstalled from its window, box not ticked: settings and the Synclone folder stay' {
         $cmd = "$((Get-ItemProperty $uninstKey).UninstallString)"
         Need ($cmd -match '^"([^"]+uninstall\.exe)"$') "the uninstall entry is not the uninstaller alone: $cmd"
+        # Files with content here (not cloud-only ones) are what must
+        # stay. A Synclone folder holding none is removed by design.
+        $recall = 0x400000 -bor 0x1000
+        $kept = @(Get-ChildItem -LiteralPath $script:before.Folder -Recurse -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { -not ([int]$_.Attributes -band $recall) } | Select-Object -First 1).Count
         $u = Start-Uninstaller $Matches[1] $null
         $w = $u.Window
         $said = Get-PageText $w
@@ -357,10 +362,12 @@ if ($AlsoUninstall -and $go) {
         Need ($left.Count -eq 0) "still running from ${script:prog}: $(($left | ForEach-Object { $_.Name }) -join ', ')"
         $data = Join-Path $env:LOCALAPPDATA 'Synclone'
         Need (Test-Path -LiteralPath (Join-Path $data 'state.db')) "the settings and sync history are gone from $data though the box was not ticked"
-        Need (Test-Path -LiteralPath $script:before.Folder) "the Synclone folder $($script:before.Folder) is gone"
+        if ($kept) { Need (Test-Path -LiteralPath $script:before.Folder) "the Synclone folder $($script:before.Folder) is gone, though it held files that were on this computer" }
+        elseif (Test-Path -LiteralPath $script:before.Folder) { [void]$script:Notes.Add("The Synclone folder held no file with content on this computer and was left in place.") }
+        else { [void]$script:Notes.Add("The Synclone folder held no file with content on this computer, so the uninstaller removed it (by design).") }
         $entries = Get-ExplorerEntries
         Need ($entries.Count -eq 0) "Explorer still has Synclone's entry for this account: $($entries -join ', ')"
-        'no question about closing Synclone; program and its Explorer entry gone; settings, sync history and the Synclone folder kept'
+        "no question about closing Synclone; program and its Explorer entry gone; settings and sync history kept; the Synclone folder $(if ($kept) { 'kept' } else { 'held nothing to keep' })"
     }
     if (-not $go) { [void]$script:Notes.Add('The uninstall did not go as expected. Look at Settings > Apps > Installed apps before installing again.') }
     $again = Invoke-Step 'I6' 'Installed again: asks who it is for; the same folder and drives come back' {
