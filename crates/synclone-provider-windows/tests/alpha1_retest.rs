@@ -361,6 +361,8 @@ async fn starting_on_a_newly_chosen_folder_moves_the_registration() {
     require_cloud_files!();
     let h = harness().await;
     let account = format!("{}-moved", h.account);
+    // Removed however this test ends (T6 of the 7 Dec retest).
+    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     let registered_at = |account: &str| {
         cloud_filter::root::active_roots()
             .unwrap()

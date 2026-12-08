@@ -373,3 +373,82 @@ async fn explorer_is_told_about_a_new_cloud_file() {
         listener.dump()
     );
 }
+
+// ------------------------------------------------------------------
+// T6: a registration a test left behind
+// ------------------------------------------------------------------
+
+/// T6: `Synclone!...!test-20108-probe` stayed registered on the owner's
+/// PC. It came from `a_leftover_probe_registration_is_swept`, which
+/// registers a second account and removed it only in its last lines, so a
+/// run that stopped before them left it (and under that name, which
+/// carries the test's own process ID, its own sweep skipped it). Two more
+/// tests registered a second account the same way.
+///
+/// Every test that registers an account of its own must hold the guard
+/// that unregisters it however the test ends, taken right where the
+/// account is named.
+#[test]
+fn every_test_that_registers_its_own_account_unregisters_it_whatever_happens() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut missing = Vec::new();
+    let mut found = 0;
+    for e in std::fs::read_dir(&dir).unwrap().flatten() {
+        let path = e.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if !l.trim_start().starts_with(concat!("let account = ", "format!(")) {
+                continue;
+            }
+            found += 1;
+            let guarded = lines[i + 1..(i + 4).min(lines.len())]
+                .iter()
+                .any(|n| n.contains("UnregisterOnDrop(account.clone())"));
+            if !guarded {
+                missing.push(format!("{}:{}", path.file_name().unwrap().to_string_lossy(), i + 1));
+            }
+        }
+    }
+    assert!(
+        found >= 5,
+        "the tests that register their own account were not found ({found})"
+    );
+    assert!(
+        missing.is_empty(),
+        "these register an account without a guard that unregisters it when the test stops halfway: {missing:?}"
+    );
+}
+
+/// T6, the guard itself: a test that stops halfway (here: panics right
+/// after registering) leaves no registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_test_that_stops_halfway_leaves_no_registration() {
+    require_cloud_files!();
+    let h = harness().await;
+    let account = format!("test-{}-halfway", std::process::id());
+    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
+    let registered = || {
+        synclone_provider_windows::WindowsProvider::registered_path(&account)
+            .ok()
+            .flatten()
+            .is_some()
+    };
+    let root = h.base.join("halfway").join("Synclone");
+    std::fs::create_dir_all(&root).unwrap();
+    let (acc, endpoint) = (account.clone(), h.rclone.endpoint().clone());
+    let stopped = std::thread::spawn(move || {
+        let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(acc.clone());
+        let mut cfg = synclone_provider_windows::WindowsProviderConfig::new(&root);
+        cfg.account = acc;
+        let db = std::sync::Arc::new(synclone_core::db::Db::open_in_memory().unwrap());
+        let _p = synclone_provider_windows::WindowsProvider::start(cfg, db, endpoint).unwrap();
+        panic!("the test stops here, on purpose");
+    })
+    .join();
+    assert!(stopped.is_err());
+    assert!(!registered(), "the registration outlived the test that made it");
+}

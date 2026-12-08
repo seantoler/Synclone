@@ -111,6 +111,8 @@ async fn a_leftover_probe_registration_is_swept() {
     let root = h.base.join("probe").join("Synclone");
     std::fs::create_dir_all(&root).unwrap();
     let account = format!("test-probe{}", std::process::id());
+    // Removed however this test ends (T6 of the 7 Dec retest).
+    let _unregister = synclone_provider_windows::testing::UnregisterOnDrop(account.clone());
     let mut cfg = synclone_provider_windows::WindowsProviderConfig::new(&root);
     cfg.account = account.clone();
     let db = std::sync::Arc::new(synclone_core::db::Db::open(&h.base.join("probe").join("state.db")).unwrap());
