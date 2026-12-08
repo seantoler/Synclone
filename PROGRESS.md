@@ -20,9 +20,10 @@ The owner retested each build by hand for a week, about 70 minutes a round, and 
 Recorded runs (2026-12-08):
 - The kit, `-Local`, Windows 11 (26300), Windows PowerShell 5.1, developer build: **44 passed, 0 failed, 2 skipped** (6a on both drives: the local backend does not move a file's time as Drime does), 5 min 33 s. Before the engine fix the same run reported 6 failures, all from the temporary file (3a and 3b: a temporary file in the cloud; 8c: it was downloaded after connecting again).
 - `-Local -PrepareManual`: both drives ready, each file with the icon its step needs.
-- Local: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace`: see the pull request for the final count and the CI run.
+- Local: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace --no-fail-fast`: 312 passed, 0 failed.
+- CI on 9ca65d7: the kit's `-Local` run passed on the Windows runner (`ci.yml`), and so did the kit against the installed build in the release workflow. `installer-check.ps1` ran there for the first time: 5 of 6, the sixth being the check's own wrong expectation about an empty Synclone folder (fixed in 079e44a). One of the two CI runs failed in the layer 3 test `deleting_the_drive_folder_disconnects_without_touching_the_cloud` ("timed out waiting for: drive disconnected"); the same commit passed it in the other run and locally, and the test carries a note that CI once timed out there. Not changed, not skipped: recorded here as a known flake.
 
-Not verified: everything about real clouds (timeouts, check 6a, the large-file option); `-RemoveManual` in a later process than `-PrepareManual`; `installer-check.ps1` in a standard account (the runner is an administrator; there it is run with that one condition lifted).
+Not verified: everything about real clouds (timeouts, check 6a, the large-file option); `-RemoveManual` in a later process than `-PrepareManual`; `installer-check.ps1` in a standard account with real drives (the runner is an administrator with no cloud connected and an unsigned build; there it is run with `-AllowUnsigned` and the administrator condition lifted).
 
 ### Part B, not started
 
