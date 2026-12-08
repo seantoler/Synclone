@@ -1,8 +1,35 @@
 # Progress
 
-_Last updated: 2026-12-08 (Windows 11 PC session; Drime changes without reading files back, D-048)._
+_Last updated: 2026-12-08 (Windows 11 PC session; the retest kit, D-049)._
 
-## Current work: Drime content signal (D-048)
+## Current work: the retest kit (D-049), then other cloud services
+
+The owner retested each build by hand for a week, about 70 minutes a round, and each round found something new. Asked for, as two pull requests: **A**, most of that retest as a script run in the test account; **B**, where Synclone stands on cloud services other than the three priority ones (audit of the pinned rclone, an explicit comparison method per drive, `docs/PROVIDERS.md`, a WebDAV plan). The version stays `0.1.0-alpha.1`; no tag, nothing published. **Neither is to be merged without the owner's yes.**
+
+### Part A, branch `retest-kit`
+
+- [x] `scripts/retest/retest.ps1`: checks 1 to 9 of the retest list on the test drives, through the service's own interface (a fixed list of calls) and the bundled rclone, everything inside `_retest-<time>` of each drive; `report.txt` and `logs.zip` under `C:\Users\Public\synclone-retest-<time>\`; exit code 0 only if every check passed. Options: `-Drives`, `-LargeFileMB`, `-KeepRunFolder`, `-TimeoutScale`, `-PrepareManual` / `-RemoveManual`.
+- [x] `-Local`: the same checks against a developer build on two drives backed by rclone's local backend, nothing of the developer's own Synclone or rclone used. Runs in `ci.yml` on Windows; the release workflow runs it against the installed build (`-InstalledCopy`).
+- [x] `scripts/retest/installer-check.ps1`: the new installer over the running copy; with `-AlsoUninstall`, uninstalled keeping settings and installed again. No administrator. Exercised by the release workflow on its runner.
+- [x] The release workflow uploads the kit as the artifact `synclone-retest-kit` (not a release asset).
+- [x] The service's `status` carries the build's commit (from `GITHUB_SHA`), for the report's first lines.
+- [x] **Found by the kit's first full run and fixed:** a save that replaces the file (Windows' ReplaceFile without a backup name; Word) left `name~RF....TMP` / `~WRL....tmp` in the cloud for good. A rename to a name that is never synced is no longer sent to the cloud. Tests (`rename_races.rs`, each failed before): `a_save_that_replaces_the_file_leaves_no_temporary_file_in_the_cloud`, `a_save_the_way_word_does_it_leaves_no_temporary_file_in_the_cloud`, `a_file_renamed_to_a_never_synced_name_is_not_renamed_in_the_cloud`.
+- [x] `docs/RETEST_MANUAL.md` (one page: what only a person can check, each step naming the files that must show the cloud icon first); HUMAN_TODO 6 rewritten around the kit; `scripts/retest/README.md`.
+- [ ] The owner's first run in the test account (HUMAN_TODO 6). The kit has never met a real cloud.
+
+Recorded runs (2026-12-08):
+- The kit, `-Local`, Windows 11 (26300), Windows PowerShell 5.1, developer build: **44 passed, 0 failed, 2 skipped** (6a on both drives: the local backend does not move a file's time as Drime does), 5 min 33 s. Before the engine fix the same run reported 6 failures, all from the temporary file (3a and 3b: a temporary file in the cloud; 8c: it was downloaded after connecting again).
+- `-Local -PrepareManual`: both drives ready, each file with the icon its step needs.
+- Local: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace`: see the pull request for the final count and the CI run.
+
+Not verified: everything about real clouds (timeouts, check 6a, the large-file option); `-RemoveManual` in a later process than `-PrepareManual`; `installer-check.ps1` in a standard account (the runner is an administrator; there it is run with that one condition lifted).
+
+### Part B, not started
+
+After A's pull request: the audit generator and its table, the comparison method per drive with fake-cloud tests for clouds without content hashes, `docs/PROVIDERS.md` and the README section, `docs/plans/webdav.md`, the list of services that lack a sync client.
+
+## Earlier: Drime content signal (D-048), merged as PR #20
+
 
 The owner gave a Drime API token to measure what Drime's own API reports, so that changes on Drime are detected without reading files back (D-047's cost). The version stays `0.1.0-alpha.1`; no tag, nothing published. One PR on branch `drime-content-signal`; **not to be merged without the owner's yes**.
 
