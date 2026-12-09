@@ -16,12 +16,12 @@ The owner wants the agent to run the retests itself in the Hyper-V machine "Sync
 - [ ] Confirm in the test machine that OneDrive connects (needs the machine, and the owner signing in to OneDrive once inside it).
 - [ ] Read the machine's logs for the account's actual list of drives.
 
-### Part 2, not started
+### Part 2, branch `vm-runner` (on top of Part 1; D-053): only what needs no machine is done
 
 - [ ] The runner (restore a snapshot, tester's interactive desktop, copy in an installer and the kit, install, connect, run, copy the report out, one-screen summary).
 - [ ] The kit against a whole cloud for accounts marked as throwaway.
 - [ ] The manual page's steps as scripted checks; a browser automation tool for website-only steps.
-- [ ] The three tests PR #24 left out (a new file in a deleted folder; the real Recycle Bin; cloud-only entries).
+- [x] The three tests PR #24 left out: two engine tests and two layer 3 tests. **One failed on main and found a fault, fixed:** a folder deleted in the cloud that held entries never downloaded was made again in the cloud, empty, with every folder inside it (D-053). Engine tests in `dec8_retest.rs`: 23 passed; layer 3 `dec8_retest.rs`: 3 passed.
 - [ ] How to refresh the snapshots.
 
 ## Earlier: what the 8 Dec retest found (D-051), merged as pull request #24
