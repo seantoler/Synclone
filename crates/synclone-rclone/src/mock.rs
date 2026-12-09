@@ -70,6 +70,14 @@ struct Inner {
     tag_seq: u64,
     /// IDs whose content was saved in place at some point.
     edited: HashSet<String>,
+    /// A new file shows in the cloud, empty, from the moment its upload
+    /// starts ([`MockRclone::show_uploads_early`]).
+    uploads_show_early: bool,
+    /// Extra time every upload to a cloud takes, in ms.
+    upload_latency_ms: u64,
+    /// Asking about a path whose folder is gone fails as OneDrive does
+    /// ([`MockRclone::fail_under_missing_folders`]).
+    missing_folders_fail: bool,
 }
 
 /// One location a call named: which call, which fs, which path in it.
@@ -560,6 +568,59 @@ impl MockRclone {
             .insert((fs.to_string(), path.trim_matches('/').to_string()));
     }
 
+    /// A file being uploaded is in the cloud's listings from the moment
+    /// the upload starts, empty, and gets its content when the upload
+    /// ends: what a look at the cloud can meet while an upload is still
+    /// running (the 8 Dec retest, D-051). Use with [`Self::set_latency`].
+    pub fn show_uploads_early(&self, on: bool) {
+        self.inner.lock().unwrap().uploads_show_early = on;
+    }
+
+    /// Make every upload take `ms` longer than other calls: time in which
+    /// other steps can look at the file being uploaded.
+    pub fn set_upload_latency(&self, ms: u64) {
+        self.inner.lock().unwrap().upload_latency_ms = ms;
+    }
+
+    /// Asking about a path whose folder no longer exists fails the way
+    /// OneDrive did in the 8 Dec retest, for `operations/stat` and
+    /// `operations/list` alike: HTTP 500, "couldn't list files:
+    /// itemNotFound: The resource could not be found." (rclone asks by the
+    /// folder's ID, which it remembers, and the service no longer knows
+    /// it). The folder itself, asked about by name in a folder that still
+    /// exists, is simply not there.
+    pub fn fail_under_missing_folders(&self, on: bool) {
+        self.inner.lock().unwrap().missing_folders_fail = on;
+    }
+
+    /// The error of [`Self::fail_under_missing_folders`] for `remote`, if
+    /// its parent folder (for a listing: the folder itself) is gone.
+    fn missing_folder_error(&self, method: &str, fs: &str, folder: &str) -> Option<RcloneError> {
+        let g = self.inner.lock().unwrap();
+        if !g.missing_folders_fail || folder.is_empty() {
+            return None;
+        }
+        let s = g.stores.get(fs)?;
+        let pre = format!("{folder}/");
+        let there = s.dirs.contains_key(folder)
+            || s.files
+                .range(pre.clone()..)
+                .next()
+                .map(|(k, _)| k.starts_with(&pre))
+                .unwrap_or(false);
+        (!there).then(|| {
+            RcloneError::from_response(
+                method,
+                500,
+                if method == "operations/list" {
+                    "error in ListJSON: couldn't list files: itemNotFound: The resource could not be found."
+                } else {
+                    "couldn't list files: itemNotFound: The resource could not be found."
+                },
+            )
+        })
+    }
+
     /// Make every listing of `fs` take `ms` (a slow or very large cloud).
     pub fn set_list_latency(&self, fs: &str, ms: u64) {
         self.inner.lock().unwrap().list_latency.insert(fs.to_string(), ms);
@@ -985,6 +1046,9 @@ impl RcloneApi for MockRclone {
             ));
         }
         self.store_for(fs)?;
+        if let Some(e) = self.missing_folder_error("operations/list", fs, remote.trim_matches('/')) {
+            return Err(e);
+        }
         let g = self.inner.lock().unwrap();
         if g.unlistable
             .contains(&(fs.to_string(), remote.trim_matches('/').to_string()))
@@ -1072,6 +1136,9 @@ impl RcloneApi for MockRclone {
             }));
         }
         self.store_for(fs)?;
+        if let Some(e) = self.missing_folder_error("operations/stat", fs, parent_of(remote.trim_matches('/'))) {
+            return Err(e);
+        }
         let g = self.inner.lock().unwrap();
         let p = remote.trim_matches('/');
         let Some(s) = g.stores.get(fs) else { return Ok(None) };
@@ -1181,6 +1248,23 @@ impl RcloneApi for MockRclone {
         self.note("operations/copyfile", src_fs, src_remote);
         self.note("operations/copyfile", dst_fs, dst_remote);
         self.enter("operations/copyfile")?;
+        if !is_local(dst_fs) {
+            let slow = {
+                let mut g = self.inner.lock().unwrap();
+                let new = !g
+                    .stores
+                    .get(dst_fs)
+                    .is_some_and(|s| s.files.contains_key(dst_remote.trim_matches('/')));
+                if g.uploads_show_early && new {
+                    let now = Self::now(&g);
+                    Self::put_locked(&mut g, dst_fs, dst_remote, b"", now, false);
+                }
+                g.upload_latency_ms
+            };
+            if slow > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+            }
+        }
         self.pause().await;
         let (data, t) = self.read_any(src_fs, src_remote, "operations/copyfile")?;
         let t = if self.stamps_uploads() && !is_local(dst_fs) {
