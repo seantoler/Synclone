@@ -93,6 +93,25 @@ pub fn auto_answer(q: &ConfigQuestion) -> Option<String> {
     }
 }
 
+/// rclone's question "Select drive you want to use" for OneDrive.
+pub const ONEDRIVE_DRIVE_QUESTION: &str = "config_driveid";
+
+/// Which of an account's drives to connect: the first in Microsoft's list
+/// that has not been tried. rclone's own default is always the first, and
+/// it checks the choice by reading the drive's root; when that fails it
+/// reports the error and starts its questions again. A new personal
+/// account can list a drive whose root cannot be read ("ObjectHandle is
+/// Invalid") before the one that holds the files; Synclone took the
+/// default and the sign-in failed (O1 of the 10 Dec round, D-052). The
+/// drive connected is the first one rclone can read.
+pub fn next_onedrive_drive(q: &ConfigQuestion, tried: &[String]) -> Option<String> {
+    q.examples
+        .as_ref()?
+        .iter()
+        .map(|e| e.value.clone())
+        .find(|id| !tried.contains(id))
+}
+
 /// The page rclone's sign-in listener shows when the browser comes back
 /// (a Go template; rclone fills `.OK`, `.Name` and `.Description`). Its own
 /// says "Please go back to rclone" (finding 5 of the 4 Dec retest).
@@ -170,8 +189,30 @@ pub async fn create_remote(
     }
     let result = async {
         let mut step = api.config_create(name, kind, parameters, &opts).await?;
+        // OneDrive: the drives already chosen, and what rclone said of the
+        // last one. See `next_onedrive_drive`.
+        let mut drives_tried: Vec<String> = Vec::new();
+        let mut drive_error: Option<String> = None;
+        let mut last_question = String::new();
         for _ in 0..settings.max_steps {
             if !step.error.is_empty() {
+                if kind == "onedrive" && last_question == ONEDRIVE_DRIVE_QUESTION && !step.state.is_empty() {
+                    // That drive cannot be used. rclone goes back to its
+                    // first question; go along and choose another.
+                    tracing::info!(
+                        "sign-in for {name}: drive {} of this account cannot be read; trying the next one",
+                        drives_tried.len()
+                    );
+                    drive_error = Some(step.error.clone());
+                    last_question.clear();
+                    let again = ConfigOpts {
+                        obscure: true,
+                        non_interactive: true,
+                        continue_with: Some((step.state.clone(), String::new())),
+                    };
+                    step = api.config_update(name, sign_in_parameters(), &again).await?;
+                    continue;
+                }
                 return Err(RcloneError::new(
                     ErrorKind::BadRequest,
                     "config/create",
@@ -188,7 +229,27 @@ pub async fn create_remote(
                     "rclone stopped without a question",
                 ));
             };
-            let answer = match auto_answer(&q) {
+            last_question = q.name.clone();
+            let chosen_drive = if kind == "onedrive" && q.name == ONEDRIVE_DRIVE_QUESTION {
+                match next_onedrive_drive(&q, &drives_tried) {
+                    Some(id) => {
+                        drives_tried.push(id.clone());
+                        Some(id)
+                    }
+                    // Every drive of the account was tried.
+                    None if drive_error.is_some() => {
+                        return Err(RcloneError::new(
+                            ErrorKind::BadRequest,
+                            "config/create",
+                            drive_error.clone().unwrap_or_default(),
+                        ));
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let answer = match chosen_drive.or_else(|| auto_answer(&q)) {
                 Some(a) => {
                     events(FlowEvent::AutoAnswered {
                         question: q.name.clone(),
@@ -351,6 +412,78 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("cancelled"), "{err}");
         assert!(!mock.list_remotes().await.unwrap().contains(&"od".to_string()));
+    }
+
+    fn approve_sign_in(mock: &MockRclone) {
+        let m2 = mock.clone();
+        tokio::spawn(async move {
+            loop {
+                if m2.oauth_pending().is_some() {
+                    m2.complete_oauth(true);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+    }
+
+    fn one_drive(id: &str, readable: bool) -> crate::mock::MockOneDrive {
+        crate::mock::MockOneDrive {
+            id: id.into(),
+            name: "OneDrive".into(),
+            drive_type: "personal".into(),
+            root_readable: readable,
+        }
+    }
+
+    const UNREADABLE: &str = "b!uPDBgBQwQUGvbM3OSFSodjlAgh4QM8pEIqfFYZvlz1Vke8cUGgWsT4eiZpxgQvHw";
+
+    async fn sign_in_to_onedrive(mock: &MockRclone) -> Result<()> {
+        approve_sign_in(mock);
+        let mut ask = |_: &ConfigQuestion| Answer::Cancel;
+        let mut ev = |_e: FlowEvent| {};
+        let settings = FlowSettings {
+            poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        };
+        create_remote(mock, "od", "onedrive", Map::new(), &mut ask, &mut ev, &settings).await
+    }
+
+    /// O1 of the 10 Dec round: a new personal Microsoft account lists two
+    /// drives, and the first one's root cannot be read. rclone's default
+    /// is the first; Synclone took it and the sign-in failed. The drive
+    /// that can be read is the one to connect.
+    #[tokio::test]
+    async fn onedrive_connects_to_the_drive_that_can_be_read() {
+        let mock = MockRclone::new();
+        mock.set_onedrive_drives(vec![one_drive(UNREADABLE, false), one_drive("9f2c41d07a3be865", true)]);
+        sign_in_to_onedrive(&mock).await.unwrap();
+        let cfg = mock.config_get("od").await.unwrap();
+        assert_eq!(cfg.get("drive_id"), Some(&Value::String("9f2c41d07a3be865".into())));
+        assert_eq!(cfg.get("drive_type"), Some(&Value::String("personal".into())));
+    }
+
+    /// An account with one drive, and one whose first drive works, connect
+    /// to the first as before.
+    #[tokio::test]
+    async fn onedrive_keeps_the_first_drive_when_it_can_be_read() {
+        let mock = MockRclone::new();
+        mock.set_onedrive_drives(vec![one_drive("1111111111111111", true), one_drive(UNREADABLE, false)]);
+        sign_in_to_onedrive(&mock).await.unwrap();
+        let cfg = mock.config_get("od").await.unwrap();
+        assert_eq!(cfg.get("drive_id"), Some(&Value::String("1111111111111111".into())));
+    }
+
+    /// No drive can be read: the failure is reported once every drive was
+    /// tried, each once, and no half-made sign-in is left.
+    #[tokio::test]
+    async fn onedrive_with_no_readable_drive_fails_after_trying_each_once() {
+        let mock = MockRclone::new();
+        mock.set_onedrive_drives(vec![one_drive(UNREADABLE, false), one_drive("b!another", false)]);
+        let err = sign_in_to_onedrive(&mock).await.unwrap_err();
+        assert!(err.message.contains("Failed to query root"), "{err}");
+        assert!(mock.list_remotes().await.unwrap().is_empty());
+        assert!(mock.count("config/update") <= 8, "{}", mock.count("config/update"));
     }
 
     #[tokio::test]

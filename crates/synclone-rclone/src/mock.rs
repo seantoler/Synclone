@@ -25,6 +25,16 @@ pub struct MockObject {
     pub id: String,
 }
 
+/// One entry of OneDrive's list of drives, for the sign-in questions.
+#[derive(Debug, Clone)]
+pub struct MockOneDrive {
+    pub id: String,
+    pub name: String,
+    pub drive_type: String,
+    /// Whether asking for the drive's root works.
+    pub root_readable: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MockStore {
     /// Files by path.
@@ -72,6 +82,9 @@ struct Inner {
     edited: HashSet<String>,
     /// A new file shows in the cloud, empty, from the moment its upload
     /// starts ([`MockRclone::show_uploads_early`]).
+    /// OneDrive's list of drives for the sign-in questions, in Microsoft's
+    /// order; see [`MockRclone::set_onedrive_drives`].
+    onedrive_drives: Vec<MockOneDrive>,
     uploads_show_early: bool,
     /// Extra time every upload to a cloud takes, in ms.
     upload_latency_ms: u64,
@@ -655,6 +668,89 @@ impl MockRclone {
     // ---- simulated OAuth ----
 
     /// The pending browser sign-in, if one is waiting.
+    /// After a OneDrive sign-in, ask what rclone 1.76 asks: the type of
+    /// connection, then which of these drives, then "Drive OK?". Choosing
+    /// a drive whose root cannot be read gives rclone's error and goes
+    /// back to the type of connection, as rclone does.
+    pub fn set_onedrive_drives(&self, drives: Vec<MockOneDrive>) {
+        self.inner.lock().unwrap().onedrive_drives = drives;
+    }
+
+    fn onedrive_step(&self, name: &str, state: &str, result: &str) -> Option<ConfigStep> {
+        let mut g = self.inner.lock().unwrap();
+        let drives = g.onedrive_drives.clone();
+        if drives.is_empty() || g.config.get(name).and_then(|m| m.get("type")) != Some(&json!("onedrive")) {
+            return None;
+        }
+        let example = |value: &str, help: &str| crate::types::ConfigExample {
+            value: value.into(),
+            help: help.into(),
+        };
+        Some(match state {
+            "choose_type" => ConfigStep {
+                state: "choose_type_done".into(),
+                option: Some(ConfigQuestion {
+                    name: "config_type".into(),
+                    help: "Type of connection".into(),
+                    default: json!("onedrive"),
+                    examples: Some(vec![
+                        example("onedrive", "OneDrive Personal or Business"),
+                        example("sharepoint", "Root Sharepoint site"),
+                        example("driveid", "Type in driveID (advanced)"),
+                    ]),
+                    exclusive: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "choose_type_done" if result == "onedrive" => ConfigStep {
+                state: "driveid_final".into(),
+                option: Some(ConfigQuestion {
+                    name: "config_driveid".into(),
+                    help: "Select drive you want to use".into(),
+                    default: json!(drives[0].id),
+                    examples: Some(
+                        drives
+                            .iter()
+                            .map(|d| example(&d.id, &format!("{} ({})", d.name, d.drive_type)))
+                            .collect(),
+                    ),
+                    required: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "driveid_final" => match drives.iter().find(|d| d.id == result) {
+                Some(d) if d.root_readable => {
+                    let m = g.config.get_mut(name).unwrap();
+                    m.insert("drive_id".into(), json!(d.id));
+                    m.insert("drive_type".into(), json!(d.drive_type));
+                    ConfigStep {
+                        state: "driveid_final_end".into(),
+                        option: Some(ConfigQuestion {
+                            name: "config_drive_ok".into(),
+                            help: format!("Drive OK?\n\nFound drive \"root\" of type \"{}\"", d.drive_type),
+                            default: Value::Bool(true),
+                            kind: "bool".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                }
+                _ => ConfigStep {
+                    state: "choose_type".into(),
+                    error: format!(
+                        "Failed to query root for drive \"{result}\": HTTP error 400 (400 Bad Request) returned body: \
+                         \"{{\\\"error\\\":{{\\\"code\\\":\\\"invalidRequest\\\",\\\"message\\\":\\\"ObjectHandle is Invalid\\\"}}}}\""
+                    ),
+                    ..Default::default()
+                },
+            },
+            "driveid_final_end" if result == "true" => ConfigStep::default(),
+            _ => return None,
+        })
+    }
+
     pub fn oauth_pending(&self) -> Option<String> {
         let g = self.inner.lock().unwrap();
         g.oauth
@@ -903,7 +999,8 @@ impl RcloneApi for MockRclone {
                             if let Some(m) = g.config.get_mut(name) {
                                 m.insert("token".into(), json!("{\"access_token\":\"mock\"}"));
                             }
-                            return Ok(ConfigStep::default());
+                            drop(g);
+                            return Ok(self.onedrive_step(name, "choose_type", "").unwrap_or_default());
                         }
                         Some(OAuthOutcome::Denied) | None => {
                             self.inner.lock().unwrap().oauth = None;
@@ -915,6 +1012,9 @@ impl RcloneApi for MockRclone {
                         }
                     }
                 }
+            }
+            if let Some(step) = self.onedrive_step(name, state, result) {
+                return Ok(step);
             }
         }
         Ok(ConfigStep::default())
