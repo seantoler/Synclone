@@ -19,7 +19,149 @@ pub struct RunReport {
     pub deferred: usize,
 }
 
+/// What Refresh did, and what it left for the service's own loop.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshReport {
+    pub executed: usize,
+    pub failed: usize,
+    /// Steps still waiting when Refresh answered (a file a program has
+    /// open, a step being tried again later). They run by themselves.
+    pub waiting: usize,
+}
+
+/// A path held for one step; see [`Engine::claim`].
+pub(crate) struct Claim<'a> {
+    engine: &'a Engine,
+    key: (DriveId, String),
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.engine.busy.lock().unwrap().remove(&self.key);
+    }
+}
+
 impl Engine {
+    /// Refresh: look at the drives' folders and at the cloud now, then run
+    /// what is waiting, for at most about `budget`.
+    ///
+    /// Everything waiting is made due once; after that only steps not tried
+    /// yet run at once. A step that has to wait (a file a program has open)
+    /// or that failed and is being tried again keeps its own pace and is
+    /// left to the service's loop. Until the 8 Dec retest (B2, D-051)
+    /// Refresh ran until nothing at all was waiting and made every wait due
+    /// again each round: one step that could never finish kept it from
+    /// answering, and a failing step used up its fifty tries in a minute
+    /// and a half.
+    ///
+    /// A transfer already running is not cut off, so one round can outlast
+    /// the budget; the service runs this beside the request and answers
+    /// without waiting for it.
+    pub async fn refresh(&self, drives: &[DriveId], budget: std::time::Duration) -> Result<RefreshReport> {
+        let started = std::time::Instant::now();
+        for id in drives {
+            self.scan_drive(*id)?;
+            self.poll_drive(*id).await?;
+        }
+        let ids = drives.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+        if !drives.is_empty() {
+            let c = self.db.lock();
+            c.execute(
+                &format!("UPDATE ops SET not_before = 0 WHERE state = 'pending' AND drive_id IN ({ids})"),
+                [],
+            )?;
+        }
+        let mut report = RefreshReport::default();
+        loop {
+            if !drives.is_empty() {
+                let c = self.db.lock();
+                c.execute(
+                    &format!(
+                        "UPDATE ops SET not_before = 0 WHERE state = 'pending' AND attempts = 0 \
+                         AND last_error IS NULL AND drive_id IN ({ids})"
+                    ),
+                    [],
+                )?;
+            }
+            let r = self.run_due().await?;
+            report.executed += r.executed;
+            report.failed += r.failed;
+            if started.elapsed() >= budget {
+                break;
+            }
+            if r.executed == 0 {
+                // Nothing ran. Steps due now are in another runner's hands
+                // (the service's loop); wait for those, not for the rest.
+                // A paused or held drive's steps wait for the drive.
+                let stopped: Vec<DriveId> = self
+                    .db
+                    .drives()?
+                    .into_iter()
+                    .filter(|d| d.paused || d.state != DriveState::Connected || d.attention.is_some())
+                    .map(|d| d.id)
+                    .collect();
+                if !self
+                    .db
+                    .due_ops(self.now(), 256)?
+                    .iter()
+                    .any(|o| !stopped.contains(&o.drive_id))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        report.waiting = self
+            .db
+            .ops(None)?
+            .iter()
+            .filter(|o| o.state != "failed" && drives.contains(&o.drive_id))
+            .count();
+        Ok(report)
+    }
+
+    /// The steps that failed for good and still mean something: what "What
+    /// needs attention" lists. A step whose file is gone from both sides
+    /// (not on this computer, and no record of it in the cloud) clears
+    /// itself here: there is nothing left to try again, and in the 8 Dec
+    /// retest such an entry came back after every "Try again" (B3, D-051).
+    pub fn failed_steps(&self) -> Result<Vec<Op>> {
+        let mut out = Vec::new();
+        for op in self.db.ops(Some("failed"))? {
+            if self.nothing_left_of(&op).unwrap_or(false) {
+                tracing::info!(
+                    "{} {} is gone from this computer and from the cloud; its failed step is cleared",
+                    op.kind,
+                    op.path
+                );
+                self.db.finish_op(op.id)?;
+                continue;
+            }
+            out.push(op);
+        }
+        Ok(out)
+    }
+
+    fn nothing_left_of(&self, op: &Op) -> Result<bool> {
+        if op.path.is_root() || !matches!(op.kind.as_str(), "reconcile" | "hydrate" | "pin" | "recover" | "copyin") {
+            return Ok(false);
+        }
+        let d = self.drive(op.drive_id)?;
+        if d.state != DriveState::Connected || self.provider.local_status(&d, &op.path)? != LocalStatus::Absent {
+            return Ok(false);
+        }
+        match self.db.item(d.id, &op.path)? {
+            None => Ok(true),
+            Some(it) if it.remote.is_none() && it.local_state != LocalState::Trashed => {
+                if !it.is_dir {
+                    self.db.delete_item(d.id, &op.path)?;
+                }
+                Ok(!it.is_dir)
+            }
+            Some(_) => Ok(false),
+        }
+    }
+
     /// Call once at startup: ops interrupted by a crash run again.
     pub fn recover(&self) -> Result<usize> {
         Ok(self.db.reset_running_ops()?)
@@ -116,16 +258,40 @@ impl Engine {
     }
 
     async fn run_op(&self, op: Op) -> Result<OpResult> {
-        let key = (op.drive_id, op.path.as_str().to_string());
-        {
-            let mut busy = self.busy.lock().unwrap();
-            if !busy.insert(key.clone()) {
-                return Ok(OpResult::Skipped);
+        // Released when this returns, and also if the caller stops waiting
+        // for it half-way.
+        let Some(_claim) = self.claim(op.drive_id, &op.path) else {
+            return Ok(OpResult::Skipped);
+        };
+        self.run_op_inner(&op).await
+    }
+
+    /// For tests of a step that cannot run: hold `path` as a step in
+    /// flight would, until the returned value is dropped.
+    #[doc(hidden)]
+    pub fn hold_for_test(self: &std::sync::Arc<Self>, drive: DriveId, path: &RelPath) -> impl Drop + Send {
+        struct Held(std::sync::Arc<Engine>, (DriveId, String));
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.busy.lock().unwrap().remove(&self.1);
             }
         }
-        let result = self.run_op_inner(&op).await;
-        self.busy.lock().unwrap().remove(&key);
-        result
+        let key = (drive, path.as_str().to_string());
+        self.busy.lock().unwrap().insert(key.clone());
+        Held(self.clone(), key)
+    }
+
+    /// Take `path` for one step: no other step runs on it until the claim
+    /// is dropped. `None` when a step is on it already.
+    pub(crate) fn claim(&self, drive: DriveId, path: &RelPath) -> Option<Claim<'_>> {
+        let key = (drive, path.as_str().to_string());
+        // (No `Claim` is made, and so none dropped, for a path that is taken.)
+        let free = self.busy.lock().unwrap().insert(key.clone());
+        if free {
+            Some(Claim { engine: self, key })
+        } else {
+            None
+        }
     }
 
     async fn run_op_inner(&self, op: &Op) -> Result<OpResult> {
