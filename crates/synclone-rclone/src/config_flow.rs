@@ -231,9 +231,24 @@ pub async fn create_remote(
             };
             last_question = q.name.clone();
             let chosen_drive = if kind == "onedrive" && q.name == ONEDRIVE_DRIVE_QUESTION {
+                if drives_tried.is_empty() {
+                    // Microsoft's list, in its order, for the log (D-052).
+                    // An ID is shown by its start and length only.
+                    for (i, e) in q.examples.iter().flatten().enumerate() {
+                        tracing::info!(
+                            "sign-in for {name}: drive {} of {}: {}, ID {}... ({} characters)",
+                            i + 1,
+                            q.examples.as_ref().map(Vec::len).unwrap_or(0),
+                            e.help,
+                            e.value.chars().take(6).collect::<String>(),
+                            e.value.chars().count()
+                        );
+                    }
+                }
                 match next_onedrive_drive(&q, &drives_tried) {
                     Some(id) => {
                         drives_tried.push(id.clone());
+                        tracing::info!("sign-in for {name}: trying drive {}", drives_tried.len());
                         Some(id)
                     }
                     // Every drive of the account was tried.
