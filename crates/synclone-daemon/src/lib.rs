@@ -204,6 +204,10 @@ pub fn default_socket(state_dir: &Path) -> String {
     }
 }
 
+/// How long a Refresh request waits for the work before it answers that
+/// the work goes on (`wait_secs` in the request overrides it).
+const REFRESH_ANSWER_SECS: u64 = 30;
+
 pub struct Daemon {
     pub engine: Arc<Engine>,
     pub rclone: Arc<RcloneDaemon>,
@@ -620,7 +624,7 @@ impl Daemon {
             "status" => {
                 let drives = e.drives()?;
                 let pending = e.db.ops(Some("pending"))?.len();
-                let failed = e.db.ops(Some("failed"))?.len();
+                let failed = e.failed_steps()?.len();
                 let conflicts = e.open_conflicts()?.len();
                 let mut unsyncable = 0;
                 for d in &drives {
@@ -888,14 +892,28 @@ impl Daemon {
                         .map(|d| d.id)
                         .collect(),
                 };
-                let mut reports = Vec::new();
-                for id in ids {
-                    e.scan_drive(id)?;
-                    let poll = e.poll_drive(id).await?;
-                    reports.push(json!({"drive_id": id, "poll": poll}));
+                // Answered in bounded time whatever the drives are doing
+                // (B2 of the 8 Dec retest, D-051): the work runs beside this
+                // request and goes on after the answer when it takes longer.
+                let wait = p
+                    .get("wait_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(REFRESH_ANSWER_SECS)
+                    .min(600);
+                let (eng, drives) = (e.clone(), ids.clone());
+                let work = tokio::spawn(async move { eng.refresh(&drives, Duration::from_secs(wait)).await });
+                let reports: Vec<Value> = ids.iter().map(|id| json!({"drive_id": id})).collect();
+                match tokio::time::timeout(Duration::from_secs(wait + 5), work).await {
+                    Ok(done) => {
+                        let run = done.context("Refresh stopped")??;
+                        json!({"drives": reports, "ops": run, "still_working": run.waiting > 0})
+                    }
+                    Err(_) => {
+                        tracing::info!("Refresh answered after {wait} s; the work goes on");
+                        self.wake.notify_one();
+                        json!({"drives": reports, "still_working": true})
+                    }
                 }
-                let run = e.run_until_idle(true, 10_000).await?;
-                json!({"drives": reports, "ops": run})
             }
             "drive.service_options" => {
                 let kind = p
@@ -1072,7 +1090,7 @@ impl Daemon {
                         }
                     }
                 }
-                for op in e.db.ops(Some("failed"))? {
+                for op in e.failed_steps()? {
                     let what = synclone_core::engine::ops::failed_action(&op.kind);
                     let shown = if op.path.is_root() {
                         name(op.drive_id)
