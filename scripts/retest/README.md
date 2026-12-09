@@ -6,7 +6,7 @@ Does the file work of a retest round in the test account, checks the results and
 | --- | --- |
 | `retest.ps1` | The retest: checks 1 to 9 on the test drives (8d renames each test drive's folder and back). Also `-PrepareManual` and `-RemoveManual` for the manual page's files, and `-Local` to prove the kit without any cloud account. |
 | `installer-check.ps1` | The installer paths that need no administrator: the new build over the running copy; with `-AlsoUninstall`, uninstalled keeping settings and installed again. |
-| `desktop-checks.ps1` | The steps of the manual page a script can do on the desktop after all: Explorer's Home, Send to > Compressed (zipped) folder, Compress to > ZIP file, the status icons, "What needs attention" with two items, Windows Security's history. It works Explorer's own menus, so nobody may be at the keyboard. |
+| `desktop-checks.ps1` | The steps of the manual page a script can do on the desktop after all: Explorer's Home, Send to > Compressed (zipped) folder, Compress to > ZIP file, the status icons, "What needs attention" with two items, Windows Security's history, and on Drime the website's editor saving in place (in Edge, in the session already signed in). It works Explorer's own menus, so nobody may be at the keyboard. |
 | `vm-run.ps1` | Runs a whole round in the Hyper-V test machine from the PC that hosts it: snapshot, install, connect, the three scripts above, reports back, a one-screen summary. See "The test machine" below. |
 | `vm-guest.ps1` | The part of `vm-run.ps1` that runs inside the machine. Not for use by hand. |
 | `installer-gui.ps1` (in `scripts/`) | Presses the installer's and the uninstaller's buttons; shared with the release workflow's installer test. |

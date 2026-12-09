@@ -92,7 +92,7 @@ The retest is now a script that does the file work and checks it, plus one page 
 
    Options: `-Drives Drime_synclone-test` for one drive; `-LargeFileMB 2000` adds a timed upload of that size to each drive and checks on Drime that it is not read back (off by default; it takes as long as your connection needs); `-KeepRunFolder` leaves the run's files for a look; `-TimeoutScale 2` if the connection is slow.
 5. **Paste back to the agent:** the whole of `C:\Users\Public\synclone-retest-<time>\report.txt` and of `C:\Users\Public\synclone-installer-check-<time>\report.txt`. Each starts with the build it tested and has a line `RESULT: PASSED` or `RESULT: FAILED`. The retest's line may also read `PASSED, WITH CHECKS THAT SHOWED NOTHING`: a check marked `INCONCLUSIVE` ran without a fault, but what it is about did not happen in that run (2e: the upload was over before the file was renamed; 6a: Drime did not move the file's time), so it proves nothing either way. Run the kit again, for 6a with `-DrimeWaitMinutes 8`; paste the report in any case. If anything failed, also move the folder `C:\Users\Public\synclone-retest-<time>` (it holds `logs.zip`: the logs and database copies taken before cleanup; file names and paths, no passwords or tokens) into `C:\Users\talle\dev\Synclone\target\` and say so. Item 7's hand copy of the logs is then not needed.
-6. **The manual page**, `C:\Users\Public\synclone-retest-kit\MANUAL-CHECKS.md` (`docs/RETEST_MANUAL.md` here): about 20 minutes. It starts with `retest.ps1 -PrepareManual`, which makes the files its steps name, each already showing the icon the step needs. Parts 1 to 4 every round; part 5 (the copy for everyone and its administrator prompt, the uninstall that deletes settings, signing in again in the browser) only when the installer or the wizard changed, and once before the release. Tell the agent, per step, OK or what you saw.
+6. **The manual page**, `C:\Users\Public\synclone-retest-kit\MANUAL-CHECKS.md` (`docs/RETEST_MANUAL.md` here): two minutes since 10 Dec, when its Explorer steps and Drime's website editor became `desktop-checks.ps1` (D-054). Part 1 every round; part 2 (downloading the signed installer, the ticked uninstall, the copy for everyone and its administrator prompt, the browser sign-in) when the installer or the wizard changed, and before a release.
 7. If all is well: create and push the tag from an up-to-date `main` (`git checkout main; git pull; git tag v0.1.0-alpha.1; git push origin v0.1.0-alpha.1`). Wait for **Windows release** (15 to 25 minutes): it creates a **draft** pre-release. The retest kit is not among its files, by design.
 8. Read the draft's release notes (from `.github/release-notes.md`), keep **"Set as a pre-release"** ticked, then **Publish release**. Reply on issue #5 yourself.
 9. Remember the Google limit: until Google verifies the app (item 1), at most 100 people in total can sign in to Google Drive with Synclone's client.
@@ -196,3 +196,24 @@ The agent's session cannot run any Hyper-V command (`Get-VM`: "You do not have t
 3. Start Claude Code again in the repository and say that the machine can be reached.
 
 Later, once the agent has the OneDrive fix built and running in the machine, it will stop once more and ask you to sign in to the throwaway Microsoft account in the browser inside the machine (D-052). Nothing else is needed from you for that part.
+
+**Done on 10 Dec.** The OneDrive sign-in inside the machine needed nothing from you after all: Edge's session for the throwaway account was enough.
+
+## 11. Rounds in the test machine are run by the agent (D-054): what is left for you
+
+`scripts/retest/vm-run.ps1` restores a snapshot, installs a build, runs the kit and the desktop checks and brings the reports to `target\vm-runs\<time>`. The agent starts it; so can you (`scripts/retest/README.md`, "The test machine").
+
+1. **Do not connect to the machine's window while a round runs.** The desktop checks press keys in Explorer; a second pair of hands, or the enhanced session taking the desktop away, breaks them.
+2. **When a sign-in has expired** the agent stops and names the cloud. Then: the steps under "Refreshing the snapshots" in `scripts/retest/README.md` (sign in in the machine's browser, leave tester at the desktop, take a snapshot, tell the agent its name). Google's sign-in for a test app lasts about 7 days without use.
+3. **A signed build.** The agent tests installers it builds on this PC (not signed). Before a release, run **Windows release** on `main` and hand the agent the path of the downloaded installer; it runs the same round on it.
+4. **The manual page** (item 6, step 6) stays yours: how the windows read, and part 2 when the installer changed.
+5. The snapshots the agent made are named "Agent - ...". Delete the ones you no longer want; the agent never deletes a snapshot.
+
+## 12. Sign in to the throwaway Microsoft account again inside the test machine (needed for the next OneDrive round)
+
+During the round of 10 Dec (from 20:31 UTC on 9 Dec by the machine's logs) Microsoft stopped accepting the throwaway account's sign-in: first `403 accessDenied` for the whole drive, then `invalid_grant`, and onedrive.com in the machine's Edge says "Please sign in". Google and Drime are not affected. Until this is done, rounds run on Google Drive and Drime only, and the snapshot "Agent - three clouds signed in, whole-cloud drives, local build fe5196b (10 Dec)" holds a OneDrive sign-in that no longer works.
+
+1. Tell the agent you are about to do this, so no round is running. Open the machine's window (Hyper-V Manager, Synclone-Test, Connect); tester is at the desktop.
+2. In Edge open `https://onedrive.live.com` and sign in to the throwaway Microsoft account. If Microsoft asks to verify the account (a code, a puzzle, a phone number), do that; say so to the agent, since it may be why the sign-in was withdrawn.
+3. Tray, Synclone, the OneDrive drive, **Disconnect**; then **Add cloud storage**, OneDrive, "Sign in with your browser", approve, **Everything**, Finish. (Or stop after step 2 and tell the agent: it will try the connection through the service and say if the browser step is still needed.)
+4. Leave tester signed in at the desktop, close the machine's window (do not shut the machine down), and tell the agent. The agent then checks OneDrive, takes a new "Agent - ..." snapshot with all three clouds, and runs the full round.

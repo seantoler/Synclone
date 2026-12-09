@@ -22,6 +22,10 @@
     D4  Windows 11's own Compress to > ZIP file
     D5  the three status icons, and the arrows-then-check of a new file
     D6  "What needs attention" with two items: the Close button is in view
+    D9  Drime only: an edit saved in the website's own editor (worked in
+        Edge, in the session already signed in) arrives; and with an edit
+        waiting on this PC it makes a conflict copy and the website keeps
+        its own text
 
   and once:
 
@@ -36,7 +40,7 @@
   (see retest.ps1).
 
 .PARAMETER Only
-  Run only these checks (D1 to D8).
+  Run only these checks (D1 to D9).
 #>
 param(
     [string[]]$Drives,
@@ -57,6 +61,9 @@ Add-Type -Namespace SyncloneDesk -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
 [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+[DllImport("user32.dll")] public static extern short VkKeyScan(char c);
 [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern void SHAddToRecentDocs(uint flags, string path);
 [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 '@
@@ -120,13 +127,34 @@ function Save-Screen([string]$Name) {
     } catch { }
 }
 
-function Add-Result([string]$Id, [string]$Drive, [string]$Status, [double]$Seconds, [string]$Title, [string]$Reason) {
-    [void]$script:Results.Add(@{ Id = $Id; Drive = $Drive; Status = $Status; Seconds = $Seconds; Title = $Title; Reason = $Reason })
+function Add-Result([string]$Id, [string]$Drive, [string]$Status, [double]$Seconds, [string]$Title, [string]$Reason, [string[]]$Context) {
+    [void]$script:Results.Add(@{ Id = $Id; Drive = $Drive; Status = $Status; Seconds = $Seconds; Title = $Title; Reason = $Reason; Context = @($Context) })
     Say ("{0}  {1,-4} {2,-26} {3,6:0.0}s  {4}" -f $Status, $Id, $Drive, $Seconds, $Title)
     if ($Status -ne 'PASS' -and $Reason) { Write-Host "             $Reason" }
 }
 
-function Test-Wanted([string]$Id) { return (-not $Only) -or ($Only -contains $Id) }
+# What Synclone's own log said since a moment: its warnings, shortened.
+function Get-LogWarnings([datetime]$Since, [int]$Max = 4) {
+    try {
+        $log = Join-Path "$((Ask 'settings.get' @{}).state_dir)" 'logs\daemon.log'
+        $fs = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite,Delete')
+        try {
+            if ($fs.Length -gt 400KB) { [void]$fs.Seek(-400KB, 'End') }
+            $text = (New-Object IO.StreamReader($fs)).ReadToEnd()
+        } finally { $fs.Dispose() }
+        $from = $Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss')
+        $lines = @($text -split "`r?`n" | ForEach-Object { $_ -replace "$([char]27)\[[0-9;]*m", '' } | Where-Object { $_ -match '^\d{4}-\d\d-\d\dT' -and $_.Substring(0, 19) -ge $from -and $_ -match '\s(WARN|ERROR)\s' })
+        $seen = @{}; $out = @()
+        foreach ($l in $lines) {
+            $body = ($l -replace '^\S+\s+', '')
+            if ($body.Length -gt 260) { $body = $body.Substring(0, 260) + '...' }
+            if (-not $seen.ContainsKey($body)) { $seen[$body] = $true; $out += "log: $body" }
+        }
+        return @($out | Select-Object -Last $Max)
+    } catch { return @() }
+}
+
+function Test-Wanted([string]$Id) { return (-not $Only) -or ($Only -contains $Id) -or ($Only -contains ($Id -replace '[a-z]+$', '')) }
 
 # A throw whose text starts with one of these is not a failure.
 function Invoke-Check([string]$Id, [string]$Drive, [string]$Title, [scriptblock]$Body) {
@@ -140,7 +168,7 @@ function Invoke-Check([string]$Id, [string]$Drive, [string]$Title, [scriptblock]
         Save-Screen "$Id $Drive stopped"
         if ($m -like 'SKIP: *') { Add-Result $Id $Drive 'SKIP' ((Get-Date) - $t).TotalSeconds $Title $m.Substring(6) }
         elseif ($m -like 'INCONCLUSIVE: *') { Add-Result $Id $Drive 'INCONCLUSIVE' ((Get-Date) - $t).TotalSeconds $Title $m.Substring(14) }
-        else { Add-Result $Id $Drive 'FAIL' ((Get-Date) - $t).TotalSeconds $Title $m }
+        else { Add-Result $Id $Drive 'FAIL' ((Get-Date) - $t).TotalSeconds $Title $m (Get-LogWarnings $t) }
     } finally { Close-Leftovers }
 }
 
@@ -182,6 +210,13 @@ function Get-Downloads([string]$Name) {
     return @($items | Where-Object { "$($_.message)" -like "Downloaded*$Name*" })
 }
 
+# What rclone prints for a call (a listing, a file's text); $null when it fails.
+function Read-Cloud([string[]]$Arguments) {
+    $exe = Join-Path (Split-Path (Get-Process Synclone | Select-Object -First 1).Path -Parent) 'rclone.exe'
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $o = $null | & $exe @Arguments --retries 1 --timeout 60s 2>$null | Out-String; if ($LASTEXITCODE -ne 0) { return $null }; return $o } finally { $ErrorActionPreference = $old }
+}
+
 # -------------------------------------------------------------- windows
 
 function Get-ExplorerWindows {
@@ -197,7 +232,7 @@ function Close-ExplorerWindows {
 # Keys go in as a keyboard's would (SendKeys is refused in a session
 # started by a scheduled task). Names: SHIFT+F10, APPS, ESC, ENTER.
 function Send-Key([string]$Key) {
-    $codes = @{ 'ESC' = 0x1B; 'ENTER' = 0x0D; 'RIGHT' = 0x27; 'DOWN' = 0x28; 'APPS' = 0x5D; 'F10' = 0x79; 'SHIFT' = 0x10; 'ALT' = 0x12 }
+    $codes = @{ 'ESC' = 0x1B; 'ENTER' = 0x0D; 'RIGHT' = 0x27; 'DOWN' = 0x28; 'APPS' = 0x5D; 'F10' = 0x79; 'SHIFT' = 0x10; 'ALT' = 0x12; 'CTRL' = 0x11; 'END' = 0x23; 'BACK' = 8; 'S' = 0x53; 'W' = 0x57 }
     $parts = @($Key -split '\+')
     foreach ($k in $parts) { [SyncloneDesk.Win]::keybd_event([byte]$codes[$k], 0, 0, [UIntPtr]::Zero) }
     [array]::Reverse($parts)
@@ -205,8 +240,20 @@ function Send-Key([string]$Key) {
     Start-Sleep -Milliseconds 300
 }
 
-function Set-Foreground([IntPtr]$Handle) {
+# Letters, as typed.
+function Send-Text([string]$Text) {
+    foreach ($c in $Text.ToCharArray()) {
+        $v = [SyncloneDesk.Win]::VkKeyScan($c); $vk = [byte]($v -band 0xFF); $shift = ($v -band 0x100) -ne 0
+        if ($shift) { [SyncloneDesk.Win]::keybd_event(0x10, 0, 0, [UIntPtr]::Zero) }
+        [SyncloneDesk.Win]::keybd_event($vk, 0, 0, [UIntPtr]::Zero); [SyncloneDesk.Win]::keybd_event($vk, 0, 2, [UIntPtr]::Zero)
+        if ($shift) { [SyncloneDesk.Win]::keybd_event(0x10, 0, 2, [UIntPtr]::Zero) }
+        Start-Sleep -Milliseconds 50
+    }
+}
+
+function Set-Foreground([IntPtr]$Handle, [switch]$NoKeys) {
     [void][SyncloneDesk.Win]::ShowWindow($Handle, 9)
+    if ($NoKeys) { [void][SyncloneDesk.Win]::SetForegroundWindow($Handle); Start-Sleep -Milliseconds 400; return }
     # Windows lets a program take the foreground only right after input:
     # a tap on Alt is that input.
     Send-Key 'ALT'
@@ -536,6 +583,156 @@ if ($close) {
     }
 }
 
+# Where on the screen the page in Edge shows this text (the lowest place,
+# which is the file list and not the "Recents" tiles above it), or $null.
+# Asked by a program of its own with a time limit: a page can keep the
+# asker waiting.
+function Find-OnPage([string]$Text, [int]$Seconds = 60) {
+    $look = Join-Path $script:OutDir 'look-at-page.ps1'
+    $answer = Join-Path $script:OutDir 'look-at-page.txt'
+    if (-not (Test-Path -LiteralPath $look)) {
+        [IO.File]::WriteAllText($look, @'
+param([string]$Name, [string]$Out)
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$A = [System.Windows.Automation.AutomationElement]; $T = [System.Windows.Automation.TreeScope]
+$ids = @(Get-Process msedge -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+$best = $null
+foreach ($w in @($A::RootElement.FindAll($T::Children, [System.Windows.Automation.Condition]::TrueCondition))) {
+    try {
+        if ($ids -notcontains $w.Current.ProcessId) { continue }
+        $wr = $w.Current.BoundingRectangle
+        foreach ($e in @($w.FindAll($T::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, $Name))))) {
+            $r = $e.Current.BoundingRectangle
+            if ($r.Width -le 0 -or $r.Height -le 0 -or $e.Current.IsOffscreen) { continue }
+            $x = [int]($r.Left + [Math]::Min($r.Width / 2, 40)); $y = [int]($r.Top + $r.Height / 2)
+            if ($y -le ($wr.Top + 90) -or $y -ge ($wr.Bottom - 5)) { continue }   # not the tab strip or the address bar
+            if (-not $best -or $y -gt $best[1]) { $best = @($x, $y) }
+        }
+    } catch { }
+}
+if ($best) { [IO.File]::WriteAllText($Out, "$($best[0]),$($best[1])") }
+'@)
+    }
+    Remove-Item -LiteralPath $answer -Force -ErrorAction SilentlyContinue
+    $p = Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$look`"", '-Name', "`"$Text`"", '-Out', "`"$answer`"") -WindowStyle Hidden -PassThru
+    if (-not $p.WaitForExit($Seconds * 1000)) { try { $p.Kill() } catch { }; return $null }
+    if (-not (Test-Path -LiteralPath $answer)) { return $null }
+    $xy = @((Get-Content -LiteralPath $answer -Raw).Trim() -split ',')
+    return @([int]$xy[0], [int]$xy[1])
+}
+
+function Send-Click([int]$X, [int]$Y, [switch]$Twice) {
+    [void][SyncloneDesk.Win]::SetCursorPos($X, $Y)
+    Start-Sleep -Milliseconds 250
+    foreach ($i in 1..$(if ($Twice) { 2 } else { 1 })) {
+        [SyncloneDesk.Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [SyncloneDesk.Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 120
+    }
+}
+
+# Drime's website, in Edge as tester left it signed in: walks to the file
+# through the website's own folders, opens it in the website's editor with
+# a double click, turns the last four letters into HERE and saves with
+# Ctrl+S, as a person would. (Opened by a link to the file, the editor
+# says "Editing is disabled": seen 10 Dec.) Returns when the cloud holds
+# the new text.
+function Edit-OnDrimeWebsite($D, [string]$Name, [string]$Id) {
+    $inside = @(@("$($D.cloud_folder)".Trim('/') -split '/') + @($script:Folder) | Where-Object { $_ })
+    $cloud = "$($D.remote):$($inside -join '/')/$Name"
+    # One window with one page, so the keys can only go to this page.
+    foreach ($e in @(Get-Process msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })) { try { [void]$e.CloseMainWindow() } catch { } }
+    Start-Sleep -Seconds 3
+    Start-Process msedge.exe -ArgumentList '--new-window', 'https://app.drime.cloud/drive'
+    $edge = Wait-For { @(Get-Process msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }) | Select-Object -First 1 } 40 'an Edge window'
+    Start-Sleep -Seconds 12
+    $h = $edge.MainWindowHandle
+    [void][SyncloneDesk.Win]::ShowWindow($h, 3)
+    # A key that means nothing, so that Windows lets this program bring
+    # the window forward (Alt, the usual one, opens Edge's menu).
+    [SyncloneDesk.Win]::keybd_event(0xE8, 0, 0, [UIntPtr]::Zero); [SyncloneDesk.Win]::keybd_event(0xE8, 0, 2, [UIntPtr]::Zero)
+    [void][SyncloneDesk.Win]::SetForegroundWindow($h)
+    Start-Sleep -Seconds 1
+    foreach ($step in @($inside + @($Name))) {
+        $at = $null
+        foreach ($i in 1..3) { $at = Find-OnPage $step; if ($at) { break }; Start-Sleep -Seconds 5 }
+        if (-not $at) { Save-Screen "$Id $($D.name) website, no $step"; Send-Key 'CTRL+W'; throw "INCONCLUSIVE: Drime's website did not show '$step' (signed out, or the page changed); the picture shows what it showed" }
+        Send-Click $at[0] $at[1] -Twice
+        Start-Sleep -Seconds 7
+    }
+    Save-Screen "$Id $($D.name) website editor"
+    $r = New-Object SyncloneDesk.Win+RECT
+    [void][SyncloneDesk.Win]::GetWindowRect($h, [ref]$r)
+    # A click in the middle of the page puts the keyboard in the editor.
+    Send-Click ([int](($r.Left + $r.Right) / 2)) ([int](($r.Top + $r.Bottom) / 2))
+    Start-Sleep -Milliseconds 500
+    Send-Key 'CTRL+END'
+    foreach ($i in 1..4) { Send-Key 'BACK' }
+    Send-Text 'HERE'
+    Start-Sleep -Seconds 1
+    Send-Key 'CTRL+S'
+    $saved = $false
+    try { [void](Wait-For { "$(Read-Cloud @('cat', $cloud))".Trim() -ceq 'cloud edit HERE' } 45 'x'); $saved = $true } catch { }
+    Save-Screen "$Id $($D.name) website after"
+    foreach ($b in @(Get-ErrorBoxes)) { [void][SyncloneDesk.Win]::PostMessage($b.Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+    Send-Key 'CTRL+W'
+    if (-not $saved) {
+        $inCloud = "$(Read-Cloud @('cat', $cloud))".Trim()
+        throw "INCONCLUSIVE: the website's editor did not save the edit (the cloud reads '$inCloud'); the pictures show what the website did"
+    }
+}
+
+# Both editor files read 'cloud edit here', here and in the cloud.
+function Reset-EditorFile($D, [string]$Folder, [string]$Name) {
+    $path = Join-Path $Folder $Name
+    $cloud = "$($D.remote):$(if ("$($D.cloud_folder)".Trim('/')) { "$("$($D.cloud_folder)".Trim('/'))/" })$($script:Folder)/$Name"
+    if (-not (Test-Path -LiteralPath $path) -or [IO.File]::ReadAllText($path) -cne 'cloud edit here') { [IO.File]::WriteAllText($path, 'cloud edit here') }
+    [void](Wait-For { "$(Read-Cloud @('cat', $cloud))".Trim() -ceq 'cloud edit here' } 120 "$Name to read 'cloud edit here' in the cloud")
+    Start-Sleep -Seconds 3
+    return $cloud
+}
+
+function Invoke-DrimeChecks($D) {
+    $folder = Join-Path "$($D.folder)" $script:Folder
+    $name = "$($D.name)"
+    Invoke-Check 'D9a' $name 'Drime''s website editor: a same-size edit saved there arrives, with one download and no conflict' {
+        $f = 'editor same size.txt'
+        [void](Reset-EditorFile $D $folder $f)
+        $before = @(Get-Downloads $f).Count
+        Edit-OnDrimeWebsite $D $f 'D9a'
+        [void](Ask 'sync' @{ drive_id = $D.id } 300)
+        [void](Wait-For { [IO.File]::ReadAllText((Join-Path $folder $f)) -ceq 'cloud edit HERE' } 120 "the website's edit to arrive in $f on this PC")
+        Start-Sleep -Seconds 5
+        $now = @(Get-Downloads $f).Count
+        Assert (($now - $before) -eq 1) "Recent activity has $($now - $before) new 'Downloaded' lines for $f, not one"
+        $c = @(Ask 'conflicts.list' @{} | Where-Object { "$($_ | ConvertTo-Json -Compress -Depth 4)" -like "*$f*" })
+        Assert ($c.Count -eq 0) "a conflict is listed for $f"
+        Assert (@(Get-ChildItem -LiteralPath $folder -Filter 'editor same size (conflict*').Count -eq 0) 'a conflict copy was made'
+    }
+    Invoke-Check 'D9b' $name 'Drime''s website editor against an edit waiting here: a conflict copy, and the website keeps its own text' {
+        $f = 'editor conflict.txt'
+        $cloud = Reset-EditorFile $D $folder $f
+        [void](Ask 'drive.pause' @{ drive_id = $D.id })
+        try {
+            [IO.File]::WriteAllText((Join-Path $folder $f), 'local edit here')
+            Edit-OnDrimeWebsite $D $f 'D9b'
+        } finally { [void](Ask 'drive.resume' @{ drive_id = $D.id }) }
+        [void](Ask 'sync' @{ drive_id = $D.id } 300)
+        $copy = Wait-For { @(Get-ChildItem -LiteralPath $folder -Filter 'editor conflict (conflict*') | Select-Object -First 1 } 120 'a conflict copy beside editor conflict.txt'
+        [void](Wait-For { [IO.File]::ReadAllText((Join-Path $folder $f)) -ceq 'cloud edit HERE' } 120 "$f to read the website's text")
+        Assert ([IO.File]::ReadAllText($copy.FullName) -ceq 'local edit here') "the conflict copy reads '$([IO.File]::ReadAllText($copy.FullName))', not this PC's edit"
+        Start-Sleep -Seconds 15
+        $inCloud = "$(Read-Cloud @('cat', $cloud))".Trim()
+        Assert ($inCloud -ceq 'cloud edit HERE') "the website's text was replaced: the cloud now reads '$inCloud'"
+        Assert ([int](Ask 'status' @{}).conflicts -ge 1) 'the tray counts no conflict'
+        $copies = @(Get-ChildItem -LiteralPath $folder -Filter 'editor conflict (conflict*').Count
+        Assert ($copies -eq 1) "there are $copies conflict copies, not one"
+        Remove-Item -LiteralPath $copy.FullName -Force
+        [void](Wait-For { [int](Ask 'status' @{}).conflicts -eq 0 } 120 'Conflicts to go back to 0 after the copy was deleted')
+        Start-Sleep -Seconds 20
+        Assert (@(Get-ChildItem -LiteralPath $folder -Filter 'editor conflict (conflict*').Count -eq 0) 'the deleted conflict copy came back'
+    }
+}
+
 function Invoke-MachineChecks {
     Invoke-Check 'D7' '' 'Windows Security''s protection history has nothing about Synclone' {
         $found = @()
@@ -575,7 +772,7 @@ try {
     & powershell.exe @prep | ForEach-Object { Write-Host "    $_" }
     if ($LASTEXITCODE -ne 0) { throw 'retest.ps1 -PrepareManual could not make the files these checks start from' }
 
-    foreach ($d in $mine) { Invoke-DriveChecks $d }
+    foreach ($d in $mine) { Invoke-DriveChecks $d; if ("$($d.type)" -eq 'drime') { Invoke-DrimeChecks $d } }
     Invoke-MachineChecks
 } catch {
     Add-Result '' '' 'FAIL' 0 'The desktop checks could not run' "$($_.Exception.Message)"
@@ -583,12 +780,16 @@ try {
     Close-Leftovers
     if (-not $KeepFiles) {
         try {
-            $rm = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $kit 'retest.ps1'), '-RemoveManual')
-            if ($Drives) { $rm += @('-Drives', ($Drives -join ',')) }
-            if ($WholeCloud) { $rm += '-WholeCloud' }
-            & powershell.exe @rm | ForEach-Object { Write-Host "    $_" }
+            # One drive at a time: a cloud that stopped answering must not
+            # keep the others from being cleaned (OneDrive, 10 Dec).
+            foreach ($d in @($mine)) {
+                $rm = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $kit 'retest.ps1'), '-RemoveManual', '-Drives', "$($d.name)")
+                if ($WholeCloud) { $rm += '-WholeCloud' }
+                & powershell.exe @rm | ForEach-Object { Write-Host "    $_" }
+            }
         } catch { Say "could not remove $($script:Folder): $($_.Exception.Message)" }
     }
+    Remove-Item -LiteralPath (Join-Path $script:OutDir 'look-at-page.ps1'), (Join-Path $script:OutDir 'look-at-page.txt') -Force -ErrorAction SilentlyContinue
     $out = New-Object System.Collections.ArrayList
     $s = $null; try { $s = Ask 'status' @{} } catch { }
     [void]$out.Add("Synclone desktop checks, $((Get-Date).ToString('yyyy-MM-dd HH:mm'))")
@@ -602,6 +803,7 @@ try {
     foreach ($r in $script:Results) {
         [void]$out.Add(("{0}  {1,-3} {2,-24} {3,6:0.0}s  {4}" -f $r.Status, $(if ($r.Id) { $r.Id } else { '-' }), $(if ($r.Drive) { $r.Drive } else { '(the machine)' }), $r.Seconds, $r.Title))
         if ($r.Reason) { [void]$out.Add("      $(if ($r.Status -eq 'FAIL') { 'WHY: ' } elseif ($r.Status -eq 'INCONCLUSIVE') { 'DID NOT HAPPEN: ' } else { '' })$($r.Reason)") }
+        foreach ($c in @($r.Context)) { if ($c) { [void]$out.Add("        $c") } }
     }
     [void]$out.Add('')
     [void]$out.Add("Pictures of the screen at each step are beside this file.")
