@@ -18,7 +18,8 @@
   - reads Synclone's state through the service's own interface (the one the
     tray and the windows use), and takes only actions a person can take
     from the tray: Refresh, Pause, Resume, Disconnect, connect again, the
-    Trash's Restore selected and Delete selected, marking a conflict done;
+    Trash's Restore selected and Delete selected, marking a conflict done,
+    and renaming a test drive's folder in the Synclone folder (and back);
   - lists and changes the cloud side with the rclone that Synclone ships,
     using the account's existing sign-ins, only inside that subfolder. It
     never reads, prints or copies the sign-ins themselves.
@@ -27,7 +28,10 @@
   failed check does not stop the run. Output: a folder
   C:\Users\Public\synclone-retest-<time>\ with report.txt (paste it into a
   chat) and logs.zip (logs and database copies, taken before any cleanup).
-  Exit code 0 only if every check passed.
+  Exit code 0 only if no check failed. A check that ran without a fault
+  while the thing it is about did not happen (an upload that was over
+  before the file could be renamed, Drime not moving a file's time) is
+  reported INCONCLUSIVE and counted on its own, never as passed.
 
 .PARAMETER Drives
   Names of the drives to test. Default: every connected drive whose cloud
@@ -96,6 +100,7 @@ $script:StatusLog = New-Object System.Collections.ArrayList
 $script:LastStatusAt = [datetime]::MinValue
 $script:Paused = @{}
 $script:Disconnected = @{}
+$script:Renamed = @{}
 $script:Notes = New-Object System.Collections.ArrayList
 $script:Scale = [Math]::Max(0.2, $TimeoutScale)
 $script:Only = $Only
@@ -640,6 +645,9 @@ function Invoke-Check {
         $secs = ($u.T1 - $u.T0).TotalSeconds
         if ($u.Skip) { Add-Result $rid $u.D.Name 'SKIP' 0 $name $u.Skip }
         elseif ($u.Fail) { Add-Result $rid $u.D.Name 'FAIL' $secs $name $u.Fail (Get-FailureContext $u.D $u.Mark $logFrom $(if ($u.S.Rel) { $u.S.Rel } else { $u.S.Folder })) }
+        # The check ran and nothing went wrong, but what it is about did
+        # not happen in this run: that proves nothing, and is not a PASS.
+        elseif ($u.S.Inconclusive) { Add-Result $rid $u.D.Name 'INCONCLUSIVE' $secs $name $u.S.Inconclusive }
         else { Add-Result $rid $u.D.Name 'PASS' $secs $name $u.S.Note }
     }
 }
@@ -954,13 +962,16 @@ function Invoke-Check1 {
 # 2. Renames and deletes around the first upload.
 function Invoke-Check2 {
     $t0 = Get-Date
-    $big = New-Bytes (8 * 1024 * 1024 + 33) 12
+    # Big enough that its upload takes a while to watch: against a folder
+    # on this PC (-Local) a copy is over in a moment, so it is bigger there.
+    $bigMB = if ($script:LocalMode) { 96 } else { 16 }
+    $big = New-Bytes ($bigMB * 1024 * 1024 + 33) 12
     $variants = @(
         @{ Key = 'a'; Name = 'Renamed before the first upload: one copy, final name only'; Body = (Text 'renamed before its first upload'); FinalName = 'report final.txt' }
         @{ Key = 'b'; Name = 'Deleted before the first upload: nothing in the cloud, nothing in the Trash'; Body = (Text 'deleted before its first upload'); FinalName = $null }
         @{ Key = 'c'; Name = 'Six quick renames of a new file: one copy, final name only'; Body = (Text 'renamed six times quickly'); FinalName = 'quick 6.txt' }
         @{ Key = 'd'; Name = 'Three quick renames of a synced file: one copy, final name only'; Body = (Text 'renamed three times, synced'); FinalName = 'synced 3.txt' }
-        @{ Key = 'e'; Name = 'Renamed while its upload runs (8 MB): one copy, final name only'; Body = $big; FinalName = 'movie final.bin' }
+        @{ Key = 'e'; Name = "Renamed while its upload runs ($bigMB MB): one copy, final name only"; Body = $big; FinalName = 'movie final.bin' }
         @{ Key = 'f'; Name = 'Copied, then the original deleted: one copy under the new name'; Body = (Text 'copied, the original deleted.'); FinalName = 'copy of notes.txt' }
     )
     foreach ($v in $variants) { $v.Final = @{}; if ($v.FinalName) { $v.Final[$v.FinalName] = [int64]$v.Body.Length } }
@@ -978,7 +989,7 @@ function Invoke-Check2 {
                     for ($i = 1; $i -le 6; $i++) { Start-Sleep -Milliseconds 250; Rename-RunFile $D "$f/quick $($i - 1).txt" "$f/quick $i.txt" }
                 }
                 'd' { Write-RunFile $D "$f/synced 0.txt" $V.Body }
-                'e' { Write-RunFile $D "$f/movie.bin" $V.Body; $S.Wrote = Get-Date }
+                'e' { }
                 'f' { Write-RunFile $D "$f/notes.txt" $V.Body }
             }
         },
@@ -992,16 +1003,29 @@ function Invoke-Check2 {
                     for ($i = 1; $i -le 3; $i++) { Rename-RunFile $D "$f/synced $($i - 1).txt" "$f/synced $i.txt"; Start-Sleep -Milliseconds 250 }
                 }
                 'e' {
-                    # Rename once Synclone is sending it; if that moment is
-                    # never seen (a very fast upload), rename anyway.
+                    # Written here, not with the other files: in the 8 Dec
+                    # run its upload was long over when this stage came
+                    # round, and the check passed having shown nothing.
+                    # Renamed once Synclone has been sending it for a
+                    # moment (its step runs, past the first look at the
+                    # cloud, and no "Uploaded" yet).
+                    Write-RunFile $D "$f/movie.bin" $V.Body
+                    $S.Wrote = Get-Date
                     $S.SawUpload = $false
-                    $until = $S.Wrote.AddSeconds(20 * $script:Scale)
+                    $need = if ($script:LocalMode) { 120 } else { 400 }
+                    $runningSince = $null
+                    $until = $S.Wrote.AddSeconds(60 * $script:Scale)
                     while ((Get-Date) -lt $until) {
-                        if (@(Get-RunOps $D "$f/movie.bin" @('running')).Count) { $S.SawUpload = $true; break }
                         if (@(Get-Act $D "$f/movie.bin" 'upload' $S.Mark).Count) { break }
-                        Start-Sleep -Milliseconds 100
+                        if (@(Get-RunOps $D "$f/movie.bin" @('running')).Count) {
+                            if (-not $runningSince) { $runningSince = Get-Date }
+                            if (((Get-Date) - $runningSince).TotalMilliseconds -ge $need) { $S.SawUpload = $true; break }
+                        } else { $runningSince = $null }
+                        Start-Sleep -Milliseconds 20
                     }
                     Rename-RunFile $D "$f/movie.bin" "$f/movie final.bin"
+                    # Still not uploaded right after the rename: it was renamed mid-upload.
+                    if ($S.SawUpload -and @(Get-Act $D "$f/movie.bin" 'upload' $S.Mark).Count) { $S.SawUpload = $false }
                 }
                 'f' {
                     Wait-Uploaded $D "$f/notes.txt" $V.Body.Length $S.Mark
@@ -1043,7 +1067,11 @@ function Invoke-Check2 {
             Assert ($errs.Count -eq 0) "Recent activity has an error: $((@($errs | ForEach-Object { $_.line })) -join ' / ')"
             foreach ($k in $V.Final.Keys) { Wait-Icon $D "$f/$k" @(2, 3) 'at the end' }
             $up = @(Get-Act $D $f 'upload' $S.Mark -Under).Count
-            $S.Note = "uploads: $up" + $(if ($V.Key -eq 'e') { "; the upload was $(if ($S.SawUpload) { 'running' } else { 'not seen running' }) at the rename" } else { '' })
+            $S.Note = "uploads: $up"
+            if ($V.Key -eq 'e') {
+                if ($S.SawUpload) { $S.Note += '; renamed while its upload was running: yes' }
+                else { $S.Inconclusive = "renamed while its upload was running: NO. The upload was over, or had not started, when the file was renamed, so this run does not show what a rename during an upload does. (The rest held: one copy under the final name, uploads: $up.)" }
+            }
         }
     )
     if (-not (Test-Wanted '2')) { return }
@@ -1238,7 +1266,12 @@ function Complete-Check6 {
             $now = [IO.File]::GetLastWriteTimeUtc((Get-LocalPath $d 'c6/picture renamed.bin'))
             Assert ($now -eq $c.Modified) "its Modified time changed from $($c.Modified.ToString('o')) to $($now.ToString('o'))"
             Wait-Icon $d 'c6/picture renamed.bin' @(2, 3) 'at the end'
-            Add-Result '6a' $d.Name 'PASS' ((Get-Date) - $c.T0).TotalSeconds $title "$([int]((Get-Date) - $c.RenamedAt).TotalSeconds) s after the rename: no download, nothing read back; Drime moved its time $asked time(s) and was asked for its content's name instead"
+            $after = [int]((Get-Date) - $c.RenamedAt).TotalSeconds
+            if ($asked -gt 0) {
+                Add-Result '6a' $d.Name 'PASS' ((Get-Date) - $c.T0).TotalSeconds $title "Drime moved the file's time by itself: yes, $asked time(s) in the $after s after the rename. No download, nothing read back; Drime was asked for its content's name instead"
+            } else {
+                Add-Result '6a' $d.Name 'INCONCLUSIVE' ((Get-Date) - $c.T0).TotalSeconds $title "Drime moved the file's time by itself: NO, not once in the $after s after the rename, so this run does not show what Synclone does when it happens. (The rest held: no download, nothing read back, Modified unchanged.) A longer -DrimeWaitMinutes may catch it."
+            }
         } catch {
             Add-Result '6a' $d.Name 'FAIL' ((Get-Date) - $c.T0).TotalSeconds $title "$($_.Exception.Message)" (Get-FailureContext $d $c.Mark $c.LogFrom 'c6')
         }
@@ -1426,6 +1459,60 @@ function Invoke-Check8 {
             $S.Note = 'no uploads, downloads or conflicts on the whole drive'
         }
     )
+    # Renaming a drive: its folder in the Synclone folder is renamed, as in
+    # Explorer. The drive takes the folder's name (D-022); the cloud is not
+    # touched. Renamed back before the check ends.
+    Invoke-Check -Id '8d' -Title 'The drive''s folder renamed: the drive takes the new name, nothing uploaded, downloaded or lost; and back' -Stages @(
+        {
+            param($D, $S, $V)
+            $S.Folder = 'c8p'
+            $S.Rel = 'c8p/held back.txt'
+            Assert (Test-RunFile $D $S.Rel) "the file this check uses ($($S.Rel)) is not there"
+            Wait-Until { @(Get-RunOps $D '').Count -eq 0 } -TimeoutSec 120 -What 'the drive to be idle before its folder is renamed' -Detail { Show-Stuck $D '' }
+            $S.Before = Get-Sha (Read-RunFile $D $S.Rel)
+            $S.Mark2 = Get-ActivityMark
+            $S.OldName = $D.Name
+            $S.NewName = "$($D.Name) renamed"
+            $S.NewFolder = Join-Path (Split-Path $D.Folder -Parent) $S.NewName
+            Assert (-not (Test-Path -LiteralPath $S.NewFolder)) "$($S.NewFolder) exists already"
+            $script:Renamed[$D.Id] = @{ From = $S.NewFolder; Back = (Split-Path $D.Folder -Leaf) }
+            Rename-Item -LiteralPath $D.Folder -NewName $S.NewName
+        },
+        {
+            param($D, $S, $V)
+            Wait-Until { $n = Get-DriveNow $D; "$($n.name)" -eq $S.NewName -and "$($n.folder)".TrimEnd('\') -eq $S.NewFolder } -TimeoutSec 60 -What "the drive to be named '$($S.NewName)' with the folder $($S.NewFolder)" -Detail { $n = Get-DriveNow $D; "now: name '$($n.name)', folder $($n.folder), $($n.state)" }
+            $n = Get-DriveNow $D
+            Assert ("$($n.state)" -eq 'connected') "the drive is $($n.state) after its folder was renamed"
+            Assert ("$($n.cloud_folder)".Trim('/') -eq $D.CloudFolder) "its cloud folder changed from '$($D.CloudFolder)' to '$($n.cloud_folder)'"
+            $moved = Join-Path (Join-Path $S.NewFolder $script:RunName) 'c8p\held back.txt'
+            Assert (Test-Path -LiteralPath $moved) "the file is not in the renamed folder ($moved)"
+            Assert ((Get-Sha ([IO.File]::ReadAllBytes($moved))) -eq $S.Before) 'the file changed when the drive folder was renamed'
+            Assert ((Get-CloudFiles $D 'c8p').ContainsKey('held back.txt')) "the cloud copy is gone: $(Show-Cloud $D 'c8p')"
+            $S.RenamedAt = Get-Date
+        },
+        {
+            param($D, $S, $V)
+            Wait-Quiet $S.RenamedAt 10
+            Rename-Item -LiteralPath $S.NewFolder -NewName $script:Renamed[$D.Id].Back
+            Wait-Until { $n = Get-DriveNow $D; "$($n.name)" -eq $S.OldName -and "$($n.folder)".TrimEnd('\') -eq $D.Folder.TrimEnd('\') } -TimeoutSec 60 -What "the drive to be named '$($S.OldName)' again" -Detail { $n = Get-DriveNow $D; "now: name '$($n.name)', folder $($n.folder), $($n.state)" }
+            $script:Renamed.Remove($D.Id)
+            $S.BackAt = Get-Date
+        },
+        {
+            param($D, $S, $V)
+            Wait-Until { @(Get-RunOps $D '').Count -eq 0 } -TimeoutSec 120 -What 'the drive to be idle after the renames' -Detail { Show-Stuck $D '' }
+            Wait-Quiet $S.BackAt 12
+            $n = Get-DriveNow $D
+            Assert ("$($n.state)" -eq 'connected') "the drive is $($n.state) after its folder was renamed back"
+            $moved = @(Get-Act $D '' @('upload', 'download', 'conflict') $S.Mark2 -WholeDrive)
+            Assert ($moved.Count -eq 0) "after the renames: $((@($moved | Select-Object -First 4 | ForEach-Object { $_.line })) -join ' / ')"
+            Assert ((Get-Sha (Read-RunFile $D $S.Rel)) -eq $S.Before) 'the file changed over the renames'
+            Assert ((Get-CloudFiles $D 'c8p').ContainsKey('held back.txt')) "the cloud copy is gone: $(Show-Cloud $D 'c8p')"
+            Assert (@(Get-OwnTrash $D '').Count -eq 0) 'something of the run went to the Trash over the renames'
+            Wait-Icon $D $S.Rel @(2, 3) 'after the renames'
+            $S.Note = "named '$($S.NewName)' and back; no uploads, downloads or conflicts on the whole drive"
+        }
+    )
 }
 
 # ---------------------------------------------------------------------
@@ -1483,10 +1570,42 @@ function Clear-OwnRecycleBin {
 
 function Restore-Drives {
     foreach ($d in $script:AllDrives) {
+        # A drive folder check 8d renamed and could not rename back.
+        try {
+            $r = $script:Renamed[$d.Id]
+            if ($r) {
+                if ((Test-Path -LiteralPath $r.From) -and -not (Test-Path -LiteralPath $d.Folder)) {
+                    Rename-Item -LiteralPath $r.From -NewName $r.Back
+                    Wait-Until { "$((Get-DriveNow $d).name)" -eq $d.Name } -TimeoutSec 60 -What 'the drive to have its own name again'
+                }
+                $script:Renamed.Remove($d.Id)
+            }
+        } catch { [void]$script:Notes.Add("$($d.Name): its folder may still be named '$(Split-Path $r.From -Leaf)'; rename it back to '$($r.Back)' in the Synclone folder: $($_.Exception.Message)") }
         try { if ($script:Paused[$d.Id]) { Resume-Drive $d } } catch { [void]$script:Notes.Add("$($d.Name) may still be paused: $($_.Exception.Message)") }
         try {
             if ($script:Disconnected[$d.Id]) { [void](Invoke-Rpc 'drive.connect' @{ drive_id = $d.Id } 300); $script:Disconnected.Remove($d.Id) }
         } catch { [void]$script:Notes.Add("$($d.Name) may still be disconnected (connect it again from the tray): $($_.Exception.Message)") }
+    }
+}
+
+# Whether the run's folder is on this PC. (Asked of .NET as well: Windows
+# PowerShell 5.1 does not see every path longer than 260 characters.)
+function Test-RunLocalThere($D) {
+    return (Test-Path -LiteralPath $D.RunLocal) -or [IO.Directory]::Exists('\\?\' + $D.RunLocal)
+}
+
+# Remove the run's folder here. Paths longer than 260 characters, which
+# Remove-Item in Windows PowerShell 5.1 leaves behind (as in the 8 Dec
+# run), go with cmd's rd on the long form of the path.
+function Remove-RunLocal($D) {
+    if (-not (Test-RunLocalThere $D)) { return }
+    if (-not (Test-InRunLocal $D.RunLocal)) { throw 'not a run folder' }
+    for ($i = 0; $i -lt 5 -and (Test-RunLocalThere $D); $i++) {
+        Remove-Item -LiteralPath $D.RunLocal -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-RunLocalThere $D) {
+            [void](Start-Tool (Join-Path $env:SystemRoot 'System32\cmd.exe') @('/d', '/c', 'rd', '/s', '/q', ('\\?\' + $D.RunLocal)) 120)
+        }
+        if (Test-RunLocalThere $D) { Start-Sleep -Milliseconds 800 }
     }
 }
 
@@ -1502,13 +1621,7 @@ function Invoke-Cleanup {
             # the Conflicts window's button does.
             foreach ($c in @(Get-OwnConflicts $d '')) { [void](Invoke-Rpc 'conflicts.resolve' @{ id = [int64]$c.id }) }
             Wait-Until { @(Get-RunOps $d '').Count -eq 0 } -TimeoutSec 120 -What 'the drive to be idle before cleaning up' -Detail { Show-Stuck $d '' }
-            if (Test-Path -LiteralPath $d.RunLocal) {
-                if (-not (Test-InRunLocal $d.RunLocal)) { throw 'not a run folder' }
-                for ($i = 0; $i -lt 5 -and (Test-Path -LiteralPath $d.RunLocal); $i++) {
-                    Remove-Item -LiteralPath $d.RunLocal -Recurse -Force -ErrorAction SilentlyContinue
-                    if (Test-Path -LiteralPath $d.RunLocal) { Start-Sleep -Milliseconds 800 }
-                }
-            }
+            Remove-RunLocal $d
             # The deletes arrive in Synclone's Trash; "Delete selected from
             # the cloud" on exactly those entries, until none come any more.
             $quietSince = Get-Date
@@ -1533,17 +1646,21 @@ function Invoke-Cleanup {
                 Invoke-Refresh $d
             }
             Wait-Until { @(Get-RunOps $d '').Count -eq 0 } -TimeoutSec 120 -What 'the drive to be idle after cleaning up' -Detail { Show-Stuck $d '' }
-            if (Test-Path -LiteralPath $d.RunLocal) {
-                Remove-Item -LiteralPath $d.RunLocal -Recurse -Force -ErrorAction SilentlyContinue
-                if (Test-Path -LiteralPath $d.RunLocal) { $left += "the folder $($d.RunLocal) is still on this PC" }
-            }
+        } catch { $left += "$($_.Exception.Message)" }
+        # Looked at whatever happened above (in the 8 Dec run a step before
+        # this failed, the folder stayed on both sides and the report did
+        # not say so): the run's folder must be gone here and in the cloud.
+        try { Remove-RunLocal $d } catch { $left += "$($_.Exception.Message)" }
+        try {
+            if (Test-RunLocalThere $d) { $left += "NOT CLEANED UP: the folder $($d.RunLocal) is still on this PC" }
             $probe = Invoke-Rclone @('lsjson', '--max-depth', '1', (Get-CloudPath $d '')) 120
-            if ($probe.Code -eq 0) { $left += "the folder $($script:RunName) is still in the cloud folder of $($d.Name)" }
+            if ($probe.Code -eq 0) { $left += "NOT CLEANED UP: the folder $($script:RunName) is still in the cloud folder of $($d.Name)" }
+            elseif ($probe.Code -ne 3) { $left += "could not ask the cloud whether $($script:RunName) is gone from $($d.Name): $(Get-LastLine $probe.Err)" }
             $own = @(Get-OwnTrash $d '')
             if ($own.Count) { $left += "$($own.Count) of this run's items are still in Synclone's Trash (delete or restore them there): $((@($own | Select-Object -First 3 | ForEach-Object { $_.path })) -join ', ')" }
         } catch { $left += "$($_.Exception.Message)" }
         if ($left.Count) { Add-Result '9a' $d.Name 'FAIL' ((Get-Date) - $t).TotalSeconds $title ($left -join '; ') }
-        else { Add-Result '9a' $d.Name 'PASS' ((Get-Date) - $t).TotalSeconds $title 'deleted items are in the service''s own trash, where it has one' }
+        else { Add-Result '9a' $d.Name 'PASS' ((Get-Date) - $t).TotalSeconds $title 'looked: not on this PC, not in the cloud folder, not in Synclone''s Trash (deleted items are in the service''s own trash, where it has one)' }
     }
     $n = Clear-OwnRecycleBin
     if ($n) { [void]$script:Notes.Add("Removed $n of this run's files from the Windows Recycle Bin (files Synclone put there when they were deleted in the cloud).") }
@@ -1647,6 +1764,7 @@ function Write-Report {
     $pass = @($script:Results | Where-Object { $_.Status -eq 'PASS' }).Count
     $fail = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
     $skip = @($script:Results | Where-Object { $_.Status -eq 'SKIP' }).Count
+    $inc = @($script:Results | Where-Object { $_.Status -eq 'INCONCLUSIVE' }).Count
     $took = (Get-Date) - $script:Started
     $out = New-Object System.Collections.ArrayList
     [void]$out.Add("Synclone retest report (kit $($script:KitVersion))")
@@ -1659,11 +1777,12 @@ function Write-Report {
     if ($script:Only) { $opts += "only checks $($script:Only -join ', ')" }
     if ($opts.Count) { [void]$out.Add("Options: $($opts -join '; ')") }
     [void]$out.Add('')
-    [void]$out.Add("RESULT: $(if ($fail) { 'FAILED' } else { 'PASSED' }): $pass passed, $fail failed, $skip skipped")
+    [void]$out.Add("RESULT: $(if ($fail) { 'FAILED' } elseif ($inc) { 'PASSED, WITH CHECKS THAT SHOWED NOTHING' } else { 'PASSED' }): $pass passed, $fail failed, $inc inconclusive, $skip skipped")
+    if ($inc) { [void]$out.Add('INCONCLUSIVE: the check ran without a fault, but what it is about did not happen in this run, so it shows nothing either way. Not counted as passed.') }
     [void]$out.Add('')
     foreach ($r in $script:Results) {
         [void]$out.Add(("{0}  {1,-3} {2,-24} {3,6:0.0}s  {4}" -f $r.Status, $r.Id, $r.Drive, $r.Seconds, $r.Title))
-        if ($r.Reason) { [void]$out.Add("      $(if ($r.Status -eq 'FAIL') { 'WHY: ' } else { '' })$($r.Reason)") }
+        if ($r.Reason) { [void]$out.Add("      $(if ($r.Status -eq 'FAIL') { 'WHY: ' } elseif ($r.Status -eq 'INCONCLUSIVE') { 'DID NOT HAPPEN: ' } else { '' })$($r.Reason)") }
         foreach ($c in @($r.Context)) { if ($c) { [void]$out.Add("        $c") } }
     }
     if ($script:Notes.Count) {

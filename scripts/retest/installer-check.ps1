@@ -37,6 +37,14 @@
   Writes report.txt under C:\Users\Public\synclone-installer-check-<time>\.
   Exit code 0 only if every check passed.
 
+.PARAMETER Setup
+  The installer to check (Synclone-<version>-windows-x64-setup.exe). Left
+  out, the newest such file in C:\Users\Public\Downloads is used, then the
+  newest in C:\Users\Public, then in this account's Downloads folder; if there is none, the script
+  says what it needs and ends with exit code 2. It never asks.
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File .\installer-check.ps1
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\installer-check.ps1 -Setup "$env:USERPROFILE\Downloads\Synclone-0.1.0-alpha.1-windows-x64-setup.exe"
 .EXAMPLE
@@ -44,7 +52,10 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [string]$Setup,
+    # The installer to check. Default: the newest
+    # Synclone-*-windows-x64-setup.exe in C:\Users\Public\Downloads, then in
+    # C:\Users\Public, then in this account's Downloads folder.
+    [string]$Setup,
     # Also uninstall (settings kept) and install again.
     [switch]$AlsoUninstall,
     # Where the report folder is made (default: C:\Users\Public).
@@ -54,6 +65,36 @@ param(
     [switch]$AllowUnsigned
 )
 $ErrorActionPreference = 'Stop'
+
+# No -Setup: look where the installer is usually put, or say what is needed
+# and stop. (Never a prompt: run with no arguments, the script used to stop
+# at "Setup:" and wait.)
+if (-not $Setup) {
+    $places = @((Join-Path $env:PUBLIC 'Downloads'), $env:PUBLIC, (Join-Path $env:USERPROFILE 'Downloads'))
+    $found = @()
+    foreach ($p in $places) {
+        if (Test-Path -LiteralPath $p) {
+            $found = @(Get-ChildItem -LiteralPath $p -Filter 'Synclone-*-windows-x64-setup.exe' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+            if ($found.Count) { break }
+        }
+    }
+    if (-not $found.Count) {
+        Write-Host 'installer-check.ps1 needs the installer to check, and found none.'
+        Write-Host "Looked for Synclone-*-windows-x64-setup.exe in: $($places -join ', ')"
+        Write-Host 'Either put the installer there, or name it:'
+        Write-Host '  powershell -ExecutionPolicy Bypass -File .\installer-check.ps1 -Setup <path to Synclone-...-setup.exe>'
+        Write-Host 'Add -AlsoUninstall to also uninstall (settings kept) and install again.'
+        exit 2
+    }
+    $Setup = $found[0].FullName
+    Write-Host "Installer: $Setup"
+    if ($found.Count -gt 1) { Write-Host "  (the newest of $($found.Count) found there; name another with -Setup)" }
+}
+if (-not (Test-Path -LiteralPath $Setup -PathType Leaf)) {
+    Write-Host "The installer was not found: $Setup"
+    Write-Host 'Name it with -Setup <path to Synclone-...-setup.exe>.'
+    exit 2
+}
 
 $gui = Join-Path $PSScriptRoot 'installer-gui.ps1'
 if (-not (Test-Path -LiteralPath $gui)) { $gui = Join-Path (Split-Path $PSScriptRoot -Parent) 'installer-gui.ps1' }
