@@ -1471,6 +1471,8 @@ function Invoke-Check8 {
             Wait-Until { @(Get-RunOps $D '').Count -eq 0 } -TimeoutSec 120 -What 'the drive to be idle before its folder is renamed' -Detail { Show-Stuck $D '' }
             $S.Before = Get-Sha (Read-RunFile $D $S.Rel)
             $S.Mark2 = Get-ActivityMark
+            # What earlier checks left in the Trash is not this check's.
+            $S.TrashBefore = @(Get-OwnTrash $D '' | ForEach-Object { [int64]$_.id })
             $S.OldName = $D.Name
             $S.NewName = "$($D.Name) renamed"
             $S.NewFolder = Join-Path (Split-Path $D.Folder -Parent) $S.NewName
@@ -1508,7 +1510,8 @@ function Invoke-Check8 {
             Assert ($moved.Count -eq 0) "after the renames: $((@($moved | Select-Object -First 4 | ForEach-Object { $_.line })) -join ' / ')"
             Assert ((Get-Sha (Read-RunFile $D $S.Rel)) -eq $S.Before) 'the file changed over the renames'
             Assert ((Get-CloudFiles $D 'c8p').ContainsKey('held back.txt')) "the cloud copy is gone: $(Show-Cloud $D 'c8p')"
-            Assert (@(Get-OwnTrash $D '').Count -eq 0) 'something of the run went to the Trash over the renames'
+            $new = @(Get-OwnTrash $D '' | Where-Object { $S.TrashBefore -notcontains [int64]$_.id })
+            Assert ($new.Count -eq 0) "went to the Trash over the renames: $((@($new | Select-Object -First 4 | ForEach-Object { $_.path })) -join ', ')"
             Wait-Icon $D $S.Rel @(2, 3) 'after the renames'
             $S.Note = "named '$($S.NewName)' and back; no uploads, downloads or conflicts on the whole drive"
         }
