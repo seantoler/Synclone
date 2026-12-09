@@ -187,7 +187,7 @@ Nothing in `docs/PROVIDERS.md` beyond OneDrive and Drime has been in front of a 
 
 For each: paste the kit's report. No tokens or passwords are needed by the agent.
 
-## 7. Let the agent reach the Hyper-V test machine (10 Dec)
+## 7. Let the agent reach the Hyper-V test machine (10 Dec): done
 
 The agent's session cannot run any Hyper-V command (`Get-VM`: "You do not have the required permission to complete this task"). Your account is listed in the group Hyper-V Administrators, but the session was started under a sign-in from before you were added, and Windows only applies a new group at sign-in.
 
