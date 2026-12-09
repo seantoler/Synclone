@@ -830,6 +830,120 @@ async fn opened_entries_stay_open_and_long_lines_wrap() {
     c.close().await.unwrap();
 }
 
+/// D1 of the 8 Dec retest: with two items ("Could not sync ..." and "1 file
+/// changed in two places") What needs attention cut off its Close button
+/// at the bottom of the window. The buttons stay in reach wherever the
+/// list is scrolled to, and every item can still be read in full. Run
+/// alone: `cargo test -p synclone-app --test webdriver attention_buttons -- --test-threads 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attention_buttons_stay_in_reach_with_two_items() {
+    if !enabled() || std::env::var("SYNCLONE_WEBDRIVER_ATTENTION").as_deref() != Ok("1") {
+        return;
+    }
+    let d = daemon().await;
+    std::fs::write(d.cloud().join("notes.txt"), b"v1").unwrap();
+    let added = d
+        .client
+        .add_drive(
+            json!({"type": "alias", "name": "OneDrive_synclone-test", "params": {"remote": d.cloud().display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let id = added["id"].as_i64().unwrap();
+    d.client.ui_call("sync", json!({})).await.unwrap();
+    let db = &d.daemon.engine.db;
+    let rel = |p: &str| synclone_core::RelPath::new(p).unwrap();
+    // The two items of the retest: a step that failed for good, on a path
+    // as long as the kit's, and one conflict.
+    let stuck = format!(
+        "_retest-20261208-184929/c4/both changed{}.txt",
+        " (conflict - SYNCLONE-VM 2026-12-08 18.54)".repeat(5)
+    );
+    let op = db
+        .enqueue_op("reconcile", id, &rel(&stuck), &json!({}), i64::MAX)
+        .unwrap();
+    db.fail_op(
+        op,
+        "operations/stat failed (500): couldn't list files: itemNotFound: The resource could not be found.",
+    )
+    .unwrap();
+    // (Its file is on this computer, so the item does not clear itself.)
+    let drive = d.daemon.engine.drive(id).unwrap();
+    let folder = d.daemon.folder(&drive);
+    let stuck_here = folder.join(stuck.replace('/', std::path::MAIN_SEPARATOR_STR));
+    std::fs::create_dir_all(stuck_here.parent().unwrap()).unwrap();
+    std::fs::write(&stuck_here, b"x").unwrap();
+    std::fs::write(folder.join("report.txt"), b"mine").unwrap();
+    std::fs::write(folder.join("report (conflict - PC 2026-12-08 18.54).txt"), b"mine").unwrap();
+    std::fs::write(folder.join("held.txt"), b"x").unwrap();
+    let held = db
+        .enqueue_op("reconcile", id, &rel("held.txt"), &json!({}), i64::MAX)
+        .unwrap();
+    db.fail_op(held, "operations/copyfile failed (500): something").unwrap();
+    db.insert_conflict(
+        id,
+        &rel("report.txt"),
+        &rel("report (conflict - PC 2026-12-08 18.54).txt"),
+    )
+    .unwrap();
+    let items = d.client.ui_call("attention", json!({})).await.unwrap();
+    let kinds: Vec<&str> = items["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"failed") && kinds.contains(&"conflicts"), "{items}");
+
+    let driver = start_driver(&d);
+    let c = session(&driver, "attention").await;
+    wait_visible(&c, "section[data-kind='conflicts']", 20).await;
+    shot(&c, "attention-two-items").await;
+    // Close is wholly inside the window, and it is what a click there hits.
+    let in_reach = "const b = document.getElementById(arguments[0]); const r = b.getBoundingClientRect(); \
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); \
+        return r.top >= 0 && r.bottom <= window.innerHeight && r.left >= 0 && r.right <= window.innerWidth && hit === b;";
+    let overflows = "return document.documentElement.scrollHeight > window.innerHeight;";
+    assert_eq!(
+        c.execute(overflows, vec![]).await.unwrap(),
+        json!(true),
+        "the test needs more items than fit the window"
+    );
+    for (where_, scroll) in [
+        ("at the top", "window.scrollTo(0, 0)"),
+        (
+            "half-way",
+            "window.scrollTo(0, document.documentElement.scrollHeight / 2)",
+        ),
+        (
+            "at the bottom",
+            "window.scrollTo(0, document.documentElement.scrollHeight)",
+        ),
+    ] {
+        c.execute(scroll, vec![]).await.unwrap();
+        for button in ["close", "retry-all"] {
+            assert_eq!(
+                c.execute(in_reach, vec![json!(button)]).await.unwrap(),
+                json!(true),
+                "the {button} button is out of reach with the list {where_}"
+            );
+        }
+    }
+    // Scrolled to the end, the last item's own button is above the bar of
+    // buttons, not under it.
+    let last_clear = "const bs = document.querySelectorAll('#items section button'); const b = bs[bs.length - 1]; \
+        const r = b.getBoundingClientRect(); \
+        return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === b;";
+    assert_eq!(
+        c.execute(last_clear, vec![]).await.unwrap(),
+        json!(true),
+        "the last item's button is covered"
+    );
+    shot(&c, "attention-two-items-end").await;
+    c.close().await.unwrap();
+}
+
 /// T2 and T3 of the 7 Dec retest, in the Trash window itself. T3: after
 /// restoring one of three items while the delete question was open, it
 /// still said "Delete 3 items (4.7 MB) from the cloud?", and the question

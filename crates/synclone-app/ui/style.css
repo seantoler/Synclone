@@ -60,6 +60,11 @@ label { display: block; margin: 12px 0 4px; font-weight: 600; }
 .hint { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
 .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 20px; }
 .actions .left { margin-right: auto; }
+/* A window's own buttons stay at its bottom edge when the list above them
+   is longer than the window (D1 of the 8 Dec retest: Close was cut off).
+   The list scrolls behind them. Where everything fits, they sit exactly
+   where they did: the same 20px above and below, the same left and right. */
+.actions.pinned { position: sticky; bottom: 0; background: var(--bg); margin: 8px -24px -20px; padding: 12px 24px 20px; }
 .error { color: var(--danger); margin-top: 12px; white-space: pre-wrap; }
 .ok { color: var(--ok); }
 a { color: var(--accent); cursor: pointer; }
