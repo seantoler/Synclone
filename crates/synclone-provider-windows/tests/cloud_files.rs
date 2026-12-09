@@ -377,10 +377,32 @@ async fn deleting_the_drive_folder_disconnects_without_touching_the_cloud() {
     ));
     // If the delete itself failed, say so (CI once timed out below).
     assert!(!h.local("").exists(), "the folder was not deleted: {out}");
-    wait_for("drive disconnected", 20, || {
-        h.eng.drive(h.d.id).unwrap().state == DriveState::Disconnected
-    })
-    .await;
+    // The same 20 s wait as `wait_for`, saying what Synclone knew if it
+    // runs out. It has in CI, three times by 8 Dec, never here; the cause
+    // is not known (D-051), and the message alone gave nothing to go by.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while h.eng.drive(h.d.id).unwrap().state != DriveState::Disconnected {
+        if std::time::Instant::now() > until {
+            panic!(
+                "timed out waiting for: drive disconnected
+the drive: {:?}
+its folder exists: {}
+steps: {:#?}
+Recent activity: {:#?}",
+                h.eng.drive(h.d.id).unwrap(),
+                h.local("").exists(),
+                h.eng.db.ops(None).unwrap(),
+                h.eng
+                    .db
+                    .activity(20)
+                    .unwrap()
+                    .into_iter()
+                    .map(|a| a.message)
+                    .collect::<Vec<_>>()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     assert!(h.eng.trash_list().unwrap().is_empty());
     assert_eq!(h.cloud_snapshot(), before, "the cloud is untouched");
