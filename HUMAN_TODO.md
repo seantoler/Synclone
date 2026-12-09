@@ -186,3 +186,13 @@ Nothing in `docs/PROVIDERS.md` beyond OneDrive and Drime has been in front of a 
 5. Look once at a drive's **Details...** window in the installed app: the new line "How changes are told" should read well and not be cut off. The agent has not seen it in the running app.
 
 For each: paste the kit's report. No tokens or passwords are needed by the agent.
+
+## 7. Let the agent reach the Hyper-V test machine (10 Dec)
+
+The agent's session cannot run any Hyper-V command (`Get-VM`: "You do not have the required permission to complete this task"). Your account is listed in the group Hyper-V Administrators, but the session was started under a sign-in from before you were added, and Windows only applies a new group at sign-in.
+
+1. Sign out of Windows and sign in again (or restart the PC).
+2. Check, in a new PowerShell window, not as administrator: `whoami /groups | findstr /i hyper` prints a line with "Hyper-V Administrators", and `Get-VM Synclone-Test` shows the machine.
+3. Start Claude Code again in the repository and say that the machine can be reached.
+
+Later, once the agent has the OneDrive fix built and running in the machine, it will stop once more and ask you to sign in to the throwaway Microsoft account in the browser inside the machine (D-052). Nothing else is needed from you for that part.

@@ -1,8 +1,30 @@
 # Progress
 
-_Last updated: 2026-12-09 (Windows 11 PC session; the 8 Dec retest in a virtual machine, D-051)._
+_Last updated: 2026-12-10 (Windows 11 PC session; OneDrive on a new personal account, D-052; the test-machine runner not started)._
 
-## Current work: what the 8 Dec retest found (D-051), branch `dec8-vm-retest-fixes`
+## Current work: two pieces asked for on 10 Dec, each its own pull request
+
+The owner wants the agent to run the retests itself in the Hyper-V machine "Synclone-Test". Part 1: OneDrive will not connect on a new personal Microsoft account (possible release blocker). Part 2: a runner that drives the test machine.
+
+**Blocked, needs the owner (HUMAN_TODO 7):** every Hyper-V command is refused in the agent's session ("You do not have the required permission"). The account is in Hyper-V Administrators, but the session's sign-in is older than the membership; Windows applies it at the next sign-in. Until then: no logs from the machine, no check of Part 1 there, and nothing of Part 2 that touches the machine.
+
+### Part 1, branch `onedrive-personal-drive` (D-052)
+
+- [x] **O1** Cause found by reading rclone 1.76.0: Synclone answers rclone's "which drive" question with rclone's default, the first drive of Microsoft's list, and stopped at the error. Fixed: the first drive that can be read is connected. Failing test first, against a stand-in that returns such a list.
+- [x] **O2** A failed sign-in is one plain paragraph; the technical text is under "Details".
+- [x] **O3** Test added for the Personal Vault on a whole drive; it passed without a change (D-052 says what that does and does not show).
+- [ ] Confirm in the test machine that OneDrive connects (needs the machine, and the owner signing in to OneDrive once inside it).
+- [ ] Read the machine's logs for the account's actual list of drives.
+
+### Part 2, not started
+
+- [ ] The runner (restore a snapshot, tester's interactive desktop, copy in an installer and the kit, install, connect, run, copy the report out, one-screen summary).
+- [ ] The kit against a whole cloud for accounts marked as throwaway.
+- [ ] The manual page's steps as scripted checks; a browser automation tool for website-only steps.
+- [ ] The three tests PR #24 left out (a new file in a deleted folder; the real Recycle Bin; cloud-only entries).
+- [ ] How to refresh the snapshots.
+
+## Earlier: what the 8 Dec retest found (D-051), merged as pull request #24
 
 Build #56 (91c3f6a) was retested on 8 Dec in a Hyper-V machine, the kit's first run against real clouds: 41 passed, 4 failed, 1 skipped; all passed on Drime; the installer check 6 of 6; the manual page passed on both drives. Evidence in `target\retest-vm-2026-12-08` (not in the repository). Causes, fixes and what is not known are in D-051.
 
