@@ -56,11 +56,11 @@ impl Engine {
             hash_types: d.hash_type.iter().cloned().collect(),
             ..Default::default()
         };
-        let found = self
-            .cloud(d)
-            .stat(p, &opts)
-            .await?
-            .map(|e| remote_meta(&e, d.hash_type.as_deref()));
+        let found = match self.cloud(d).stat(p, &opts).await {
+            Ok(found) => found.map(|e| remote_meta(&e, d.hash_type.as_deref())),
+            Err(e) if self.folder_is_gone(d, p, &e).await => None,
+            Err(e) => return Err(e.into()),
+        };
         // Nothing there, on a drive showing one folder: make sure the folder
         // itself still exists before anything reads this as a delete (rule
         // 6 would remove the local copy) or uploads into a folder the user
@@ -73,6 +73,38 @@ impl Engine {
             );
         }
         Ok(found)
+    }
+
+    /// Whether a failed question about `p` is explained by a folder above
+    /// it no longer existing. OneDrive answers a question about a path in
+    /// a deleted folder with an error, not with "not there" (HTTP 500,
+    /// "couldn't list files: itemNotFound"; the 8 Dec retest, D-051): the
+    /// step failed fifty times and rule 6 never ran. The wording is not
+    /// trusted: the folders above are asked about, nearest first, and only
+    /// a plain "not there" for one of them makes `p` gone. Errors that say
+    /// nothing about the file (no network, slow down, signed out) are
+    /// never read this way.
+    async fn folder_is_gone(&self, d: &Drive, p: &RelPath, e: &super::cloud::CloudError) -> bool {
+        if e.kind() != Some(synclone_rclone::ErrorKind::Other) {
+            return false;
+        }
+        let mut above = p.parent();
+        while let Some(a) = above {
+            if a.is_root() {
+                break;
+            }
+            match self.cloud(d).stat(&a, &ListOpts::default()).await {
+                Ok(None) => {
+                    tracing::info!("{p}: the cloud answered with an error ({e}); its folder {a} is gone, so it is too");
+                    return true;
+                }
+                // A file where the folder was: nothing can be inside it.
+                Ok(Some(found)) => return !found.is_dir,
+                Err(e2) if e2.kind() == Some(synclone_rclone::ErrorKind::Other) => above = a.parent(),
+                Err(_) => return false,
+            }
+        }
+        false
     }
 
     pub(crate) fn pinned(&self, d: DriveId, p: &RelPath) -> Result<bool> {
@@ -197,9 +229,10 @@ impl Engine {
         for mut i in subtree {
             i.remote = None;
             self.db.upsert_item(&i)?;
-            if !i.is_dir || i.path == item.path {
-                self.enqueue_reconcile(d.id, &i.path, 0)?;
-            }
+            // Folders inside it too: each goes once it is empty. Left
+            // out, a subfolder stayed for good and the folder above it
+            // waited for it for good (the 8 Dec retest, D-051).
+            self.enqueue_reconcile(d.id, &i.path, 0)?;
         }
         Ok(())
     }
@@ -630,6 +663,23 @@ impl Engine {
                     // Rule 9: created on both sides.
                     if self.same_content(d, p, fp, &r).await? {
                         self.adopt(d, p, fp, r)
+                    } else if self
+                        .db
+                        .conflicts(true)?
+                        .iter()
+                        .any(|c| c.drive_id == d.id && &c.conflict_copy_path == p)
+                    {
+                        // A conflict copy Synclone made itself, whose upload
+                        // did not finish (stopped half-way, or the cloud
+                        // shows it before it is whole): what the cloud has
+                        // under this name is that upload. It is sent again,
+                        // never kept as "the cloud's version" beside a copy
+                        // of the copy (B1 of the 8 Dec retest, D-051).
+                        tracing::info!(
+                            "{p} is a conflict copy made here; the cloud has {} bytes of it, sending it again",
+                            r.size
+                        );
+                        self.upload(d, p, fp, Some(&r)).await
                     } else {
                         self.keep_both(d, p, None, fp, r).await
                     }
@@ -1003,13 +1053,45 @@ impl Engine {
                     .into_iter()
                     .filter(|e| e.path.parent().as_ref() == Some(p) && !self.ignore.is_ignored(e.path.name()))
                     .collect();
-                if children.is_empty() && local_children.is_empty() {
+                // What is on this computer and not known yet. A listing
+                // can still show a folder that was removed a moment ago;
+                // that is not something to keep.
+                let mut unknown = Vec::new();
+                for e in &local_children {
+                    if !children.iter().any(|c| c.path == e.path)
+                        && self.provider.local_status(d, &e.path)? != LocalStatus::Absent
+                    {
+                        unknown.push(e.path.clone());
+                    }
+                }
+                if children.is_empty() && unknown.is_empty() {
                     self.provider.remove_local(d, p)?;
                     self.db.delete_subtree(d.id, p)?;
                     return Ok(Outcome::Done);
                 }
-                if children.iter().any(|c| c.remote.is_none() && c.synced.is_some()) {
-                    // Children still being handled; look again shortly.
+                // The folder is kept, and made again in the cloud, only
+                // for something that is on this computer alone: a file not
+                // uploaded yet (new, or edited and kept under rule 7), a
+                // name that cannot sync, or something not known yet.
+                // Everything else in it went with the folder and is waited
+                // for: files that were in sync, folders (synced or only
+                // ever shown), and a child still recorded as being in the
+                // cloud, which cannot be true of a folder that is gone
+                // there (a look at the child that began before the delete
+                // was seen can write that record back). Until D-051 only
+                // files that had been in sync were waited for, and the
+                // folder was made again in the cloud for the rest.
+                let only_here =
+                    |c: &Item| c.unsyncable.is_some() || (!c.is_dir && c.remote.is_none() && c.synced.is_none());
+                let waiting: Vec<&Item> = children.iter().filter(|c| !only_here(c)).collect();
+                if !waiting.is_empty() {
+                    // Look again shortly. Each of them is looked at for
+                    // sure: a state left by a build that never queued the
+                    // folders among them would otherwise wait here for
+                    // good.
+                    for c in waiting {
+                        self.enqueue_reconcile(d.id, &c.path, 0)?;
+                    }
                     return Ok(self.defer("children pending"));
                 }
                 self.cloud(d).mkdir(p).await?;
@@ -1640,25 +1722,44 @@ impl Engine {
                     &self.provider.content_path(d, &c.conflict_copy_path),
                 )
             }));
-        let copy = match existing {
+        let (copy, fresh) = match existing {
             Some(c) => {
                 self.db.set_conflict_source(c.id, fp)?;
-                c.conflict_copy_path
+                (c.conflict_copy_path, false)
             }
-            None => {
-                let copy = conflict_path(p, &self.device, chrono::Local::now(), &|cand| {
+            None => (
+                conflict_path(p, &self.device, chrono::Local::now(), &|cand| {
                     self.provider
                         .local_status(d, cand)
                         .map(|s| s != LocalStatus::Absent)
                         .unwrap_or(true)
                         || self.db.item(d.id, cand).ok().flatten().is_some()
-                });
-                let id = self.db.insert_conflict(d.id, p, &copy)?;
-                self.provider.copy_local(d, p, &copy)?;
-                self.db.set_conflict_source(id, fp)?;
-                copy
-            }
+                }),
+                true,
+            ),
         };
+        // The copy's name belongs to this step until it is done: the folder
+        // watcher reports the new file at once, and a look at it running
+        // beside this step met the copy's own upload half done. It uploaded
+        // the copy a second time, or took the unfinished upload for another
+        // version and made a conflict copy of the conflict copy, and so on
+        // (B1 of the 8 Dec retest, D-051).
+        let Some(_copy_is_ours) = self.claim(d.id, &copy) else {
+            return Ok(self.defer("conflict copy busy"));
+        };
+        tracing::info!(
+            "conflict at {p}: here {} bytes (time {}), in the cloud {} bytes (time {:?}, hash {:?}); this computer's version is kept as {copy}",
+            fp.size,
+            fp.mtime_ns,
+            r.size,
+            r.mtime_ns,
+            r.hash
+        );
+        if fresh {
+            let id = self.db.insert_conflict(d.id, p, &copy)?;
+            self.provider.copy_local(d, p, &copy)?;
+            self.db.set_conflict_source(id, fp)?;
+        }
         // Upload the conflict copy as a new file.
         if let LocalStatus::File(cfp) = self.provider.local_status(d, &copy)? {
             if self.stat_remote(d, &copy).await?.is_none() {
@@ -1666,7 +1767,13 @@ impl Engine {
             }
         }
         // The remote version becomes the canonical name.
-        let mut item = it.unwrap_or_else(|| Item::new_remote(d.id, p.clone(), r.clone()));
+        // Read again: the copy's upload took time, and the record may have
+        // been written meanwhile.
+        let mut item = self
+            .db
+            .item(d.id, p)?
+            .or(it)
+            .unwrap_or_else(|| Item::new_remote(d.id, p.clone(), r.clone()));
         item.remote = Some(r);
         self.db.upsert_item(&item)?;
         if !already_saved {

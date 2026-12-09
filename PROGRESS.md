@@ -1,8 +1,35 @@
 # Progress
 
-_Last updated: 2026-12-08 (Windows 11 PC session; the retest kit, D-049; other cloud services, D-050)._
+_Last updated: 2026-12-09 (Windows 11 PC session; the 8 Dec retest in a virtual machine, D-051)._
 
-## Current work: the retest kit (D-049), then other cloud services
+## Current work: what the 8 Dec retest found (D-051), branch `dec8-vm-retest-fixes`
+
+Build #56 (91c3f6a) was retested on 8 Dec in a Hyper-V machine, the kit's first run against real clouds: 41 passed, 4 failed, 1 skipped; all passed on Drime; the installer check 6 of 6; the manual page passed on both drives. Evidence in `target\retest-vm-2026-12-08` (not in the repository). Causes, fixes and what is not known are in D-051.
+
+- [x] **B1** A conflict copy was itself taken for a conflict (five deep on OneDrive). The copy's own look ran beside the step still uploading it, which Refresh makes happen. **Not from pull requests #19 to #23:** the code is from 27 Nov, and the new tests fail the same way on dcdd0fb (build #46). Fixed: the step keeps the copy's name to itself until the copy is uploaded and recorded; a recorded conflict copy is never judged a conflict.
+- [x] **B2** Refresh did not answer in 300 s: a fault of its own (it ran "until idle" and made every wait due again each round), set off by what B1 and B3 left. Fixed: Refresh makes waits due once, leaves waiting and failing steps to the service's loop, and the service answers after 30 s at most while the work goes on.
+- [x] **B3** A folder deleted in the cloud stayed here and its "What needs attention" entry came back: OneDrive answers a question about a path in a deleted folder with an error; folders inside a deleted folder were never looked at; a failed step was never dropped. Fixed, all three; the state build #56 left clears up by itself.
+- [x] **D1** "What needs attention": Close and "Try all again" stay at the window's bottom edge.
+- [x] **Kit** K1 `installer-check.ps1` finds the installer or says what it needs (no prompt); K2, K3 `INCONCLUSIVE` as a result of its own, 2e far more likely to catch the upload, 6a says whether Drime moved the time; K4 clean-up looks and fails with `NOT CLEANED UP`; K5 renaming a drive's folder is supported today (D-022) and is the new check 8d.
+- [x] **CI timeouts** looked into, **not explained**: B1 was the suspect for the two conflict tests, but `a_deleted_conflict_copy_does_not_come_back` timed out once here with B1 fixed (one of three whole-workspace runs; 14 runs afterwards passed), so B1 is not its cause, or not alone; the drive-folder one has nothing to do with B1 or B2. No timeout lengthened, no test changed except that the drive-folder wait prints what Synclone knew. D-051.
+- [x] **Found by CI on this pull request:** the service starting again on a newly chosen folder ended with "Access is denied" when a program was still connected to it (an old race, also seen once on 8 Dec). Fixed with a test; D-051, last paragraph.
+- [x] **Found by CI on this pull request, second run:** the new layer 3 folder test failed in one of two Windows jobs: a folder inside the deleted folder was made again in the cloud and kept. Reproduced here under load (1 in 11). The folder rule is now: kept only for something that is on this computer alone. Two engine tests, both failed before. Which of two known ways it happened in CI is not known. D-051, last paragraph.
+- Last local run after that: `cargo test --workspace --no-fail-fast` 58 test binaries, 354 passed, 0 failed; the layer 3 folder test 25 times under load, 25 passed.
+- [x] Docs: D-051, HUMAN_TODO 6 (the next round), `docs/MANUAL_CHECKLIST.md` items 49 to 53, `docs/RETEST_MANUAL.md`, `scripts/retest/README.md`.
+- [ ] The owner's next round in the virtual machine (HUMAN_TODO 6, "The round after the 8 Dec fixes").
+
+Recorded runs (2026-12-09, this PC, Windows 11 26300):
+- `cargo test --workspace --no-fail-fast`: 58 test binaries, 350 passed, 1 failed: `a_deleted_conflict_copy_does_not_come_back` timed out (see "CI timeouts" above and D-051); it passed in the 14 runs made afterwards. The run before it, against the first form of the B3 change, had 347 passed and 1 failed: the new layer 3 folder test, which found a real fault in that change (D-051, B3).
+- `synclone-provider-stub --test dec8_retest`: 19 passed. `synclone-provider-windows` (all its tests, layer 3 included): 4 runs, all passed.
+- WebDriver, `SYNCLONE_WEBDRIVER=1 SYNCLONE_WEBDRIVER_ATTENTION=1`: `attention_buttons_stay_in_reach_with_two_items` failed before the D1 change and passes after.
+- The kit, `retest.ps1 -Local`: run `_retest-20261209-015647`, 46 passed, 0 failed, 0 inconclusive, 2 skipped (6a is for Drime only); 2e caught its upload on both drives. The run before it failed 8d on both drives: the check counted Trash entries that earlier checks had left; it now compares before and after.
+- `installer-check.ps1` with no arguments and no installer: says what it needs, exit 2.
+
+Not verified: anything of this round against the real OneDrive or Drime (the agent has no sign-in and must not use the owner's); what OneDrive answers about a file whose upload is still running; the Windows Recycle Bin with the 287-character name left in the virtual machine; the kit's new checks against real clouds.
+
+Known flakes, unexplained and unchanged: `deleting_the_drive_folder_disconnects_without_touching_the_cloud` (CI only so far), `a_deleted_conflict_copy_does_not_come_back` (CI, and once here on 9 Dec with the B1 fix in), `a_conflict_on_a_drime_like_drive_ends_in_sync` (CI only so far).
+
+## Earlier: the retest kit (D-049), then other cloud services
 
 The owner retested each build by hand for a week, about 70 minutes a round, and each round found something new. Asked for, as two pull requests: **A**, most of that retest as a script run in the test account; **B**, where Synclone stands on cloud services other than the three priority ones (audit of the pinned rclone, an explicit comparison method per drive, `docs/PROVIDERS.md`, a WebDAV plan). The version stays `0.1.0-alpha.1`; no tag, nothing published. **Neither is to be merged without the owner's yes.**
 

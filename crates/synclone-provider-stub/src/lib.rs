@@ -29,6 +29,8 @@ pub struct StubProvider {
     recycled: Mutex<Vec<(PathBuf, PathBuf)>>,
     /// Folders a test says are open, as Explorer windows would be.
     open_folders: Mutex<Vec<(DriveId, RelPath)>>,
+    /// Paths a listing still shows although they are gone.
+    lingering: Mutex<Vec<(DriveId, RelPath)>>,
 }
 
 pub fn fingerprint(meta: &std::fs::Metadata) -> LocalFingerprint {
@@ -61,6 +63,7 @@ impl StubProvider {
             seq: AtomicU64::new(0),
             recycled: Mutex::new(Vec::new()),
             open_folders: Mutex::new(Vec::new()),
+            lingering: Mutex::new(Vec::new()),
         }
     }
 
@@ -123,6 +126,18 @@ impl StubProvider {
     }
 
     /// Say which folders are "open in Explorer" (tests of hot polling).
+    /// For tests: a folder listing goes on showing `p` as a folder
+    /// although nothing is there, as Windows lists a folder that was
+    /// removed until the last program lets go of it.
+    pub fn list_although_gone(&self, d: DriveId, p: &RelPath) {
+        self.lingering.lock().unwrap().push((d, p.clone()));
+    }
+
+    /// The listings are true again.
+    pub fn list_what_is_there(&self) {
+        self.lingering.lock().unwrap().clear();
+    }
+
     pub fn set_open_folders(&self, folders: Vec<(DriveId, RelPath)>) {
         *self.open_folders.lock().unwrap() = folders;
     }
@@ -379,6 +394,14 @@ impl Provider for StubProvider {
     fn scan(&self, drive: &Drive) -> Result<Vec<LocalEntry>> {
         let mut out = Vec::new();
         self.walk(drive, &self.drive_dir(drive), &RelPath::root(), &mut out)?;
+        for (d, p) in self.lingering.lock().unwrap().iter() {
+            if *d == drive.id && !out.iter().any(|e| &e.path == p) {
+                out.push(LocalEntry {
+                    path: p.clone(),
+                    status: LocalStatus::Dir,
+                });
+            }
+        }
         Ok(out)
     }
 

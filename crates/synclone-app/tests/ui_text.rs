@@ -179,3 +179,29 @@ fn every_window_page_exists() {
         assert!(src.contains("common.js") && src.contains("style.css"), "{page}");
     }
 }
+
+/// D1 of the 8 Dec retest: with two items What needs attention cut off its
+/// Close button. Its buttons are pinned to the window's bottom edge. The
+/// behaviour itself is checked in a real window (`webdriver.rs`,
+/// `attention_buttons_stay_in_reach_with_two_items`, which CI does not
+/// run); this keeps the two pieces it rests on from being dropped unseen.
+#[test]
+fn the_attention_windows_buttons_are_pinned_to_its_bottom_edge() {
+    let html = std::fs::read_to_string(ui_dir().join("attention.html")).unwrap();
+    let close = html.find(r#"id="close""#).expect("the Close button");
+    let bar = html[..close].rfind("<div").expect("the buttons' bar");
+    let bar = &html[bar..close];
+    assert!(
+        bar.contains(r#"class="actions pinned""#),
+        "Close is not in the pinned bar: {bar}"
+    );
+    let css = std::fs::read_to_string(ui_dir().join("style.css")).unwrap();
+    let rule = css
+        .lines()
+        .find(|l| l.trim_start().starts_with(".actions.pinned"))
+        .expect("a rule for .actions.pinned");
+    assert!(
+        rule.contains("position: sticky") && rule.contains("bottom: 0") && rule.contains("background:"),
+        "{rule}"
+    );
+}

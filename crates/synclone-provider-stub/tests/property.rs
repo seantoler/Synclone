@@ -532,6 +532,11 @@ fn seeds() -> Vec<u64> {
 }
 
 fn run_case(acts: &[Act]) {
+    // To find a case that never ends: SYNCLONE_PROPTEST_TRACE=1 prints each
+    // case before it runs (with `-- --nocapture`); the last one printed is it.
+    if std::env::var_os("SYNCLONE_PROPTEST_TRACE").is_some() {
+        eprintln!("case: {acts:?}");
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

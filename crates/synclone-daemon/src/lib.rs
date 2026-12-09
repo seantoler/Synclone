@@ -204,6 +204,10 @@ pub fn default_socket(state_dir: &Path) -> String {
     }
 }
 
+/// How long a Refresh request waits for the work before it answers that
+/// the work goes on (`wait_secs` in the request overrides it).
+const REFRESH_ANSWER_SECS: u64 = 30;
+
 pub struct Daemon {
     pub engine: Arc<Engine>,
     pub rclone: Arc<RcloneDaemon>,
@@ -214,6 +218,8 @@ pub struct Daemon {
     /// [`run_from_env`] starts again on it, in this same process.
     restart: std::sync::atomic::AtomicBool,
     restart_now: Arc<Notify>,
+    /// Connections being served, to end when the service stops listening.
+    conns: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 impl Daemon {
@@ -336,6 +342,7 @@ impl Daemon {
             stop,
             restart: Default::default(),
             restart_now: Arc::new(Notify::new()),
+            conns: Default::default(),
         }))
     }
 
@@ -391,6 +398,7 @@ impl Daemon {
         for t in tasks {
             t.abort();
         }
+        self.hang_up().await;
         // Let go of the Synclone folder first: a service started next (or
         // this one, on a newly chosen folder) can take it over at once.
         self.release();
@@ -403,6 +411,45 @@ impl Daemon {
 
     pub fn shutdown(&self) {
         self.stop.send_replace(true);
+    }
+
+    /// End the connections still open when the service stops listening.
+    /// One being answered gets a moment to finish (the answer to choosing
+    /// the folder is on its way just then); the rest are closed. Left
+    /// open, a connection kept the pipe's name taken on Windows, and the
+    /// service starting again on its new folder ended with "Access is
+    /// denied" (the installer check in CI on 9 Dec, D-051).
+    async fn hang_up(&self) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let open = {
+                let mut c = self.conns.lock().unwrap();
+                c.retain(|h| !h.is_finished());
+                c.len()
+            };
+            if open == 0 {
+                return;
+            }
+            if std::time::Instant::now() >= until {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let left: Vec<_> = self.conns.lock().unwrap().drain(..).collect();
+        for h in &left {
+            h.abort();
+        }
+        // An aborted task lets go of its connection when it next yields.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while left.iter().any(|h| !h.is_finished()) && std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn keep_conn(&self, h: tokio::task::AbortHandle) {
+        let mut c = self.conns.lock().unwrap();
+        c.retain(|h| !h.is_finished());
+        c.push(h);
     }
 
     /// Let go of the Synclone folder (Windows: disconnect from the sync
@@ -485,7 +532,8 @@ impl Daemon {
             loop {
                 let (s, _) = listener.accept().await?;
                 let me = self.clone();
-                tokio::spawn(async move { me.handle_conn(s).await });
+                let t = tokio::spawn(async move { me.handle_conn(s).await });
+                self.keep_conn(t.abort_handle());
             }
         }
         #[cfg(windows)]
@@ -501,7 +549,8 @@ impl Daemon {
                 let s = server;
                 server = ServerOptions::new().reject_remote_clients(true).create(&name)?;
                 let me = self.clone();
-                tokio::spawn(async move { me.handle_conn(s).await });
+                let t = tokio::spawn(async move { me.handle_conn(s).await });
+                self.keep_conn(t.abort_handle());
             }
         }
     }
@@ -620,7 +669,7 @@ impl Daemon {
             "status" => {
                 let drives = e.drives()?;
                 let pending = e.db.ops(Some("pending"))?.len();
-                let failed = e.db.ops(Some("failed"))?.len();
+                let failed = e.failed_steps()?.len();
                 let conflicts = e.open_conflicts()?.len();
                 let mut unsyncable = 0;
                 for d in &drives {
@@ -888,14 +937,28 @@ impl Daemon {
                         .map(|d| d.id)
                         .collect(),
                 };
-                let mut reports = Vec::new();
-                for id in ids {
-                    e.scan_drive(id)?;
-                    let poll = e.poll_drive(id).await?;
-                    reports.push(json!({"drive_id": id, "poll": poll}));
+                // Answered in bounded time whatever the drives are doing
+                // (B2 of the 8 Dec retest, D-051): the work runs beside this
+                // request and goes on after the answer when it takes longer.
+                let wait = p
+                    .get("wait_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(REFRESH_ANSWER_SECS)
+                    .min(600);
+                let (eng, drives) = (e.clone(), ids.clone());
+                let work = tokio::spawn(async move { eng.refresh(&drives, Duration::from_secs(wait)).await });
+                let reports: Vec<Value> = ids.iter().map(|id| json!({"drive_id": id})).collect();
+                match tokio::time::timeout(Duration::from_secs(wait + 5), work).await {
+                    Ok(done) => {
+                        let run = done.context("Refresh stopped")??;
+                        json!({"drives": reports, "ops": run, "still_working": run.waiting > 0})
+                    }
+                    Err(_) => {
+                        tracing::info!("Refresh answered after {wait} s; the work goes on");
+                        self.wake.notify_one();
+                        json!({"drives": reports, "still_working": true})
+                    }
                 }
-                let run = e.run_until_idle(true, 10_000).await?;
-                json!({"drives": reports, "ops": run})
             }
             "drive.service_options" => {
                 let kind = p
@@ -1072,7 +1135,7 @@ impl Daemon {
                         }
                     }
                 }
-                for op in e.db.ops(Some("failed"))? {
+                for op in e.failed_steps()? {
                     let what = synclone_core::engine::ops::failed_action(&op.kind);
                     let shown = if op.path.is_root() {
                         name(op.drive_id)

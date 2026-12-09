@@ -65,6 +65,7 @@ Must show first: `look cloud only.txt` the **cloud icon**; `look on this device.
 2. Copy any file into `_retest-manual`: it shows the sync arrows, then the outlined check.
 3. The tray icon and its menu: the headline says "Up to date"; each drive's submenu has Open folder, Refresh, Pause, Details and Disconnect; Trash, Conflicts and Recent activity open their windows, and the windows read well (no cut-off text, no raw error text, drive names on activity lines).
 4. The Explorer navigation pane has one "Synclone" entry with the app's icon.
+5. If the tray's headline says "Attention needed": click it. "What needs attention" shows its **Close** button at the bottom edge of the window without scrolling, however many items it lists.
 
 Now run `retest.ps1 -RemoveManual`.
 
