@@ -181,13 +181,21 @@ impl Engine {
                         Some(synclone_rclone::ErrorKind::Network | synclone_rclone::ErrorKind::RateLimited)
                     ) =>
             {
-                tracing::warn!(
-                    "{}: could not list {}, skipped this time: {e:#}",
-                    drive.display_name,
-                    task.path
-                );
                 let key = format!("unlistable:{}:{}", drive.id, task.path);
-                if self.db.setting(&key)?.is_none() {
+                let first = self.db.setting(&key)?.is_none();
+                // Said once; a locked Personal Vault answers like this at
+                // every check, several times a minute while it is open in
+                // Explorer (seen on the real OneDrive, 10 Dec).
+                if first {
+                    tracing::warn!(
+                        "{}: could not list {}, skipped at every check from now on: {e:#}",
+                        drive.display_name,
+                        task.path
+                    );
+                } else {
+                    tracing::debug!("{}: could not list {}, skipped: {e:#}", drive.display_name, task.path);
+                }
+                if first {
                     self.db.set_setting(&key, "1")?;
                     self.db.log_activity(
                         Some(drive.id),
