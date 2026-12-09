@@ -14,6 +14,60 @@ use crate::scope;
 use crate::types::*;
 
 /// Friendly names for the backends people are most likely to connect.
+/// What separates the plain sentence of a failed sign-in from its
+/// technical text. The wizard shows what follows under "Details".
+pub const DETAILS_MARK: &str = "\n\nDetails: ";
+
+/// A failed sign-in in one short paragraph: what happened and what to try
+/// (O2 of the 10 Dec round, D-052). No codes, addresses or rclone words;
+/// those stay in the technical text.
+pub fn plain_sign_in_failure(kind: &str, technical: &str) -> String {
+    let service = service_name(kind);
+    let t = technical.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    if has(&["sign-in timed out"]) {
+        format!("The sign-in to {service} was not finished in time. Nothing was connected. Try again, and finish signing in in the browser.")
+    } else if has(&["cancelled", "canceled", "access_denied"]) {
+        format!("The sign-in to {service} was cancelled or did not finish. Nothing was connected. Try again when you are ready.")
+    } else if kind == "onedrive"
+        && has(&[
+            "failed to query root",
+            "failed to query available drives",
+            "no drives found",
+        ])
+    {
+        "You are signed in, but Microsoft would not let Synclone open this account's OneDrive. Nothing was connected. \
+         Open OneDrive in your browser once, wait a few minutes, then try again."
+            .into()
+    } else if has(&[
+        "no such host",
+        "dial tcp",
+        "connection refused",
+        "network is unreachable",
+        "timeout",
+        "timed out",
+        "tls handshake",
+        "error sending request",
+    ]) {
+        format!("Synclone could not reach {service}. Nothing was connected. Check your internet connection, then try again.")
+    } else if has(&[
+        "401",
+        "unauthorized",
+        "invalid_grant",
+        "invalid token",
+        "bad token",
+        "access token",
+        "forbidden",
+        "403",
+    ]) {
+        format!(
+            "The sign-in was not accepted by {service}. Nothing was connected. Check what you entered, then try again."
+        )
+    } else {
+        format!("Synclone could not connect to {service}. Nothing was connected. Wait a few minutes, then try again.")
+    }
+}
+
 pub fn service_name(kind: &str) -> &str {
     match kind {
         "drive" => "Google Drive",
@@ -345,8 +399,14 @@ impl Engine {
             &FlowSettings::default(),
         )
         .await
-        .map_err(|e| anyhow::anyhow!("{}", crate::oauth::redact(&e.to_string(), client)))
-        .with_context(|| format!("could not set up {}", service_name(kind)))?;
+        .map_err(|e| {
+            let technical = format!(
+                "could not set up {}: {}",
+                service_name(kind),
+                crate::oauth::redact(&e.to_string(), client)
+            );
+            anyhow::anyhow!("{}{DETAILS_MARK}{technical}", plain_sign_in_failure(kind, &technical))
+        })?;
         self.keep_from_import(&remote)?;
         Ok(remote)
     }

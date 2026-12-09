@@ -205,3 +205,16 @@ fn the_attention_windows_buttons_are_pinned_to_its_bottom_edge() {
         "{rule}"
     );
 }
+
+/// The wizard splits a failed sign-in's text where the service puts the
+/// mark, and shows the rest under "Details" (O2 of the 10 Dec round).
+#[test]
+fn the_wizard_puts_technical_text_under_details() {
+    let js = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/wizard.js")).unwrap();
+    let mark = synclone_core::engine::drives::DETAILS_MARK.replace('\n', "\\n");
+    assert!(
+        js.contains(&format!("split('{mark}')")),
+        "wizard.js does not split at {mark:?}"
+    );
+    assert!(js.contains("el('summary', { text: 'Details' })"));
+}
