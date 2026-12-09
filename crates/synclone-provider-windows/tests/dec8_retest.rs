@@ -43,9 +43,15 @@ fn read(p: &Path) -> String {
 
 /// The kit's run folder: folders inside folders, files downloaded in them.
 /// Deleted in the cloud, all of it goes from the Synclone folder; the
-/// drive ends idle with nothing needing attention. Until D-051 the
-/// subfolders were never looked at, so the folder stayed for good and its
-/// step waited for good.
+/// drive ends idle with nothing needing attention, and nothing is made
+/// again in the cloud.
+///
+/// This test passes on the build of the retest as well: there, Windows'
+/// own notices about the files being removed set off the looks at the
+/// subfolders that the engine did not queue itself (the engine's tests
+/// show the gap without them). It did catch the first form of the D-051
+/// change: a subfolder that came from the cloud was not waited for, and
+/// the folder above it was made again in the cloud and kept here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_folder_tree_deleted_in_the_cloud_goes_from_the_synclone_folder() {
     require_cloud_files!();
@@ -109,6 +115,11 @@ Recent activity: {:#?}",
         names(&h.local("")),
         vec!["stays.txt".to_string()],
         "what Explorer lists"
+    );
+    assert!(
+        !h.cloud_path("run").exists(),
+        "the folder was made again in the cloud: {:?}",
+        names(&h.cloud_path("run"))
     );
     assert!(h.item("run").is_none() && h.item("run/c4").is_none());
     assert!(h.eng.failed_steps().unwrap().is_empty());

@@ -1058,12 +1058,24 @@ impl Engine {
                     self.db.delete_subtree(d.id, p)?;
                     return Ok(Outcome::Done);
                 }
-                if children.iter().any(|c| c.remote.is_none() && c.synced.is_some()) {
-                    // Children still being handled; look again shortly.
-                    // Each is looked at for sure: a state left by a build
-                    // that never queued the folders among them (D-051)
-                    // would otherwise wait here for good.
-                    for c in children.iter().filter(|c| c.remote.is_none() && c.synced.is_some()) {
+                // Children the cloud's delete has reached and that have not
+                // been dealt with yet: files that were in sync (removed, or
+                // kept and uploaded again under rule 7), and folders,
+                // whether they were ever synced themselves or only shown
+                // (a folder that came from the cloud has no synced state
+                // of its own; left out here, the folder above it was taken
+                // to hold something worth keeping and was made again in
+                // the cloud). A name that cannot sync is not waited for.
+                let waiting: Vec<&Item> = children
+                    .iter()
+                    .filter(|c| c.remote.is_none() && c.unsyncable.is_none() && (c.synced.is_some() || c.is_dir))
+                    .collect();
+                if !waiting.is_empty() {
+                    // Look again shortly. Each of them is looked at for
+                    // sure: a state left by a build that never queued the
+                    // folders among them (D-051) would otherwise wait here
+                    // for good.
+                    for c in waiting {
                         self.enqueue_reconcile(d.id, &c.path, 0)?;
                     }
                     return Ok(self.defer("children pending"));

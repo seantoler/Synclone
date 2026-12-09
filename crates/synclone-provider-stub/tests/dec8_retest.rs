@@ -290,6 +290,43 @@ fn assert_run_folder_gone(h: &H) {
     assert!(h.eng.failed_steps().unwrap().is_empty());
     assert_eq!(h.recycled().len(), 4, "its four files went to the system's bin");
     assert!(h.eng.trash_list().unwrap().is_empty(), "nothing in Synclone's Trash");
+    assert_nothing_put_back(h);
+}
+
+/// The folder deleted in the cloud is not made again there, in part or
+/// whole.
+fn assert_nothing_put_back(h: &H) {
+    let store = h.mock.store(FS);
+    let back: Vec<&String> = store
+        .dirs
+        .keys()
+        .chain(store.files.keys())
+        .filter(|k| k.as_str() == "run" || k.starts_with("run/"))
+        .collect();
+    assert!(back.is_empty(), "made again in the cloud: {back:?}\n{:#?}", lines(h));
+}
+
+/// The same folder as it is when it came from the cloud: its files opened
+/// (downloaded), its folders only ever shown, never synced themselves.
+async fn run_folder_from_the_cloud(h: &H) {
+    for (p, data) in [
+        ("run/c1/a.txt", &b"file a"[..]),
+        ("run/c4/both changed.txt", b"cloud version"),
+        ("run/c4/deep/er/leaf.txt", b"leaf"),
+        ("run/top.txt", b"top"),
+    ] {
+        h.put(p, data);
+    }
+    h.sync().await;
+    for p in [
+        "run/c1/a.txt",
+        "run/c4/both changed.txt",
+        "run/c4/deep/er/leaf.txt",
+        "run/top.txt",
+    ] {
+        h.open(p).await;
+        assert!(matches!(h.status(p), LocalStatus::File(_)), "{p} is downloaded");
+    }
 }
 
 /// A folder with folders inside it, deleted in the cloud: all of it goes
@@ -299,6 +336,56 @@ async fn a_folder_tree_deleted_in_the_cloud_is_removed_here() {
     let h = harness().await;
     synced_run_folder(&h).await;
     h.mock.remove(FS, "run");
+    settle(&h).await;
+    assert_run_folder_gone(&h);
+}
+
+/// A tree that came from the cloud, deleted there: every folder goes,
+/// whatever order they are looked at in, and none is made again in the
+/// cloud. (Found by the layer 3 test: a folder that was only ever shown
+/// has no synced state, was not waited for, and the folder above it was
+/// taken to hold something worth keeping.)
+#[tokio::test]
+async fn a_folder_tree_from_the_cloud_deleted_there_is_removed_here() {
+    let h = harness().await;
+    run_folder_from_the_cloud(&h).await;
+    h.mock.remove(FS, "run");
+    settle(&h).await;
+    assert_run_folder_gone(&h);
+}
+
+#[tokio::test]
+async fn a_folder_tree_from_the_cloud_deleted_there_is_removed_here_when_the_service_answers_with_an_error() {
+    let h = harness().await;
+    run_folder_from_the_cloud(&h).await;
+    h.mock.fail_under_missing_folders(true);
+    h.mock.remove(FS, "run");
+    settle(&h).await;
+    assert_run_folder_gone(&h);
+}
+
+/// Looked at from the top down, one folder at a time, each before what is
+/// inside it has been dealt with: the order that went wrong.
+#[tokio::test]
+async fn a_deleted_folder_tree_is_removed_whatever_order_its_folders_are_looked_at_in() {
+    let h = harness_with_settings(EngineSettings {
+        concurrency: 1,
+        ..Default::default()
+    })
+    .await;
+    run_folder_from_the_cloud(&h).await;
+    h.mock.remove(FS, "run");
+    h.eng.poll_drive(h.d.id).await.unwrap();
+    // Folders first, outermost first; the files last.
+    for p in ["run", "run/c4", "run/c4/deep", "run/c4/deep/er", "run/c1"] {
+        let it = h.eng.db.item(h.d.id, &rp(p)).unwrap();
+        assert!(it.is_some(), "{p} is known");
+        {
+            let c = h.eng.db.lock();
+            c.execute("UPDATE ops SET not_before = 0 WHERE path = ?1", [p]).unwrap();
+        }
+        h.eng.run_until_idle(false, 1).await.unwrap();
+    }
     settle(&h).await;
     assert_run_folder_gone(&h);
 }
