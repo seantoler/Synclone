@@ -142,7 +142,8 @@ switch ($Step) {
             }
             $service = "$((Ask 'drive.suggest_name' @{ type = $script:Kinds[$r] }).name)"
             if (-not $service) { $service = $r }
-            $name = if ($want) { "${service}_$want" } else { $service }
+            # "OneDrive_synclone-test": the folder's name brings its own underscore.
+            $name = "$service$want"
             try {
                 $d = Ask 'drive.connect' @{ remote = "${r}:$want"; name = $name } 300
                 "${r}: connected '$($d.name)' on $(if ($want) { "the cloud folder $want" } else { 'the whole cloud' })"

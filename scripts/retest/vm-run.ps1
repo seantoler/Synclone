@@ -113,12 +113,30 @@ function Wait-Desktop($Session, [int]$Seconds = 300) {
         $n = Invoke-Command -Session $Session -ScriptBlock {
             @(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -ne 0 -and $_.UserName -like "*\$env:USERNAME" }).Count
         }
-        if ($n -gt 0) { return }
+        if ($n -gt 0) { break }
         if ((Get-Date) -gt $until) {
             throw "tester is not signed in on the machine's desktop. The snapshot was probably taken with the machine off or tester signed out: sign in as tester in the machine's window once, take the snapshot again, and use that one (scripts/retest/README.md, 'Refreshing the snapshots')"
         }
         Start-Sleep -Seconds 4
     }
+    # A snapshot taken through Hyper-V's enhanced session wakes with that
+    # session cut off: its desktop is locked, is not drawn and takes no
+    # keys, so Explorer's menus cannot be worked and no picture of the
+    # screen can be taken. Windows' own tscon puts the session on the
+    # machine's screen, unlocked. No password is involved; it needs the
+    # administrator's rights tester has in a session opened from the host.
+    $how = Invoke-Command -Session $Session -ScriptBlock {
+        $line = @(quser 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -match "^\s*>?$([regex]::Escape($env:USERNAME))\s" }) | Select-Object -First 1
+        if ("$line" -notmatch '\s(\d+)\s+(Active|Disc)') { return "could not read tester's session from: $line" }
+        $id = $Matches[1]
+        if ("$line" -match '\sconsole\s' -and $Matches[2] -eq 'Active' -and -not (Get-Process LogonUI -ErrorAction SilentlyContinue)) { return 'on the screen already' }
+        $o = & tscon.exe $id /dest:console 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) { return "tscon failed ($LASTEXITCODE): $($o.Trim())" }
+        Start-Sleep -Seconds 5
+        return 'moved to the screen'
+    }
+    if ($how -notlike 'on the screen*' -and $how -notlike 'moved*') { throw "tester's desktop could not be put on the machine's screen: $how" }
+    return $how
 }
 
 # Runs a script on tester's desktop and waits for it. Lines it prints are
@@ -214,10 +232,10 @@ try {
     } else { Say 'No snapshot named: the machine is used as it is' }
     if ((Get-VM -Name $VmName).State -ne 'Running') { Say 'Starting the machine'; Start-VM -Name $VmName }
     $script:Session = New-GuestSession
-    Wait-Desktop $script:Session
+    $desk = Wait-Desktop $script:Session
     $clock = Invoke-Command -Session $script:Session -ScriptBlock { [DateTime]::UtcNow }
     $off = [int]($clock - [DateTime]::UtcNow).TotalSeconds
-    Say "Tester's desktop is ready. The machine's clock is $([Math]::Abs($off)) s $(if ($off -lt 0) { 'behind' } else { 'ahead of' }) this PC's (time zones aside)."
+    Say "Tester's desktop is ready ($desk). The machine's clock is $([Math]::Abs($off)) s $(if ($off -lt 0) { 'behind' } else { 'ahead of' }) this PC's (time zones aside)."
     if ([Math]::Abs($off) -gt 120) {
         # A restored snapshot wakes with the clock of the day it was taken;
         # sign-ins and secure connections fail on a wrong clock.

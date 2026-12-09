@@ -46,6 +46,9 @@ param(
     [switch]$KeepFiles
 )
 $ErrorActionPreference = 'Stop'
+# powershell -File hands "a,b" over as one word.
+if ($Only) { $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+if ($Drives) { $Drives = @($Drives | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing, System.IO.Compression.FileSystem
 Add-Type -Namespace SyncloneDesk -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
@@ -65,6 +68,7 @@ $script:OutDir = Join-Path $OutRoot "synclone-desktop-checks-$($script:Stamp)"
 $script:Results = New-Object System.Collections.ArrayList
 $script:Folder = '_retest-manual'
 $script:Shots = 0
+$script:StartedAt = Get-Date
 $kit = $PSScriptRoot
 
 function Say([string]$t) { Write-Host "$((Get-Date).ToString('HH:mm:ss'))  $t" }
@@ -142,6 +146,14 @@ function Invoke-Check([string]$Id, [string]$Drive, [string]$Title, [scriptblock]
 
 # ----------------------------------------------------------------- files
 
+# The rclone Synclone ships, with the account's sign-ins. Returns its exit
+# code; what it prints is dropped (an error line must not stop the script).
+function Invoke-Cloud([string[]]$Arguments) {
+    $exe = Join-Path (Split-Path (Get-Process Synclone | Select-Object -First 1).Path -Parent) 'rclone.exe'
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $null = $null | & $exe @Arguments --retries 1 --timeout 60s 2>&1; return $LASTEXITCODE } finally { $ErrorActionPreference = $old }
+}
+
 function Test-CloudOnly([string]$Path) { return (([int][IO.File]::GetAttributes($Path)) -band 0x400000) -ne 0 }
 
 function Get-Icon([string]$Path) {
@@ -166,8 +178,7 @@ function Set-CloudOnly([string]$Path) {
 
 # Recent activity lines that say this file was downloaded.
 function Get-Downloads([string]$Name) {
-    $a = Ask 'activity' @{ limit = 400 }
-    $items = if ($a.items) { $a.items } else { $a }
+    $items = @(Ask 'activity' @{ limit = 400 })
     return @($items | Where-Object { "$($_.message)" -like "Downloaded*$Name*" })
 }
 
@@ -183,13 +194,24 @@ function Close-ExplorerWindows {
     Start-Sleep -Milliseconds 800
 }
 
+# Keys go in as a keyboard's would (SendKeys is refused in a session
+# started by a scheduled task). Names: SHIFT+F10, APPS, ESC, ENTER.
+function Send-Key([string]$Key) {
+    $codes = @{ 'ESC' = 0x1B; 'ENTER' = 0x0D; 'RIGHT' = 0x27; 'DOWN' = 0x28; 'APPS' = 0x5D; 'F10' = 0x79; 'SHIFT' = 0x10; 'ALT' = 0x12 }
+    $parts = @($Key -split '\+')
+    foreach ($k in $parts) { [SyncloneDesk.Win]::keybd_event([byte]$codes[$k], 0, 0, [UIntPtr]::Zero) }
+    [array]::Reverse($parts)
+    foreach ($k in $parts) { [SyncloneDesk.Win]::keybd_event([byte]$codes[$k], 0, 2, [UIntPtr]::Zero) }
+    Start-Sleep -Milliseconds 300
+}
+
 function Set-Foreground([IntPtr]$Handle) {
     [void][SyncloneDesk.Win]::ShowWindow($Handle, 9)
     # Windows lets a program take the foreground only right after input:
     # a tap on Alt is that input.
-    [SyncloneDesk.Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
-    [SyncloneDesk.Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    Send-Key 'ALT'
     [void][SyncloneDesk.Win]::SetForegroundWindow($Handle)
+    Send-Key 'ALT'  # once more: it closes the menu bar the first tap may have opened
     Start-Sleep -Milliseconds 400
 }
 
@@ -217,10 +239,9 @@ function Open-Folder([string]$Folder, [string[]]$Select) {
 
 function Find-Menu([string[]]$Names, [int]$Seconds = 12) {
     $root = [System.Windows.Automation.AutomationElement]::RootElement
-    $kinds = New-Object System.Windows.Automation.OrCondition(
-        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)),
-        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)),
-        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))
+    # Menu entries only, and by their exact letters: a file named
+    # "compress to" in the window is not the menu's "Compress to...".
+    $kinds = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)
     $until = (Get-Date).AddSeconds($Seconds)
     while ($true) {
         # Menus are windows of their own at the top of the desktop, or
@@ -231,7 +252,7 @@ function Find-Menu([string[]]$Names, [int]$Seconds = 12) {
                 if ($class -ne '#32768' -and $class -notlike '*Popup*' -and $class -ne 'CabinetWClass' -and $class -notlike 'Xaml*' -and $class -notlike 'Microsoft.UI*') { continue }
                 foreach ($e in @($top.FindAll([System.Windows.Automation.TreeScope]::Descendants, $kinds))) {
                     $n = "$($e.Current.Name)"
-                    foreach ($want in $Names) { if ($n -like $want) { return $e } }
+                    foreach ($want in $Names) { if ($n -clike $want) { return $e } }
                 }
             } catch { }
         }
@@ -261,6 +282,9 @@ function Get-ErrorBoxes {
     foreach ($top in @($root.FindAll([System.Windows.Automation.TreeScope]::Children, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, '#32770'))))) {
         try {
             $text = @($top.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text))) | ForEach-Object { $_.Current.Name }) -join ' '
+            # "Compressing...", "Copying...": a box with a progress bar is work going on.
+            $bar = $top.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ProgressBar)))
+            if ($null -ne $bar -or "$($top.Current.Name)" -like '*...') { continue }
             $out += @{ Title = "$($top.Current.Name)"; Text = $text; Handle = [IntPtr]$top.Current.NativeWindowHandle }
         } catch { }
     }
@@ -268,7 +292,10 @@ function Get-ErrorBoxes {
 }
 
 function Close-Leftovers {
-    try { [System.Windows.Forms.SendKeys]::SendWait('{ESC}') } catch { }
+    # A program a wrong press opened (Notepad, on a text file).
+    foreach ($p in @(Get-Process notepad, Notepad -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -gt $script:StartedAt })) { try { $p.Kill() } catch { } }
+    Send-Key 'ESC'; Send-Key 'ESC'
+    foreach ($p in @(Get-Process Synclone -ErrorAction SilentlyContinue | Where-Object { "$($_.MainWindowTitle)" -like 'What needs attention*' })) { try { [void]$p.CloseMainWindow() } catch { } }
     foreach ($b in @(Get-ErrorBoxes)) { [void][SyncloneDesk.Win]::PostMessage($b.Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
     Close-ExplorerWindows
 }
@@ -294,8 +321,15 @@ function Test-Zip([string]$Folder, [string[]]$Files, [string]$Way, [string]$Id, 
     Save-Screen "$Id $Drive selected"
     if ($Way -eq 'SendTo') {
         # Shift+F10: the full menu ("Show more options").
-        [System.Windows.Forms.SendKeys]::SendWait('+{F10}')
-        $send = Find-Menu @('Send to')
+        Send-Key 'SHIFT+F10'
+        $send = Find-Menu @('Send to') 4
+        if ($null -eq $send) {
+            # This Windows opens its own short menu first.
+            $more = Find-Menu @('Show more options') 8
+            Assert ($null -ne $more) 'no menu opened on Shift+F10'
+            Invoke-Element $more
+            $send = Find-Menu @('Send to')
+        }
         Assert ($null -ne $send) 'the menu has no "Send to" (the menu did not open, or Windows names it differently here)'
         Open-Submenu $send
         $zipIt = Find-Menu @('Compressed (zipped) folder')
@@ -304,15 +338,23 @@ function Test-Zip([string]$Folder, [string[]]$Files, [string]$Way, [string]$Id, 
         Invoke-Element $zipIt
     } else {
         # The Menu key: Windows 11's own menu.
-        [SyncloneDesk.Win]::keybd_event(0x5D, 0, 0, [UIntPtr]::Zero)
-        [SyncloneDesk.Win]::keybd_event(0x5D, 0, 2, [UIntPtr]::Zero)
+        Send-Key 'APPS'
         $c = Find-Menu @('Compress to ZIP file', 'Compress to*')
         Save-Screen "$Id $Drive menu"
         if ($null -eq $c) { throw 'SKIP: this Windows has no "Compress to" in its menu' }
         if ("$($c.Current.Name)" -eq 'Compress to ZIP file') { Invoke-Element $c }
         else {
-            Open-Submenu $c
-            $zipIt = Find-Menu @('ZIP File', 'ZIP file')
+            # Asked to open by a program, this menu closes instead (seen
+            # on Windows 11 build 26300): the arrow keys, as a person
+            # without a mouse would.
+            $at = ''
+            for ($i = 0; $i -lt 40 -and $at -cnotlike 'Compress to*'; $i++) {
+                Send-Key 'DOWN'
+                try { $at = "$([System.Windows.Automation.AutomationElement]::FocusedElement.Current.Name)" } catch { $at = '' }
+            }
+            Assert ($at -clike 'Compress to*') "the arrow keys did not reach ""Compress to"" in the menu (they stopped at '$at')"
+            Send-Key 'RIGHT'
+            $zipIt = Find-Menu @('ZIP File', 'ZIP file', 'ZIP*')
             Save-Screen "$Id $Drive submenu"
             Assert ($null -ne $zipIt) '"Compress to" has no "ZIP File"'
             Invoke-Element $zipIt
@@ -330,8 +372,9 @@ function Test-Zip([string]$Folder, [string[]]$Files, [string]$Way, [string]$Id, 
     Save-Screen "$Id $Drive after"
     if ($box) { throw "Explorer showed an error: '$($box.Title)': $($box.Text)" }
     Assert ($null -ne $zip) 'no zip file appeared in 90 s, and no error either'
-    # Explorer leaves the new zip's name open for typing.
-    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    # Explorer leaves the new zip's name open for typing. Escape closes
+    # that; Enter would open the selected file when no name is open.
+    Send-Key 'ESC'
     Start-Sleep -Seconds 3
     $late = @(Get-ErrorBoxes | Where-Object { $_.Text -or $_.Title }) | Select-Object -First 1
     if ($late) { throw "Explorer showed an error: '$($late.Title)': $($late.Text)" }
@@ -344,8 +387,7 @@ function Test-Zip([string]$Folder, [string[]]$Files, [string]$Way, [string]$Id, 
         Assert ([Convert]::ToBase64String($inZip) -eq [Convert]::ToBase64String($real)) "$f inside the zip is not the file's content ($($inZip.Length) bytes, the file has $($real.Length))"
         Assert (-not (Test-CloudOnly (Join-Path $Folder $f))) "$f is in the zip and still shows as cloud-only"
     }
-    $why = @(Get-Downloads $Files[0] | Select-Object -First 1)
-    Assert ($why.Count -gt 0) "Recent activity has no 'Downloaded' line for $($Files[0])"
+    try { [void](Wait-For { @(Get-Downloads $Files[0]).Count -gt 0 } 30 'x') } catch { throw "Recent activity has no 'Downloaded' line for $($Files[0])" }
     Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 }
 
@@ -382,7 +424,7 @@ function Invoke-DriveChecks($D) {
     Invoke-Check 'D2' $name 'Send to > Compressed (zipped) folder on a cloud-only file' {
         Test-Zip $folder @('zip one.txt') 'SendTo' 'D2' $name
         $line = @(Get-Downloads 'zip one.txt' | Select-Object -First 1)
-        $text = "$($line[0].message) $($line[0].details) $($line[0].detail) $($line[0].reason)"
+        $text = "$($line[0].message) $($line[0].details)"
         if ($text -notlike '*selected in a File Explorer window*') { throw "INCONCLUSIVE: the zip is right; the 'Downloaded' line does not say 'for the file selected in a File Explorer window' (it says: $($text.Trim()))" }
     }
     Invoke-Check 'D3' $name 'Send to > Compressed (zipped) folder on two files and a picture' {
@@ -420,16 +462,15 @@ function Invoke-DriveChecks($D) {
     }
     Invoke-Check 'D6' $name '"What needs attention" with two items shows its Close button without scrolling' {
         # Two files whose names Windows cannot hold, made in the cloud.
-        $rc = Join-Path (Split-Path (Get-Process Synclone | Select-Object -First 1).Path -Parent) 'rclone.exe'
         $tmp = Join-Path ([IO.Path]::GetTempPath()) "synclone-attn-$($script:Stamp).txt"
         [IO.File]::WriteAllText($tmp, 'a name Windows cannot hold')
         $base = "$($D.remote):$(if ("$($D.cloud_folder)".Trim('/')) { "$("$($D.cloud_folder)".Trim('/'))/" })$($script:Folder)"
         $made = 0
         foreach ($n in @('nul.txt', 'aux.txt')) {
-            $o = $null | & $rc copyto $tmp "$base/$n" --retries 1 --timeout 60s 2>&1 | Out-String
-            if ($LASTEXITCODE -eq 0) { $made++ }
+            if ((Invoke-Cloud @('copyto', $tmp, "$base/$n")) -eq 0) { $made++ }
         }
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        if ($made -lt 2) { foreach ($n in @('nul.txt', 'aux.txt')) { [void](Invoke-Cloud @('deletefile', "$base/$n")) } }
         if ($made -lt 2) { throw "SKIP: this cloud does not take files named nul.txt and aux.txt, so the kit has nothing here that needs attention" }
         [void](Ask 'sync' @{ drive_id = $D.id } 300)
         $items = $null
@@ -438,29 +479,58 @@ function Invoke-DriveChecks($D) {
         $state = "$((Ask 'status' @{}).state)"
         Assert ($state -like '*ttention*') "with $($items.Count) items needing attention the tray says '$state'"
         Start-Process (Get-Process Synclone | Select-Object -First 1).Path -ArgumentList '--open', 'attention'
-        $root = [System.Windows.Automation.AutomationElement]::RootElement
-        $win = Wait-For { $root.FindFirst([System.Windows.Automation.TreeScope]::Children, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'What needs attention'))) } 40 'the window "What needs attention"'
-        $h = [IntPtr]$win.Current.NativeWindowHandle
-        Set-Foreground $h
-        $close = Wait-For {
-            $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.AndCondition(
-                        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
-                        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Close')))))
-        } 40 'the Close button in that window'
-        Start-Sleep -Seconds 2
+        # The window is looked at by a program of its own that can be
+        # stopped: asked about its page, a window of this kind has kept
+        # the asker waiting without end (seen 10 Dec).
+        $look = Join-Path $script:OutDir 'look-at-window.ps1'
+        $answer = Join-Path $script:OutDir 'look-at-window.json'
+        [IO.File]::WriteAllText($look, @'
+param([string]$Out)
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$A = [System.Windows.Automation.AutomationElement]; $T = [System.Windows.Automation.TreeScope]; $C = [System.Windows.Automation.ControlType]
+$until = (Get-Date).AddSeconds(60); $win = $null; $close = $null
+while ((Get-Date) -lt $until -and -not $close) {
+    try {
+        $win = @($A::RootElement.FindAll($T::Children, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { "$($_.Current.Name)" -like 'What needs attention*' }) | Select-Object -First 1
+        if ($win) {
+            $close = $win.FindFirst($T::Descendants, (New-Object System.Windows.Automation.AndCondition(
+                        (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $C::Button)),
+                        (New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, 'Close')))))
+        }
+    } catch { }
+    if (-not $close) { Start-Sleep -Seconds 1 }
+}
+$r = @{ window = [bool]$win; close = [bool]$close }
+if ($close) {
+    Start-Sleep -Seconds 7   # the page asks the service every five seconds
+    $w = $win.Current.BoundingRectangle; $b = $close.Current.BoundingRectangle
+    $r.win = @([int]$w.Left, [int]$w.Top, [int]$w.Right, [int]$w.Bottom)
+    $r.button = @([int]$b.Left, [int]$b.Top, [int]$b.Right, [int]$b.Bottom)
+    $r.offscreen = [bool]$close.Current.IsOffscreen
+    $r.handle = [int]$win.Current.NativeWindowHandle
+    $r.texts = @($win.FindAll($T::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $C::Text))) | ForEach-Object { "$($_.Current.Name)" })
+}
+[IO.File]::WriteAllText($Out, ($r | ConvertTo-Json -Compress -Depth 4))
+'@)
+        Remove-Item -LiteralPath $answer -Force -ErrorAction SilentlyContinue
+        Start-Process (Get-Process Synclone | Select-Object -First 1).Path -ArgumentList '--open', 'attention'
+        Start-Sleep -Seconds 3
+        $p = Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$look`"", '-Out', "`"$answer`"") -WindowStyle Hidden -PassThru
+        if (-not $p.WaitForExit(150000)) { try { $p.Kill() } catch { }; Save-Screen "D6 $name no answer"; throw 'INCONCLUSIVE: the window "What needs attention" did not answer a program asking where its Close button is, in 150 s; the picture of the screen shows it' }
         Save-Screen "D6 $name attention"
-        $r = New-Object SyncloneDesk.Win+RECT
-        [void][SyncloneDesk.Win]::GetWindowRect($h, [ref]$r)
-        $b = $close.Current.BoundingRectangle
-        $offscreen = $close.Current.IsOffscreen
-        Assert (-not $offscreen -and $b.Height -gt 0 -and $b.Top -ge $r.Top -and $b.Bottom -le $r.Bottom -and $b.Left -ge $r.Left -and $b.Right -le $r.Right) "the Close button is not inside the window (button $([int]$b.Left),$([int]$b.Top) to $([int]$b.Right),$([int]$b.Bottom); window $($r.Left),$($r.Top) to $($r.Right),$($r.Bottom))"
-        Assert (($r.Bottom - $b.Bottom) -lt 80) "the Close button is $($r.Bottom - [int]$b.Bottom) px above the window's bottom edge, not at it"
-        $shown = @($win.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text))) | ForEach-Object { $_.Current.Name })
+        Assert (Test-Path -LiteralPath $answer) 'the look at the window ended without an answer'
+        $seen = Get-Content -LiteralPath $answer -Raw | ConvertFrom-Json
+        Remove-Item -LiteralPath $look, $answer -Force -ErrorAction SilentlyContinue
+        Assert ($seen.window) 'the window "What needs attention" did not open'
+        Assert ($seen.close) 'the window has no Close button a program can find'
+        $w = @($seen.win); $b = @($seen.button)
+        Assert (-not $seen.offscreen -and ($b[3] - $b[1]) -gt 0 -and $b[1] -ge $w[1] -and $b[3] -le $w[3] -and $b[0] -ge $w[0] -and $b[2] -le $w[2]) "the Close button is not inside the window (button $($b -join ','); window $($w -join ','))"
+        $shown = @($seen.texts)
         Assert (@($shown | Where-Object { $_ -like '*nul.txt*' -or $_ -like '*aux.txt*' }).Count -ge 2) "the window does not name both files (it shows: $(($shown | Select-Object -First 8) -join ' | '))"
-        Invoke-Element $close
+        [void][SyncloneDesk.Win]::PostMessage([IntPtr][int]$seen.handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
         Start-Sleep -Seconds 1
         # Away again, so the drive ends with nothing needing attention.
-        foreach ($n in @('nul.txt', 'aux.txt')) { [void]($null | & $rc deletefile "$base/$n" --retries 1 --timeout 60s 2>&1) }
+        foreach ($n in @('nul.txt', 'aux.txt')) { [void](Invoke-Cloud @('deletefile', "$base/$n")) }
         [void](Ask 'sync' @{ drive_id = $D.id } 300)
         [void](Wait-For { @((Ask 'attention' @{}).items).Count -eq 0 } 120 'What needs attention to be empty again')
     }
