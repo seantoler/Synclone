@@ -1,0 +1,542 @@
+<#
+.SYNOPSIS
+  The steps of the manual page that a script can do after all, on the
+  desktop of the test account: it works File Explorer's own menus and
+  windows as a person would and looks at the result (DECISIONS.md D-054).
+
+.DESCRIPTION
+  Run it in the test account's own desktop session (not a background
+  one), after retest.ps1, with nobody at the keyboard: it opens Explorer
+  windows, presses keys and reads menus.
+
+    powershell -ExecutionPolicy Bypass -File desktop-checks.ps1
+
+  It makes the folder _retest-manual in each test drive (through
+  retest.ps1 -PrepareManual, with that script's guards), and removes it at
+  the end. Per drive:
+
+    D1  Explorer's Home, opened three times (once with large icons),
+        downloads nothing
+    D2  Send to > Compressed (zipped) folder on a cloud-only file
+    D3  the same on two files and a picture at once
+    D4  Windows 11's own Compress to > ZIP file
+    D5  the three status icons, and the arrows-then-check of a new file
+    D6  "What needs attention" with two items: the Close button is in view
+
+  and once:
+
+    D7  Windows Security's protection history has nothing about Synclone
+    D8  the navigation pane has one Synclone entry
+
+  Each ends as PASS, FAIL, INCONCLUSIVE or SKIP, as in retest.ps1. A
+  picture of the screen is kept for every step, beside report.txt.
+
+.PARAMETER WholeCloud
+  The test drives are whole clouds of accounts marked as made for testing
+  (see retest.ps1).
+
+.PARAMETER Only
+  Run only these checks (D1 to D8).
+#>
+param(
+    [string[]]$Drives,
+    [switch]$WholeCloud,
+    [string]$OutRoot,
+    [string[]]$Only,
+    [switch]$KeepFiles
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing, System.IO.Compression.FileSystem
+Add-Type -Namespace SyncloneDesk -Name Win -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern void SHAddToRecentDocs(uint flags, string path);
+[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+'@
+
+$script:Stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+if (-not $OutRoot) { $OutRoot = $env:PUBLIC }
+$script:OutDir = Join-Path $OutRoot "synclone-desktop-checks-$($script:Stamp)"
+[void](New-Item -ItemType Directory -Path $script:OutDir -Force)
+$script:Results = New-Object System.Collections.ArrayList
+$script:Folder = '_retest-manual'
+$script:Shots = 0
+$kit = $PSScriptRoot
+
+function Say([string]$t) { Write-Host "$((Get-Date).ToString('HH:mm:ss'))  $t" }
+
+function Ask([string]$method, $params, [int]$timeoutSec = 120) {
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', "synclone-$($env:USERNAME -replace '[^A-Za-z0-9_\-]', '')", [System.IO.Pipes.PipeDirection]::InOut)
+    try {
+        $pipe.Connect(5000)
+        if ($null -eq $params) { $params = @{} }
+        $bytes = [Text.Encoding]::UTF8.GetBytes((@{ jsonrpc = '2.0'; id = 1; method = $method; params = $params } | ConvertTo-Json -Compress -Depth 8) + "`n")
+        $pipe.Write($bytes, 0, $bytes.Length); $pipe.Flush()
+        $reader = New-Object System.IO.StreamReader($pipe, [Text.Encoding]::UTF8)
+        while ($true) {
+            $task = $reader.ReadLineAsync()
+            if (-not $task.Wait($timeoutSec * 1000)) { throw "no answer to $method in $timeoutSec s" }
+            $line = $task.Result
+            if ($null -eq $line) { throw "no answer to $method" }
+            $msg = $line | ConvertFrom-Json
+            if ($msg.method -eq 'event') { continue }
+            if ($msg.error) { throw "${method}: $($msg.error.message)" }
+            return $msg.result
+        }
+    } finally { $pipe.Dispose() }
+}
+
+function Assert([bool]$Ok, [string]$Message) { if (-not $Ok) { throw $Message } }
+
+function Wait-For([scriptblock]$Test, [int]$Seconds, [string]$What) {
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ($true) {
+        $v = & $Test
+        if ($v) { return $v }
+        if ((Get-Date) -gt $until) { throw "waited $Seconds s for $What" }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+# A picture of the whole screen, numbered, named after the step.
+function Save-Screen([string]$Name) {
+    try {
+        $script:Shots++
+        $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+        $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+        $file = Join-Path $script:OutDir ("{0:00} {1}.png" -f $script:Shots, ($Name -replace '[\\/:*?"<>|]', '-'))
+        $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
+        $g.Dispose(); $bmp.Dispose()
+    } catch { }
+}
+
+function Add-Result([string]$Id, [string]$Drive, [string]$Status, [double]$Seconds, [string]$Title, [string]$Reason) {
+    [void]$script:Results.Add(@{ Id = $Id; Drive = $Drive; Status = $Status; Seconds = $Seconds; Title = $Title; Reason = $Reason })
+    Say ("{0}  {1,-4} {2,-26} {3,6:0.0}s  {4}" -f $Status, $Id, $Drive, $Seconds, $Title)
+    if ($Status -ne 'PASS' -and $Reason) { Write-Host "             $Reason" }
+}
+
+function Test-Wanted([string]$Id) { return (-not $Only) -or ($Only -contains $Id) }
+
+# A throw whose text starts with one of these is not a failure.
+function Invoke-Check([string]$Id, [string]$Drive, [string]$Title, [scriptblock]$Body) {
+    if (-not (Test-Wanted $Id)) { return }
+    $t = Get-Date
+    try {
+        & $Body
+        Add-Result $Id $Drive 'PASS' ((Get-Date) - $t).TotalSeconds $Title ''
+    } catch {
+        $m = "$($_.Exception.Message)"
+        Save-Screen "$Id $Drive stopped"
+        if ($m -like 'SKIP: *') { Add-Result $Id $Drive 'SKIP' ((Get-Date) - $t).TotalSeconds $Title $m.Substring(6) }
+        elseif ($m -like 'INCONCLUSIVE: *') { Add-Result $Id $Drive 'INCONCLUSIVE' ((Get-Date) - $t).TotalSeconds $Title $m.Substring(14) }
+        else { Add-Result $Id $Drive 'FAIL' ((Get-Date) - $t).TotalSeconds $Title $m }
+    } finally { Close-Leftovers }
+}
+
+# ----------------------------------------------------------------- files
+
+function Test-CloudOnly([string]$Path) { return (([int][IO.File]::GetAttributes($Path)) -band 0x400000) -ne 0 }
+
+function Get-Icon([string]$Path) {
+    try {
+        $sh = New-Object -ComObject Shell.Application
+        $v = $sh.NameSpace((Split-Path $Path -Parent)).ParseName((Split-Path $Path -Leaf)).ExtendedProperty('System.StorageProviderState')
+        if ($null -eq $v -or "$v" -eq '') { return 0 }
+        return [int]$v
+    } catch { return -1 }
+}
+
+function Get-IconName([int]$i) {
+    switch ($i) { 0 { 'no icon' } 1 { 'the cloud icon' } 2 { 'the outlined check' } 3 { 'the solid check' } { $_ -in 4, 5, 6 } { 'the sync arrows' } 7 { 'the error icon' } default { "state $i" } }
+}
+
+function Set-CloudOnly([string]$Path) {
+    if (Test-CloudOnly $Path) { return }
+    $o = & (Join-Path $env:SystemRoot 'System32\attrib.exe') +U -P $Path 2>&1 | Out-String
+    if ($o.Trim()) { throw "Free up space on $(Split-Path $Path -Leaf) was refused: $($o.Trim())" }
+    [void](Wait-For { Test-CloudOnly $Path } 30 "$(Split-Path $Path -Leaf) to be cloud-only again")
+}
+
+# Recent activity lines that say this file was downloaded.
+function Get-Downloads([string]$Name) {
+    $a = Ask 'activity' @{ limit = 400 }
+    $items = if ($a.items) { $a.items } else { $a }
+    return @($items | Where-Object { "$($_.message)" -like "Downloaded*$Name*" })
+}
+
+# -------------------------------------------------------------- windows
+
+function Get-ExplorerWindows {
+    $sh = New-Object -ComObject Shell.Application
+    return @($sh.Windows() | Where-Object { $_ -and "$($_.FullName)" -like '*\explorer.exe' })
+}
+
+function Close-ExplorerWindows {
+    foreach ($w in Get-ExplorerWindows) { try { $w.Quit() } catch { } }
+    Start-Sleep -Milliseconds 800
+}
+
+function Set-Foreground([IntPtr]$Handle) {
+    [void][SyncloneDesk.Win]::ShowWindow($Handle, 9)
+    # Windows lets a program take the foreground only right after input:
+    # a tap on Alt is that input.
+    [SyncloneDesk.Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+    [SyncloneDesk.Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    [void][SyncloneDesk.Win]::SetForegroundWindow($Handle)
+    Start-Sleep -Milliseconds 400
+}
+
+# An Explorer window on a folder, with these files selected and the
+# keyboard in its list.
+function Open-Folder([string]$Folder, [string[]]$Select) {
+    Close-ExplorerWindows
+    Start-Process explorer.exe -ArgumentList "`"$Folder`""
+    $w = Wait-For {
+        @(Get-ExplorerWindows | Where-Object { try { $_.Document.Folder.Self.Path -eq $Folder } catch { $false } }) | Select-Object -First 1
+    } 30 "an Explorer window on $Folder"
+    Start-Sleep -Seconds 2
+    Set-Foreground ([IntPtr]$w.HWND)
+    $first = $true
+    foreach ($n in $Select) {
+        $item = Wait-For { $w.Document.Folder.ParseName($n) } 20 "$n in the Explorer window"
+        # 1 select, 4 clear the others, 8 scroll to it, 16 give it the focus
+        $w.Document.SelectItem($item, $(if ($first) { 1 + 4 + 8 + 16 } else { 1 }))
+        $first = $false
+    }
+    Start-Sleep -Milliseconds 700
+    Assert (@($w.Document.SelectedItems()).Count -eq @($Select).Count) "Explorer selected $(@($w.Document.SelectedItems()).Count) of $(@($Select).Count) files"
+    return $w
+}
+
+function Find-Menu([string[]]$Names, [int]$Seconds = 12) {
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $kinds = New-Object System.Windows.Automation.OrCondition(
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)),
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)),
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ($true) {
+        # Menus are windows of their own at the top of the desktop, or
+        # live inside the Explorer window (Windows 11's own menu).
+        foreach ($top in @($root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition))) {
+            try {
+                $class = $top.Current.ClassName
+                if ($class -ne '#32768' -and $class -notlike '*Popup*' -and $class -ne 'CabinetWClass' -and $class -notlike 'Xaml*' -and $class -notlike 'Microsoft.UI*') { continue }
+                foreach ($e in @($top.FindAll([System.Windows.Automation.TreeScope]::Descendants, $kinds))) {
+                    $n = "$($e.Current.Name)"
+                    foreach ($want in $Names) { if ($n -like $want) { return $e } }
+                }
+            } catch { }
+        }
+        if ((Get-Date) -gt $until) { return $null }
+        Start-Sleep -Milliseconds 400
+    }
+}
+
+function Invoke-Element($e) {
+    $p = $null
+    if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke(); return }
+    if ($e.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) { $p.Expand(); return }
+    if ($e.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) { $p.Select(); return }
+    throw "the menu entry '$($e.Current.Name)' cannot be pressed"
+}
+
+function Open-Submenu($e) {
+    $p = $null
+    if ($e.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) { $p.Expand() } else { Invoke-Element $e }
+    Start-Sleep -Milliseconds 900
+}
+
+# Error boxes Explorer put up (the zip folder's "0x8007018B" box, for one).
+function Get-ErrorBoxes {
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $out = @()
+    foreach ($top in @($root.FindAll([System.Windows.Automation.TreeScope]::Children, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, '#32770'))))) {
+        try {
+            $text = @($top.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text))) | ForEach-Object { $_.Current.Name }) -join ' '
+            $out += @{ Title = "$($top.Current.Name)"; Text = $text; Handle = [IntPtr]$top.Current.NativeWindowHandle }
+        } catch { }
+    }
+    return $out
+}
+
+function Close-Leftovers {
+    try { [System.Windows.Forms.SendKeys]::SendWait('{ESC}') } catch { }
+    foreach ($b in @(Get-ErrorBoxes)) { [void][SyncloneDesk.Win]::PostMessage($b.Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+    Close-ExplorerWindows
+}
+
+function Read-ZipEntry([string]$Zip, [string]$Name) {
+    $z = [System.IO.Compression.ZipFile]::OpenRead($Zip)
+    try {
+        $e = @($z.Entries | Where-Object { $_.Name -eq $Name })
+        if (-not $e.Count) { return $null }
+        $ms = New-Object IO.MemoryStream
+        $s = $e[0].Open(); $s.CopyTo($ms); $s.Dispose()
+        return , $ms.ToArray()
+    } finally { $z.Dispose() }
+}
+
+# Works one of Explorer's two zip commands on the files and checks the zip.
+function Test-Zip([string]$Folder, [string[]]$Files, [string]$Way, [string]$Id, [string]$Drive) {
+    foreach ($f in $Files) { Set-CloudOnly (Join-Path $Folder $f) }
+    $before = @(Get-ChildItem -LiteralPath $Folder -Filter *.zip | ForEach-Object Name)
+    $want = @{}
+    foreach ($f in $Files) { $want[$f] = $null }
+    $w = Open-Folder $Folder $Files
+    Save-Screen "$Id $Drive selected"
+    if ($Way -eq 'SendTo') {
+        # Shift+F10: the full menu ("Show more options").
+        [System.Windows.Forms.SendKeys]::SendWait('+{F10}')
+        $send = Find-Menu @('Send to')
+        Assert ($null -ne $send) 'the menu has no "Send to" (the menu did not open, or Windows names it differently here)'
+        Open-Submenu $send
+        $zipIt = Find-Menu @('Compressed (zipped) folder')
+        Save-Screen "$Id $Drive menu"
+        Assert ($null -ne $zipIt) '"Send to" has no "Compressed (zipped) folder"'
+        Invoke-Element $zipIt
+    } else {
+        # The Menu key: Windows 11's own menu.
+        [SyncloneDesk.Win]::keybd_event(0x5D, 0, 0, [UIntPtr]::Zero)
+        [SyncloneDesk.Win]::keybd_event(0x5D, 0, 2, [UIntPtr]::Zero)
+        $c = Find-Menu @('Compress to ZIP file', 'Compress to*')
+        Save-Screen "$Id $Drive menu"
+        if ($null -eq $c) { throw 'SKIP: this Windows has no "Compress to" in its menu' }
+        if ("$($c.Current.Name)" -eq 'Compress to ZIP file') { Invoke-Element $c }
+        else {
+            Open-Submenu $c
+            $zipIt = Find-Menu @('ZIP File', 'ZIP file')
+            Save-Screen "$Id $Drive submenu"
+            Assert ($null -ne $zipIt) '"Compress to" has no "ZIP File"'
+            Invoke-Element $zipIt
+        }
+    }
+    # The zip, or an error box, whichever comes.
+    $zip = $null; $box = $null
+    $until = (Get-Date).AddSeconds(90)
+    while (-not $zip -and -not $box -and (Get-Date) -lt $until) {
+        Start-Sleep -Seconds 1
+        $box = @(Get-ErrorBoxes | Where-Object { $_.Text -or $_.Title }) | Select-Object -First 1
+        $new = @(Get-ChildItem -LiteralPath $Folder -Filter *.zip | Where-Object { $before -notcontains $_.Name -and $_.Length -gt 22 })
+        if ($new.Count) { $zip = $new[0].FullName }
+    }
+    Save-Screen "$Id $Drive after"
+    if ($box) { throw "Explorer showed an error: '$($box.Title)': $($box.Text)" }
+    Assert ($null -ne $zip) 'no zip file appeared in 90 s, and no error either'
+    # Explorer leaves the new zip's name open for typing.
+    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    Start-Sleep -Seconds 3
+    $late = @(Get-ErrorBoxes | Where-Object { $_.Text -or $_.Title }) | Select-Object -First 1
+    if ($late) { throw "Explorer showed an error: '$($late.Title)': $($late.Text)" }
+    # The zip may still be written.
+    $ok = Wait-For { try { $z = [System.IO.Compression.ZipFile]::OpenRead($zip); $n = $z.Entries.Count; $z.Dispose(); $n -ge @($Files).Count } catch { $false } } 60 'the zip to hold every file'
+    foreach ($f in $Files) {
+        $inZip = Read-ZipEntry $zip $f
+        Assert ($null -ne $inZip) "the zip does not hold $f"
+        $real = [IO.File]::ReadAllBytes((Join-Path $Folder $f))
+        Assert ([Convert]::ToBase64String($inZip) -eq [Convert]::ToBase64String($real)) "$f inside the zip is not the file's content ($($inZip.Length) bytes, the file has $($real.Length))"
+        Assert (-not (Test-CloudOnly (Join-Path $Folder $f))) "$f is in the zip and still shows as cloud-only"
+    }
+    $why = @(Get-Downloads $Files[0] | Select-Object -First 1)
+    Assert ($why.Count -gt 0) "Recent activity has no 'Downloaded' line for $($Files[0])"
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+}
+
+# --------------------------------------------------------------- checks
+
+function Invoke-DriveChecks($D) {
+    $folder = Join-Path "$($D.folder)" $script:Folder
+    $name = "$($D.name)"
+
+    Invoke-Check 'D1' $name 'Explorer''s Home downloads nothing' {
+        $pic = Join-Path $folder 'home picture.png'
+        # Opened once, so that it is a recent file, the kind Home lists.
+        [void][IO.File]::ReadAllBytes($pic)
+        [SyncloneDesk.Win]::SHAddToRecentDocs(3, $pic)
+        Start-Sleep -Seconds 3
+        Set-CloudOnly $pic
+        $before = @(Get-Downloads 'home picture.png').Count
+        foreach ($round in 1..3) {
+            Close-ExplorerWindows
+            Start-Process explorer.exe -ArgumentList 'shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}'
+            $w = Wait-For { @(Get-ExplorerWindows) | Select-Object -First 1 } 30 'an Explorer window on Home'
+            Set-Foreground ([IntPtr]$w.HWND)
+            if ($round -eq 3) { try { $w.Document.CurrentViewMode = 1; $w.Document.IconSize = 96 } catch { } }
+            Start-Sleep -Seconds 60
+            Save-Screen "D1 $name Home round $round"
+            Assert (Test-CloudOnly $pic) "round ${round}: home picture.png was downloaded while Home was open"
+            $now = @(Get-Downloads 'home picture.png').Count
+            Assert ($now -eq $before) "round ${round}: Recent activity has a new 'Downloaded' line for home picture.png"
+        }
+        $listed = $false
+        try { $listed = @((New-Object -ComObject Shell.Application).NameSpace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() | Where-Object { $_.Name -like 'home picture*' }).Count -gt 0 } catch { }
+        if (-not $listed) { throw 'INCONCLUSIVE: nothing was downloaded, but Home did not list home picture.png among its recent files, so it had no reason to' }
+    }
+    Invoke-Check 'D2' $name 'Send to > Compressed (zipped) folder on a cloud-only file' {
+        Test-Zip $folder @('zip one.txt') 'SendTo' 'D2' $name
+        $line = @(Get-Downloads 'zip one.txt' | Select-Object -First 1)
+        $text = "$($line[0].message) $($line[0].details) $($line[0].detail) $($line[0].reason)"
+        if ($text -notlike '*selected in a File Explorer window*') { throw "INCONCLUSIVE: the zip is right; the 'Downloaded' line does not say 'for the file selected in a File Explorer window' (it says: $($text.Trim()))" }
+    }
+    Invoke-Check 'D3' $name 'Send to > Compressed (zipped) folder on two files and a picture' {
+        Test-Zip $folder @('zip two.txt', 'zip picture.png') 'SendTo' 'D3' $name
+    }
+    Invoke-Check 'D4' $name 'Windows 11''s Compress to > ZIP file on a cloud-only file' {
+        Test-Zip $folder @('compress to.txt') 'CompressTo' 'D4' $name
+    }
+    Invoke-Check 'D5' $name 'The status icons: cloud, outlined check, solid check; a new file shows arrows, then the check' {
+        $w = Open-Folder $folder @('look cloud only.txt')
+        try { $w.Document.CurrentViewMode = 4 } catch { }
+        Start-Sleep -Seconds 2
+        Save-Screen "D5 $name details"
+        foreach ($p in @(@('look cloud only.txt', 1), @('look on this device.txt', 2), @('look always kept.txt', 3))) {
+            $i = Get-Icon (Join-Path $folder $p[0])
+            Assert ($i -eq $p[1]) "$($p[0]) shows $(Get-IconName $i), not $(Get-IconName $p[1])"
+        }
+        try { $w.Document.CurrentViewMode = 1; $w.Document.IconSize = 96 } catch { }
+        Start-Sleep -Seconds 2
+        Save-Screen "D5 $name large icons"
+        $new = Join-Path $folder "copied in $($script:Stamp).bin"
+        $bytes = New-Object byte[] (3MB); (New-Object Random 7).NextBytes($bytes)
+        [IO.File]::WriteAllBytes($new, $bytes)
+        $seen = @{}
+        $until = (Get-Date).AddSeconds(120)
+        while ((Get-Date) -lt $until) {
+            $i = Get-Icon $new; $seen[$i] = $true
+            if ($i -eq 2 -and $seen.Count -gt 1) { break }
+            if ($i -eq 2 -and ((Get-Date) -gt $until.AddSeconds(-100))) { break }
+            Start-Sleep -Milliseconds 150
+        }
+        Save-Screen "D5 $name new file"
+        Assert ((Get-Icon $new) -eq 2) "the new file ends with $(Get-IconName (Get-Icon $new)), not the outlined check"
+        if (-not ($seen.ContainsKey(4) -or $seen.ContainsKey(5) -or $seen.ContainsKey(6))) { throw "INCONCLUSIVE: the new file ended with the outlined check; the sync arrows were not caught on the way (seen: $((@($seen.Keys | Sort-Object | ForEach-Object { Get-IconName $_ })) -join ', '))" }
+    }
+    Invoke-Check 'D6' $name '"What needs attention" with two items shows its Close button without scrolling' {
+        # Two files whose names Windows cannot hold, made in the cloud.
+        $rc = Join-Path (Split-Path (Get-Process Synclone | Select-Object -First 1).Path -Parent) 'rclone.exe'
+        $tmp = Join-Path ([IO.Path]::GetTempPath()) "synclone-attn-$($script:Stamp).txt"
+        [IO.File]::WriteAllText($tmp, 'a name Windows cannot hold')
+        $base = "$($D.remote):$(if ("$($D.cloud_folder)".Trim('/')) { "$("$($D.cloud_folder)".Trim('/'))/" })$($script:Folder)"
+        $made = 0
+        foreach ($n in @('nul.txt', 'aux.txt')) {
+            $o = $null | & $rc copyto $tmp "$base/$n" --retries 1 --timeout 60s 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) { $made++ }
+        }
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        if ($made -lt 2) { throw "SKIP: this cloud does not take files named nul.txt and aux.txt, so the kit has nothing here that needs attention" }
+        [void](Ask 'sync' @{ drive_id = $D.id } 300)
+        $items = $null
+        try { $items = Wait-For { $a = @((Ask 'attention' @{}).items); if ($a.Count -ge 2) { , $a } } 120 'two items in What needs attention' } catch { }
+        if (-not $items) { throw "INCONCLUSIVE: the two files are in the cloud and Synclone lists $(@((Ask 'attention' @{}).items).Count) item(s) needing attention, so the window was not looked at" }
+        $state = "$((Ask 'status' @{}).state)"
+        Assert ($state -like '*ttention*') "with $($items.Count) items needing attention the tray says '$state'"
+        Start-Process (Get-Process Synclone | Select-Object -First 1).Path -ArgumentList '--open', 'attention'
+        $root = [System.Windows.Automation.AutomationElement]::RootElement
+        $win = Wait-For { $root.FindFirst([System.Windows.Automation.TreeScope]::Children, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'What needs attention'))) } 40 'the window "What needs attention"'
+        $h = [IntPtr]$win.Current.NativeWindowHandle
+        Set-Foreground $h
+        $close = Wait-For {
+            $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.AndCondition(
+                        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
+                        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Close')))))
+        } 40 'the Close button in that window'
+        Start-Sleep -Seconds 2
+        Save-Screen "D6 $name attention"
+        $r = New-Object SyncloneDesk.Win+RECT
+        [void][SyncloneDesk.Win]::GetWindowRect($h, [ref]$r)
+        $b = $close.Current.BoundingRectangle
+        $offscreen = $close.Current.IsOffscreen
+        Assert (-not $offscreen -and $b.Height -gt 0 -and $b.Top -ge $r.Top -and $b.Bottom -le $r.Bottom -and $b.Left -ge $r.Left -and $b.Right -le $r.Right) "the Close button is not inside the window (button $([int]$b.Left),$([int]$b.Top) to $([int]$b.Right),$([int]$b.Bottom); window $($r.Left),$($r.Top) to $($r.Right),$($r.Bottom))"
+        Assert (($r.Bottom - $b.Bottom) -lt 80) "the Close button is $($r.Bottom - [int]$b.Bottom) px above the window's bottom edge, not at it"
+        $shown = @($win.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text))) | ForEach-Object { $_.Current.Name })
+        Assert (@($shown | Where-Object { $_ -like '*nul.txt*' -or $_ -like '*aux.txt*' }).Count -ge 2) "the window does not name both files (it shows: $(($shown | Select-Object -First 8) -join ' | '))"
+        Invoke-Element $close
+        Start-Sleep -Seconds 1
+        # Away again, so the drive ends with nothing needing attention.
+        foreach ($n in @('nul.txt', 'aux.txt')) { [void]($null | & $rc deletefile "$base/$n" --retries 1 --timeout 60s 2>&1) }
+        [void](Ask 'sync' @{ drive_id = $D.id } 300)
+        [void](Wait-For { @((Ask 'attention' @{}).items).Count -eq 0 } 120 'What needs attention to be empty again')
+    }
+}
+
+function Invoke-MachineChecks {
+    Invoke-Check 'D7' '' 'Windows Security''s protection history has nothing about Synclone' {
+        $found = @()
+        try { $found = @(Get-MpThreatDetection -ErrorAction Stop) } catch { throw "SKIP: this account cannot read Defender's history ($($_.Exception.Message)); the runner reads it from outside the desktop session instead" }
+        $ours = @($found | Where-Object { ("$($_.Resources) $($_.ProcessName)") -match '(?i)synclone|rclone' })
+        Assert ($ours.Count -eq 0) "Defender's history names Synclone or rclone $($ours.Count) time(s): $((@($ours | Select-Object -First 3 | ForEach-Object { "$($_.InitialDetectionTime) $(@($_.Resources) -join ' ')" })) -join '; ')"
+    }
+    Invoke-Check 'D8' '' 'The navigation pane has one Synclone entry' {
+        $n = 0
+        foreach ($k in @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace' -ErrorAction SilentlyContinue)) {
+            $clsid = Split-Path $k.Name -Leaf
+            $c = Get-ItemProperty "HKCU:\Software\Classes\CLSID\$clsid" -ErrorAction SilentlyContinue
+            if ($c -and "$($c.'(default)')" -like 'Synclone*' -and $c.'System.IsPinnedToNameSpaceTree' -eq 1) { $n++ }
+        }
+        Assert ($n -eq 1) "Explorer's navigation pane has $n Synclone entries"
+        Start-Process explorer.exe -ArgumentList "`"$((Ask 'status' @{}).sync_root)`""
+        Start-Sleep -Seconds 4
+        Save-Screen 'D8 navigation pane'
+    }
+}
+
+# ------------------------------------------------------------------ run
+
+$exit = 2
+try {
+    $all = @(Ask 'drive.list' @{})
+    $want = if ($WholeCloud) { '' } else { '_synclone-test' }
+    $mine = @($all | Where-Object { $_.state -eq 'connected' -and "$($_.cloud_folder)".Trim('/') -eq $want })
+    if ($Drives) { $mine = @($mine | Where-Object { $Drives -contains $_.name }) }
+    if (-not $mine.Count) { throw "no test drive found (drives: $((@($all | ForEach-Object { "$($_.name) [$($_.cloud_folder)]" })) -join ', '))" }
+    $s = Ask 'status' @{}
+    Say "Desktop checks, $($s.app) $($s.version) commit $($s.commit), on: $((@($mine | ForEach-Object { $_.name })) -join ', ')"
+
+    # The files, each with the icon its step starts from: the kit makes them.
+    $prep = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $kit 'retest.ps1'), '-PrepareManual', '-Drives', ((@($mine | ForEach-Object { $_.name })) -join ','))
+    if ($WholeCloud) { $prep += '-WholeCloud' }
+    & powershell.exe @prep | ForEach-Object { Write-Host "    $_" }
+    if ($LASTEXITCODE -ne 0) { throw 'retest.ps1 -PrepareManual could not make the files these checks start from' }
+
+    foreach ($d in $mine) { Invoke-DriveChecks $d }
+    Invoke-MachineChecks
+} catch {
+    Add-Result '' '' 'FAIL' 0 'The desktop checks could not run' "$($_.Exception.Message)"
+} finally {
+    Close-Leftovers
+    if (-not $KeepFiles) {
+        try {
+            $rm = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $kit 'retest.ps1'), '-RemoveManual')
+            if ($Drives) { $rm += @('-Drives', ($Drives -join ',')) }
+            if ($WholeCloud) { $rm += '-WholeCloud' }
+            & powershell.exe @rm | ForEach-Object { Write-Host "    $_" }
+        } catch { Say "could not remove $($script:Folder): $($_.Exception.Message)" }
+    }
+    $out = New-Object System.Collections.ArrayList
+    $s = $null; try { $s = Ask 'status' @{} } catch { }
+    [void]$out.Add("Synclone desktop checks, $((Get-Date).ToString('yyyy-MM-dd HH:mm'))")
+    if ($s) { [void]$out.Add("Build: $($s.app) $($s.version), commit $($s.commit)") }
+    $pass = @($script:Results | Where-Object { $_.Status -eq 'PASS' }).Count
+    $fail = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
+    $inc = @($script:Results | Where-Object { $_.Status -eq 'INCONCLUSIVE' }).Count
+    $skip = @($script:Results | Where-Object { $_.Status -eq 'SKIP' }).Count
+    [void]$out.Add("RESULT: $(if ($fail) { 'FAILED' } elseif ($inc) { 'PASSED, WITH CHECKS THAT SHOWED NOTHING' } else { 'PASSED' }): $pass passed, $fail failed, $inc inconclusive, $skip skipped")
+    [void]$out.Add('')
+    foreach ($r in $script:Results) {
+        [void]$out.Add(("{0}  {1,-3} {2,-24} {3,6:0.0}s  {4}" -f $r.Status, $(if ($r.Id) { $r.Id } else { '-' }), $(if ($r.Drive) { $r.Drive } else { '(the machine)' }), $r.Seconds, $r.Title))
+        if ($r.Reason) { [void]$out.Add("      $(if ($r.Status -eq 'FAIL') { 'WHY: ' } elseif ($r.Status -eq 'INCONCLUSIVE') { 'DID NOT HAPPEN: ' } else { '' })$($r.Reason)") }
+    }
+    [void]$out.Add('')
+    [void]$out.Add("Pictures of the screen at each step are beside this file.")
+    [IO.File]::WriteAllLines((Join-Path $script:OutDir 'report.txt'), [string[]]@($out), (New-Object Text.UTF8Encoding $true))
+    foreach ($l in $out) { Write-Host $l }
+    $exit = [int]($fail -gt 0)
+}
+exit $exit
