@@ -787,3 +787,32 @@ async fn cloud_only_entries_in_a_folder_deleted_in_the_cloud_are_removed() {
         assert!(h.eng.failed_steps().unwrap().is_empty(), "{why}");
     }
 }
+
+/// Seen on the real OneDrive (10 Dec): a folder deleted in the cloud while
+/// it is open in Explorer answers the next look at it with an error, not
+/// with "not there". Recent activity then said "the cloud did not let
+/// Synclone read the folder" for each folder of the deleted tree. That
+/// line is for a folder that exists and cannot be listed (the Personal
+/// Vault), not for one that is gone.
+#[tokio::test]
+async fn a_folder_deleted_in_the_cloud_is_not_reported_as_one_the_cloud_will_not_let_us_read() {
+    let h = harness().await;
+    synced_run_folder(&h).await;
+    h.stub.set_open_folders(vec![
+        (h.d.id, rp("run")),
+        (h.d.id, rp("run/c4")),
+        (h.d.id, rp("run/c4/deep")),
+    ]);
+    h.mock.fail_under_missing_folders(true);
+    h.mock.remove(FS, "run");
+    for _ in 0..4 {
+        h.clock.advance(60_000);
+        let _ = h.eng.poll_hot(h.d.id).await;
+        let _ = h.eng.poll_drive(h.d.id).await;
+        h.sync().await;
+    }
+    settle(&h).await;
+    let said: Vec<String> = lines(&h).into_iter().filter(|l| l.contains("did not let")).collect();
+    assert!(said.is_empty(), "{said:#?}");
+    assert_run_folder_gone(&h);
+}

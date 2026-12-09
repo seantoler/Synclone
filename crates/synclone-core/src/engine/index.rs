@@ -181,6 +181,14 @@ impl Engine {
                         Some(synclone_rclone::ErrorKind::Network | synclone_rclone::ErrorKind::RateLimited)
                     ) =>
             {
+                // A folder that is gone answers like this too on OneDrive
+                // (an error, where others say "not there"; D-051): asked
+                // about directly, it is plainly not there. That is the
+                // case above, not a folder the cloud keeps closed.
+                if matches!(self.stat_remote(drive, &task.path).await, Ok(None)) {
+                    tracing::debug!("{}: {} is gone in the cloud: {e:#}", drive.display_name, task.path);
+                    return Ok(Vec::new());
+                }
                 let key = format!("unlistable:{}:{}", drive.id, task.path);
                 let first = self.db.setting(&key)?.is_none();
                 // Said once; a locked Personal Vault answers like this at

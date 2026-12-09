@@ -208,10 +208,7 @@ pub async fn create_remote(
                 if kind == "onedrive" && last_question == ONEDRIVE_DRIVE_QUESTION && !step.state.is_empty() {
                     // That drive cannot be used. rclone goes back to its
                     // first question; go along and choose another.
-                    tracing::info!(
-                        "sign-in for {name}: drive {} of this account cannot be read; trying the next one",
-                        drives_tried.len()
-                    );
+                    tracing::info!("sign-in for {name}: that drive cannot be read; trying another");
                     drive_error = Some(step.error.clone());
                     last_question.clear();
                     let again = ConfigOpts {
@@ -257,7 +254,13 @@ pub async fn create_remote(
                 match next_onedrive_drive(&q, &drives_tried) {
                     Some(id) => {
                         drives_tried.push(id.clone());
-                        tracing::info!("sign-in for {name}: trying drive {}", drives_tried.len());
+                        let place = q
+                            .examples
+                            .iter()
+                            .flatten()
+                            .position(|e| e.value == id)
+                            .map_or(0, |i| i + 1);
+                        tracing::info!("sign-in for {name}: trying drive {place} of the list");
                         Some(id)
                     }
                     // Every drive of the account was tried.
