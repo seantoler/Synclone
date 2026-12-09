@@ -380,3 +380,33 @@ async fn the_trash_does_not_delete_a_version_changed_since() {
     h.eng.empty_trash_entry(entry.id).await.unwrap();
     assert!(h.remote("conf.txt").is_none(), "{:?}", lines(&h));
 }
+
+/// On services where an upload is first written under a working name
+/// (SFTP, FTP, SMB, a local folder: `<name>.<8 hex digits>.partial`, by
+/// rclone), a listing made while an upload runs shows that working file.
+/// It is not a file of the person's: it gets no entry here, and one that
+/// was taken in earlier goes. A file that merely ends in `.partial` is
+/// shown like any other. (Seen in CI, 2026-12-08: the retest kit found
+/// `movie final.bin.aaa1c01f.partial` in the Synclone folder.)
+#[tokio::test]
+async fn an_upload_still_being_written_in_the_cloud_is_not_shown_as_a_file() {
+    for h in [kept_times().await, harness_with(MockRclone::new(), None).await] {
+        h.put("movie.bin", SYNCED);
+        h.put("movie.bin.aaa1c01f.partial", b"half of it");
+        h.put("notes.partial", b"a file somebody named so");
+        h.clock.advance(60_000);
+        h.sync().await;
+        assert!(h.is_placeholder("movie.bin"));
+        assert!(h.item("notes.partial").is_some(), "{:?}", lines(&h));
+        assert_eq!(
+            h.status("movie.bin.aaa1c01f.partial"),
+            LocalStatus::Absent,
+            "{:?}",
+            lines(&h)
+        );
+        assert!(h.item("movie.bin.aaa1c01f.partial").is_none());
+        // Nothing was changed in the cloud over it.
+        assert_eq!(h.remote("movie.bin.aaa1c01f.partial").unwrap(), b"half of it");
+        assert!(transfers(&h).1.is_empty(), "{:?}", h.mock.calls());
+    }
+}

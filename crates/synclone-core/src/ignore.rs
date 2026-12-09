@@ -18,6 +18,21 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
     ".synclone-*",
 ];
 
+/// The working name rclone gives an upload while it is being written, on
+/// services where an upload is a write followed by a rename (SFTP, FTP,
+/// SMB, a local folder): `<name>.<8 hex digits>.partial`. A listing made
+/// meanwhile shows it; it is nobody's file. (rclone's default
+/// `--partial-suffix`; Synclone does not change it.)
+pub fn is_upload_in_progress_name(name: &str) -> bool {
+    let Some(rest) = name.strip_suffix(".partial") else {
+        return false;
+    };
+    let Some((stem, tag)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub struct IgnoreList {
     set: GlobSet,
     patterns: Vec<String>,
@@ -92,5 +107,28 @@ mod tests {
         }
         let l = IgnoreList::new(&["*.bak".into()]);
         assert!(l.is_ignored("x.bak"));
+    }
+
+    #[test]
+    fn upload_in_progress_names() {
+        for n in [
+            "movie final.bin.aaa1c01f.partial",
+            "a.00000000.partial",
+            "x.tar.gz.9f8e7d6c.partial",
+        ] {
+            assert!(is_upload_in_progress_name(n), "{n:?}");
+        }
+        for n in [
+            "notes.partial",
+            "a.partial",
+            ".aaa1c01f.partial",
+            "movie.AAA1C01F.partial",
+            "movie.aaa1c01.partial",
+            "movie.aaa1c01g.partial",
+            "movie.aaa1c01f.partial.txt",
+            "aaa1c01f.partial",
+        ] {
+            assert!(!is_upload_in_progress_name(n), "{n:?}");
+        }
     }
 }
