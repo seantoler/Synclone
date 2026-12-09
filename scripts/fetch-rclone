@@ -65,7 +65,19 @@ if [ "$actual" != "$expected" ]; then
   exit 1
 fi
 
-(cd "$tmp" && unzip -q "$zip")
+# Not every machine has unzip (GitHub's Windows runners had none in their
+# shell on 9 Dec 2026): Windows' own tar reads zip files, and so does
+# PowerShell.
+if command -v unzip >/dev/null 2>&1; then
+  (cd "$tmp" && unzip -q "$zip")
+elif [ "$os" = "windows" ] && command -v tar.exe >/dev/null 2>&1 && (cd "$tmp" && "$(cygpath -u "${SYSTEMROOT:-C:/Windows}")/System32/tar.exe" -xf "$zip"); then
+  :
+elif command -v powershell >/dev/null 2>&1; then
+  (cd "$tmp" && powershell -NoProfile -Command "Expand-Archive -LiteralPath '$zip' -DestinationPath .")
+else
+  echo "no way to unpack $zip here: install unzip" >&2
+  exit 1
+fi
 mkdir -p "$dest"
 cp "$tmp/$name/$exe" "$dest/$exe"
 cp "$tmp/$name/README.txt" "$dest/README.txt" 2>/dev/null || true
