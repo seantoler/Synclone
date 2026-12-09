@@ -96,20 +96,29 @@ pub fn auto_answer(q: &ConfigQuestion) -> Option<String> {
 /// rclone's question "Select drive you want to use" for OneDrive.
 pub const ONEDRIVE_DRIVE_QUESTION: &str = "config_driveid";
 
-/// Which of an account's drives to connect: the first in Microsoft's list
-/// that has not been tried. rclone's own default is always the first, and
-/// it checks the choice by reading the drive's root; when that fails it
-/// reports the error and starts its questions again. A new personal
-/// account can list a drive whose root cannot be read ("ObjectHandle is
-/// Invalid") before the one that holds the files; Synclone took the
-/// default and the sign-in failed (O1 of the 10 Dec round, D-052). The
-/// drive connected is the first one rclone can read.
+/// Which of an account's drives to connect next.
+///
+/// rclone's own default is always the first of Microsoft's list, and it
+/// checks the choice by reading the drive's root; when that fails it
+/// reports the error and starts its questions again. Synclone took the
+/// default and the sign-in failed (O1 of the 10 Dec round, D-052).
+///
+/// Seen on 10 Dec with a personal account made the day before: four
+/// drives, three of them named by a GUID with an ID starting "b!" whose
+/// root cannot be read ("ObjectHandle is Invalid"), and, third in the
+/// list, "OneDrive" with a 16-character ID: the one that holds the files.
+/// So: a drive whose ID does not start with "b!" comes first, then the
+/// rest in Microsoft's order; each is tried once, and the first one rclone
+/// can read is connected. On a work or school account every ID starts
+/// with "b!", and the order is Microsoft's, as before.
 pub fn next_onedrive_drive(q: &ConfigQuestion, tried: &[String]) -> Option<String> {
-    q.examples
-        .as_ref()?
-        .iter()
-        .map(|e| e.value.clone())
+    let ids: Vec<&String> = q.examples.as_ref()?.iter().map(|e| &e.value).collect();
+    let library = |id: &&&String| id.starts_with("b!");
+    ids.iter()
+        .filter(|id| !library(id))
+        .chain(ids.iter().filter(library))
         .find(|id| !tried.contains(id))
+        .map(|id| (*id).clone())
 }
 
 /// The page rclone's sign-in listener shows when the browser comes back
@@ -487,6 +496,43 @@ mod tests {
         sign_in_to_onedrive(&mock).await.unwrap();
         let cfg = mock.config_get("od").await.unwrap();
         assert_eq!(cfg.get("drive_id"), Some(&Value::String("1111111111111111".into())));
+    }
+
+    /// The list as Microsoft gave it for the account in the test machine
+    /// (10 Dec): the drive with the files is third, and it is tried first.
+    /// Also when a "b!" drive before it could be read.
+    #[tokio::test]
+    async fn onedrive_takes_the_personal_drive_before_the_libraries() {
+        for libraries_readable in [false, true] {
+            let mock = MockRclone::new();
+            mock.set_onedrive_drives(vec![
+                one_drive(UNREADABLE, libraries_readable),
+                one_drive("b!uPDBsecond", libraries_readable),
+                one_drive("a5b84c0000000000", true),
+                one_drive("b!uPDBfourth", libraries_readable),
+            ]);
+            sign_in_to_onedrive(&mock).await.unwrap();
+            let cfg = mock.config_get("od").await.unwrap();
+            assert_eq!(cfg.get("drive_id"), Some(&Value::String("a5b84c0000000000".into())));
+            // One question about which drive, and no drive refused.
+            assert_eq!(
+                mock.count("config/update"),
+                4,
+                "libraries_readable={libraries_readable}"
+            );
+        }
+    }
+
+    /// When rclone refuses a drive and starts its questions again,
+    /// Synclone goes along and takes the next (here both are libraries, as
+    /// on a work account, so the order is Microsoft's).
+    #[tokio::test]
+    async fn onedrive_moves_on_from_a_drive_that_cannot_be_read() {
+        let mock = MockRclone::new();
+        mock.set_onedrive_drives(vec![one_drive(UNREADABLE, false), one_drive("b!readable", true)]);
+        sign_in_to_onedrive(&mock).await.unwrap();
+        let cfg = mock.config_get("od").await.unwrap();
+        assert_eq!(cfg.get("drive_id"), Some(&Value::String("b!readable".into())));
     }
 
     /// No drive can be read: the failure is reported once every drive was
