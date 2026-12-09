@@ -364,6 +364,51 @@ async fn a_folder_tree_from_the_cloud_deleted_there_is_removed_here_when_the_ser
     assert_run_folder_gone(&h);
 }
 
+/// A folder just removed can go on being listed for a moment (Windows
+/// lists it until the last program lets go). The folder above it must
+/// not take that for something worth keeping: it was made again in the
+/// cloud and stayed here (the layer 3 test in CI on 9 Dec, one run in
+/// two there, about one in eleven on a busy PC).
+#[tokio::test]
+async fn a_removed_folder_that_is_still_listed_does_not_keep_the_folder_above_it() {
+    let h = harness().await;
+    run_folder_from_the_cloud(&h).await;
+    h.stub.list_although_gone(h.d.id, &rp("run/c4/gone"));
+    h.stub.list_although_gone(h.d.id, &rp("run/c4/deep/er/gone too"));
+    h.mock.remove(FS, "run");
+    settle(&h).await;
+    h.stub.list_what_is_there();
+    assert_run_folder_gone(&h);
+}
+
+/// A look at a file that began before the delete was seen can write back
+/// that the file is in the cloud. The folder above it, looked at before
+/// the file is looked at again, must wait for it and not be made again in
+/// the cloud.
+#[tokio::test]
+async fn a_file_wrongly_recorded_as_in_the_cloud_does_not_keep_its_deleted_folder() {
+    let h = harness_with_settings(EngineSettings {
+        concurrency: 1,
+        ..Default::default()
+    })
+    .await;
+    run_folder_from_the_cloud(&h).await;
+    let before = h.eng.db.item(h.d.id, &rp("run/c4/both changed.txt")).unwrap().unwrap();
+    h.mock.remove(FS, "run");
+    h.eng.poll_drive(h.d.id).await.unwrap();
+    // The stale record, written after the delete was seen.
+    h.eng.db.upsert_item(&before).unwrap();
+    {
+        let c = h.eng.db.lock();
+        c.execute("DELETE FROM ops WHERE path = 'run/c4/both changed.txt'", [])
+            .unwrap();
+    }
+    // Nothing is waiting to look at the file again; the folder above it
+    // asks for that itself.
+    settle(&h).await;
+    assert_run_folder_gone(&h);
+}
+
 /// Looked at from the top down, one folder at a time, each before what is
 /// inside it has been dealt with: the order that went wrong.
 #[tokio::test]

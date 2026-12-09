@@ -1053,28 +1053,42 @@ impl Engine {
                     .into_iter()
                     .filter(|e| e.path.parent().as_ref() == Some(p) && !self.ignore.is_ignored(e.path.name()))
                     .collect();
-                if children.is_empty() && local_children.is_empty() {
+                // What is on this computer and not known yet. A listing
+                // can still show a folder that was removed a moment ago;
+                // that is not something to keep.
+                let mut unknown = Vec::new();
+                for e in &local_children {
+                    if !children.iter().any(|c| c.path == e.path)
+                        && self.provider.local_status(d, &e.path)? != LocalStatus::Absent
+                    {
+                        unknown.push(e.path.clone());
+                    }
+                }
+                if children.is_empty() && unknown.is_empty() {
                     self.provider.remove_local(d, p)?;
                     self.db.delete_subtree(d.id, p)?;
                     return Ok(Outcome::Done);
                 }
-                // Children the cloud's delete has reached and that have not
-                // been dealt with yet: files that were in sync (removed, or
-                // kept and uploaded again under rule 7), and folders,
-                // whether they were ever synced themselves or only shown
-                // (a folder that came from the cloud has no synced state
-                // of its own; left out here, the folder above it was taken
-                // to hold something worth keeping and was made again in
-                // the cloud). A name that cannot sync is not waited for.
-                let waiting: Vec<&Item> = children
-                    .iter()
-                    .filter(|c| c.remote.is_none() && c.unsyncable.is_none() && (c.synced.is_some() || c.is_dir))
-                    .collect();
+                // The folder is kept, and made again in the cloud, only
+                // for something that is on this computer alone: a file not
+                // uploaded yet (new, or edited and kept under rule 7), a
+                // name that cannot sync, or something not known yet.
+                // Everything else in it went with the folder and is waited
+                // for: files that were in sync, folders (synced or only
+                // ever shown), and a child still recorded as being in the
+                // cloud, which cannot be true of a folder that is gone
+                // there (a look at the child that began before the delete
+                // was seen can write that record back). Until D-051 only
+                // files that had been in sync were waited for, and the
+                // folder was made again in the cloud for the rest.
+                let only_here =
+                    |c: &Item| c.unsyncable.is_some() || (!c.is_dir && c.remote.is_none() && c.synced.is_none());
+                let waiting: Vec<&Item> = children.iter().filter(|c| !only_here(c)).collect();
                 if !waiting.is_empty() {
                     // Look again shortly. Each of them is looked at for
                     // sure: a state left by a build that never queued the
-                    // folders among them (D-051) would otherwise wait here
-                    // for good.
+                    // folders among them would otherwise wait here for
+                    // good.
                     for c in waiting {
                         self.enqueue_reconcile(d.id, &c.path, 0)?;
                     }

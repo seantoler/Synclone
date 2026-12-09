@@ -95,10 +95,29 @@ async fn a_folder_tree_deleted_in_the_cloud_goes_from_the_synclone_folder() {
             panic!(
                 "timed out waiting for: the folder deleted in the cloud to go from the Synclone folder
 still here: {:?} / c4: {:?}
+in the cloud again: {:?}
+known: {:?}
 steps: {:#?}
 Recent activity: {:#?}",
                 names(&h.local("run")),
                 names(&h.local("run/c4")),
+                h.cloud_path("run")
+                    .exists()
+                    .then(|| (names(&h.cloud_path("run")), names(&h.cloud_path("run/c4")))),
+                h.eng
+                    .db
+                    .subtree(h.d.id, &rp("run"))
+                    .unwrap()
+                    .iter()
+                    .map(|i| format!(
+                        "{} dir={} remote={} synced={} {:?}",
+                        i.path,
+                        i.is_dir,
+                        i.remote.is_some(),
+                        i.synced.is_some(),
+                        i.local_state
+                    ))
+                    .collect::<Vec<_>>(),
                 h.eng.db.ops(None).unwrap(),
                 h.eng
                     .db
