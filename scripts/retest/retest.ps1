@@ -864,7 +864,13 @@ function Initialize-Run {
             if (-not $WholeCloud) { throw "'$($d.name)' is not on a cloud folder named _synclone-test (it shows '$($d.cloud_folder)'); the kit does not run there" }
             if ("$($d.cloud_folder)".Trim('/') -ne '') { throw "'$($d.name)' is on the cloud folder '$($d.cloud_folder)': neither a whole cloud nor a folder named _synclone-test; the kit does not run there" }
             $mark = Invoke-Rclone @('lsf', '--files-only', '--max-depth', '1', '--include', "/$($script:ThrowawayMark)", "$($d.remote):") 120
-            if ($mark.Code -ne 0) { throw "could not look for the mark of a test account in '$($d.name)': $(Get-LastLine $mark.Err)" }
+            if ($mark.Code -ne 0) {
+                # Not looked at, so not worked in: the drive is left out,
+                # with a failure of its own, and the others go on (a cloud
+                # that withdrew its sign-in stopped a whole round, 10 Dec).
+                Add-Result '-' "$($d.name)" 'FAIL' 0 'This cloud could not be read, so the drive is left out of the run' "could not look for the mark of a test account: $(Get-LastLine $mark.Err)"
+                continue
+            }
             if (@($mark.Out -split "`r?`n" | Where-Object { $_.Trim() -eq $script:ThrowawayMark }).Count -ne 1) {
                 throw "'$($d.name)' is a whole cloud without the file '$($script:ThrowawayMark)' at its top: it is not marked as an account made for testing, and the kit does not run there"
             }
@@ -876,6 +882,7 @@ function Initialize-Run {
                 Folder = "$($d.folder)"; RunLocal = (Join-Path "$($d.folder)" $script:RunName); Broken = $null; Store = @{}
             })
     }
+    if (-not $script:AllDrives.Count) { throw 'none of the drives could be used (see the lines above)' }
 }
 
 function Get-BuildLines {

@@ -70,17 +70,20 @@ function Invoke-Cloud([string[]]$Arguments, [int]$Seconds = 120) {
     $exe = Join-Path (Get-ProgramFolder) 'rclone.exe'
     $all = $Arguments + @('--retries', '2', '--low-level-retries', '3', '--contimeout', '20s', '--timeout', '60s')
     $line = ($all | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
-    $o = [IO.Path]::GetTempFileName(); $e = [IO.Path]::GetTempFileName()
-    try {
-        $p = Start-Process -FilePath $exe -ArgumentList $line -WindowStyle Hidden -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
-        if (-not $p.WaitForExit($Seconds * 1000)) {
-            try { $p.Kill() } catch { }
-            return @{ Code = -1; Out = @("no answer from the cloud in $Seconds s") }
-        }
-        $p.WaitForExit()
-        $text = @(Get-Content -LiteralPath $o) + @(Get-Content -LiteralPath $e)
-        return @{ Code = $p.ExitCode; Out = @($text | ForEach-Object { "$_" }) }
-    } finally { Remove-Item -LiteralPath $o, $e -Force -ErrorAction SilentlyContinue }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe; $psi.Arguments = $line
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $p.StandardInput.Close()
+    $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($Seconds * 1000)) {
+        try { $p.Kill() } catch { }
+        return @{ Code = -1; Out = @("no answer from the cloud in $Seconds s") }
+    }
+    [void]$so.Wait(5000); [void]$se.Wait(5000)
+    $text = @("$($so.Result)" -split "`r?`n") + @("$($se.Result)" -split "`r?`n")
+    return @{ Code = $p.ExitCode; Out = @($text | Where-Object { $_ }) }
 }
 
 # The sign-ins this account has: rclone's name and kind for each. No more
