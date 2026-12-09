@@ -135,3 +135,50 @@ async fn an_install_in_use_without_a_written_folder_is_not_a_first_run() {
     assert_eq!(d.engine.drives().unwrap().len(), 1);
     d.shutdown();
 }
+
+/// The service starts again in the same process once the folder is chosen.
+/// A program still connected to it at that moment (the tray, a window, a
+/// script between its question and hanging up) must not keep it from
+/// listening again: on Windows the pipe's name stayed taken by that
+/// connection and the service ended with "Access is denied" (the
+/// installer check in CI on 9 Dec, D-051).
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_service_listens_again_while_a_program_is_still_connected() {
+    let tmp = Tmp::new("c");
+    signed_in_before(tmp.path());
+    let cfg = config(tmp.path(), false);
+    let socket = cfg.socket.clone();
+    let d = Daemon::start(cfg).await.unwrap();
+    let first = tokio::spawn(d.clone().run());
+    let answers = |socket: String| async move {
+        let t = Instant::now();
+        loop {
+            match synclone_daemon::rpc::call(&socket, "settings.get", json!({}), &mut |_| {}).await {
+                Ok(_) => return,
+                Err(e) => assert!(
+                    t.elapsed() < Duration::from_secs(20),
+                    "the service does not answer: {e:#}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    answers(socket.clone()).await;
+    // Connected, saying nothing, and staying.
+    let idle = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(&socket)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    d.shutdown();
+    first.await.unwrap().unwrap();
+
+    let d = Daemon::start(config(tmp.path(), false)).await.unwrap();
+    let mut second = tokio::spawn(d.clone().run());
+    tokio::select! {
+        r = &mut second => panic!("the service ended instead of listening again: {r:?}"),
+        _ = answers(socket) => {}
+    }
+    drop(idle);
+    d.shutdown();
+}

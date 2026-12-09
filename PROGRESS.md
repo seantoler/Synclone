@@ -12,6 +12,7 @@ Build #56 (91c3f6a) was retested on 8 Dec in a Hyper-V machine, the kit's first 
 - [x] **D1** "What needs attention": Close and "Try all again" stay at the window's bottom edge.
 - [x] **Kit** K1 `installer-check.ps1` finds the installer or says what it needs (no prompt); K2, K3 `INCONCLUSIVE` as a result of its own, 2e far more likely to catch the upload, 6a says whether Drime moved the time; K4 clean-up looks and fails with `NOT CLEANED UP`; K5 renaming a drive's folder is supported today (D-022) and is the new check 8d.
 - [x] **CI timeouts** looked into, **not explained**: B1 was the suspect for the two conflict tests, but `a_deleted_conflict_copy_does_not_come_back` timed out once here with B1 fixed (one of three whole-workspace runs; 14 runs afterwards passed), so B1 is not its cause, or not alone; the drive-folder one has nothing to do with B1 or B2. No timeout lengthened, no test changed except that the drive-folder wait prints what Synclone knew. D-051.
+- [x] **Found by CI on this pull request:** the service starting again on a newly chosen folder ended with "Access is denied" when a program was still connected to it (an old race, also seen once on 8 Dec). Fixed with a test; D-051, last paragraph.
 - [x] Docs: D-051, HUMAN_TODO 6 (the next round), `docs/MANUAL_CHECKLIST.md` items 49 to 53, `docs/RETEST_MANUAL.md`, `scripts/retest/README.md`.
 - [ ] The owner's next round in the virtual machine (HUMAN_TODO 6, "The round after the 8 Dec fixes").
 

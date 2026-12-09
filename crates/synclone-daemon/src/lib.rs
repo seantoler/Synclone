@@ -218,6 +218,8 @@ pub struct Daemon {
     /// [`run_from_env`] starts again on it, in this same process.
     restart: std::sync::atomic::AtomicBool,
     restart_now: Arc<Notify>,
+    /// Connections being served, to end when the service stops listening.
+    conns: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 impl Daemon {
@@ -340,6 +342,7 @@ impl Daemon {
             stop,
             restart: Default::default(),
             restart_now: Arc::new(Notify::new()),
+            conns: Default::default(),
         }))
     }
 
@@ -395,6 +398,7 @@ impl Daemon {
         for t in tasks {
             t.abort();
         }
+        self.hang_up().await;
         // Let go of the Synclone folder first: a service started next (or
         // this one, on a newly chosen folder) can take it over at once.
         self.release();
@@ -407,6 +411,45 @@ impl Daemon {
 
     pub fn shutdown(&self) {
         self.stop.send_replace(true);
+    }
+
+    /// End the connections still open when the service stops listening.
+    /// One being answered gets a moment to finish (the answer to choosing
+    /// the folder is on its way just then); the rest are closed. Left
+    /// open, a connection kept the pipe's name taken on Windows, and the
+    /// service starting again on its new folder ended with "Access is
+    /// denied" (the installer check in CI on 9 Dec, D-051).
+    async fn hang_up(&self) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let open = {
+                let mut c = self.conns.lock().unwrap();
+                c.retain(|h| !h.is_finished());
+                c.len()
+            };
+            if open == 0 {
+                return;
+            }
+            if std::time::Instant::now() >= until {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let left: Vec<_> = self.conns.lock().unwrap().drain(..).collect();
+        for h in &left {
+            h.abort();
+        }
+        // An aborted task lets go of its connection when it next yields.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while left.iter().any(|h| !h.is_finished()) && std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn keep_conn(&self, h: tokio::task::AbortHandle) {
+        let mut c = self.conns.lock().unwrap();
+        c.retain(|h| !h.is_finished());
+        c.push(h);
     }
 
     /// Let go of the Synclone folder (Windows: disconnect from the sync
@@ -489,7 +532,8 @@ impl Daemon {
             loop {
                 let (s, _) = listener.accept().await?;
                 let me = self.clone();
-                tokio::spawn(async move { me.handle_conn(s).await });
+                let t = tokio::spawn(async move { me.handle_conn(s).await });
+                self.keep_conn(t.abort_handle());
             }
         }
         #[cfg(windows)]
@@ -505,7 +549,8 @@ impl Daemon {
                 let s = server;
                 server = ServerOptions::new().reject_remote_clients(true).create(&name)?;
                 let me = self.clone();
-                tokio::spawn(async move { me.handle_conn(s).await });
+                let t = tokio::spawn(async move { me.handle_conn(s).await });
+                self.keep_conn(t.abort_handle());
             }
         }
     }
