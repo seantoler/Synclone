@@ -194,3 +194,32 @@ async fn a_synced_file_renamed_onto_a_just_deleted_synced_name_then_on() {
     assert_eq!(h.cloud_file("a.txt").as_deref(), Some(&b"renamed twice"[..]));
     assert!(h.local("a.txt").exists());
 }
+
+/// Found by the test above in CI: a file deleted within 300 ms of its
+/// folder being opened came back (the folder's second fill-in made it
+/// again), and the delete never reached Synclone's Trash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_deleted_right_after_its_folder_is_opened_stays_deleted() {
+    require_cloud_files!();
+    let h = harness_with(|c| {
+        std::fs::create_dir_all(c.join("d")).unwrap();
+        std::fs::write(c.join("d").join("c.txt"), b"deleted at once").unwrap();
+        std::fs::write(c.join("d").join("kept.txt"), b"kept").unwrap();
+    })
+    .await;
+    // Opened and deleted in one go, from another process.
+    ps(&format!(
+        "$n = (Get-ChildItem -LiteralPath {d} -Force).Name; Remove-Item -LiteralPath {c}; $n -join ','",
+        d = q(&h.local("d")),
+        c = q(&h.local("d/c.txt"))
+    ));
+    wait_for("in Synclone's Trash", 30, || h.eng.trash_list().unwrap().len() == 1).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!h.local("d/c.txt").exists(), "the deleted file came back");
+    assert!(h.local("d/kept.txt").exists());
+    assert_eq!(
+        h.cloud_file("d/c.txt").as_deref(),
+        Some(&b"deleted at once"[..]),
+        "kept in the cloud until Empty Trash"
+    );
+}

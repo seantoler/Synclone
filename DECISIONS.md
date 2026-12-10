@@ -828,6 +828,8 @@ Build #56 (91c3f6a) in a Hyper-V machine, the kit's first run against real cloud
 
 `SYNCLONE_PROPTEST_TRACE=log` now prints the engine's log with each case.
 
+**Found by this PR's own layer 3 test in CI (Windows, once in two runs):** a file deleted within 300 ms of its folder being opened came back, and the delete never reached Synclone's Trash. When a folder is opened, the provider hands Windows its list, then 300 ms later fills in anything the engine indexed meanwhile; that second pass made every missing name again, including one just shown and deleted. It now skips every name the first pass showed. No content was ever at risk: the file stayed in the cloud and came back as a cloud-only file. Test: `issue31.rs::a_file_deleted_right_after_its_folder_is_opened_stays_deleted` (lists and deletes in one PowerShell call). It failed 3 of 3 runs without the fix and passed 3 of 3 with it.
+
 ## D-060 The kit's weak spots after alpha.1: Drime's 6a, the machine's clock, services that hold or throttle, #31 as check 10
 
 **Date:** 2026-12-10, from the owner's post-release batch 1 and the agent's own notes (PROGRESS, HUMAN_TODO 6 and 11, the reports in `target\vm-runs`).
