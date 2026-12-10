@@ -424,6 +424,30 @@ impl RcloneApi for RcClient {
         crate::drime::content_tag(&self.outside, crate::drime::API, token, id).await
     }
 
+    async fn account(&self, remote: &str) -> Result<Option<crate::account::AccountName>> {
+        let mut cfg = self.config_get(remote).await?;
+        let kind = cfg.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+        let Some(urls) = crate::account::url_for(&kind, &cfg) else {
+            return Ok(None);
+        };
+        // A token about to run out: let rclone use it first, which renews
+        // it in the configuration, then read it again.
+        let stale = |cfg: &serde_json::Map<String, Value>| {
+            crate::account::token_of(cfg)
+                .and_then(|(_, exp)| exp)
+                .map(|e| e < chrono::Utc::now() + chrono::Duration::minutes(2))
+                .unwrap_or(false)
+        };
+        if stale(&cfg) {
+            let _ = self.about(&format!("{remote}:")).await;
+            cfg = self.config_get(remote).await?;
+        }
+        let Some((token, _)) = crate::account::token_of(&cfg) else {
+            return Ok(None);
+        };
+        crate::account::ask(&self.outside, &kind, &token, &urls).await
+    }
+
     async fn fsinfo(&self, fs: &str) -> Result<FsInfo> {
         decode(
             "operations/fsinfo",

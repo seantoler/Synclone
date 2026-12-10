@@ -171,6 +171,7 @@ fn every_window_page_exists() {
         "activity",
         "settings",
         "disconnect",
+        "remove",
         "drive",
         "attention",
         "quit",

@@ -369,6 +369,10 @@ impl Daemon {
             }
         }
         let mut tasks = Vec::new();
+        // Which account each sign-in is for (D-061): asked in the
+        // background, so nothing waits on the services.
+        let e = self.engine.clone();
+        tasks.push(tokio::spawn(async move { e.refresh_accounts().await }));
         let me = self.clone();
         tasks.push(tokio::spawn(async move { me.ops_loop().await }));
         let polling = loops::Polling::default();
@@ -696,8 +700,10 @@ impl Daemon {
                     .iter()
                     .filter(|d| d.state == DriveState::Connected && e.sign_in_needed(d.id).is_some())
                     .count();
+                // A new drive whose cloud shows nothing at all (D-061).
+                let empty = drives.iter().filter(|d| e.shows_nothing(d).unwrap_or(false)).count();
                 let state = headline_state(
-                    failed > 0 || conflicts > 0 || unsyncable > 0 || held > 0 || sign_in > 0,
+                    failed > 0 || conflicts > 0 || unsyncable > 0 || held > 0 || sign_in > 0 || empty > 0,
                     all_paused,
                     &waiting,
                     pending,
@@ -716,7 +722,7 @@ impl Daemon {
                     "trash_latest": e.trash_list()?.iter().map(|t| t.id).max().unwrap_or(0),
                     "conflicts": conflicts,
                     "unsyncable": unsyncable,
-                    "drives_needing_attention": held + sign_in,
+                    "drives_needing_attention": held + sign_in + empty,
                     "waiting_for": waiting,
                     "rclone": format!("{:?}", self.rclone.state()),
                     "sync_root": self.config.sync_root,
@@ -747,6 +753,10 @@ impl Daemon {
                         // The service refuses the account for now: plain
                         // words, or null (D-055).
                         "waiting": e.waiting_for_service(d.id),
+                        // The account the sign-in is for, as the service
+                        // names it, or null (D-061).
+                        "account": e.account_of(&d).map(|a| a.name),
+                        "account_kind": e.account_of(&d).map(|a| a.kind),
                     }));
                 }
                 Value::Array(out)
@@ -885,6 +895,16 @@ impl Daemon {
                     e.forget_drive(d.id, sign_out).await?;
                 }
                 json!({"name": d.display_name, "recovered": recovered})
+            }
+            // Remove for good (D-061): what it will do, then do it.
+            "drive.remove_preview" => {
+                let d = self.drive_arg(&p)?;
+                serde_json::to_value(e.remove_preview(d.id)?)?
+            }
+            "drive.remove_for_good" => {
+                let d = self.drive_arg(&p)?;
+                let keep = p.get("keep_unsynced").and_then(Value::as_bool).unwrap_or(false);
+                serde_json::to_value(e.remove_drive(d.id, keep).await?)?
             }
             "drive.rename" => {
                 let d = self.drive_arg(&p)?;
@@ -1168,6 +1188,28 @@ impl Daemon {
                                 "text": why,
                             }));
                         }
+                    }
+                }
+                // A sign-in that works and sees nothing at all, while the
+                // drive holds nothing either (D-061).
+                for d in e.drives()? {
+                    if e.shows_nothing(&d).unwrap_or(false) {
+                        let service = service_name(&d.provider_type);
+                        let who = e.account_of(&d).map(|a| format!(" as {}", a.name)).unwrap_or_default();
+                        let place = if d.root_path.is_empty() {
+                            format!("in {service}")
+                        } else {
+                            format!("in the folder \u{201c}{}\u{201d} of {service}", d.root_path)
+                        };
+                        items.push(json!({
+                            "kind": "empty",
+                            "drive_id": d.id,
+                            "title": format!("{} is empty", d.display_name),
+                            "text": format!(
+                                "Synclone is signed in to {service}{who} and finds nothing at all {place}. If you expected your files here, this may be another account than the one you meant: remove {} and add it again, signing in to the right account. Nothing has been changed.",
+                                d.display_name
+                            ),
+                        }));
                     }
                 }
                 // A sign-in that has to be made again: one item per
