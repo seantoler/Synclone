@@ -37,6 +37,16 @@
   Names of the drives to test. Default: every connected drive whose cloud
   folder is _synclone-test.
 
+.PARAMETER WholeCloud
+  Run on drives that hold a whole cloud, for accounts made only for
+  testing. A drive is accepted only when the top folder of its cloud holds
+  a file named synclone-throwaway-account.txt: the mark that everything in
+  that account may be created, changed and deleted. The kit still works
+  inside its own _retest-<time> folder (at the top of the cloud), but
+  disconnecting, connecting and renaming the drive are about the whole
+  cloud. Without this switch, and for every drive without the mark, only
+  drives on a folder named _synclone-test are accepted, as before.
+
 .PARAMETER LargeFileMB
   Also upload a file of this many MB and time it (off by default).
 
@@ -83,7 +93,9 @@ param(
     [switch]$InstalledCopy,
     # Run only these checks (1 to 8), for working on the kit; the cleanup
     # and the final status check always run.
-    [string[]]$Only
+    [string[]]$Only,
+    # Whole-cloud drives of accounts marked as made for testing.
+    [switch]$WholeCloud
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,6 +104,8 @@ $ErrorActionPreference = 'Stop'
 $script:KitVersion = 'from the repository'
 $versionFile = Join-Path $PSScriptRoot 'VERSION.txt'
 if (Test-Path -LiteralPath $versionFile) { $script:KitVersion = (Get-Content -LiteralPath $versionFile -TotalCount 1).Trim() }
+# At the top of a cloud, this file says the account was made for testing.
+$script:ThrowawayMark = 'synclone-throwaway-account.txt'
 $script:Stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
 $script:RunName = if ($PrepareManual -or $RemoveManual) { '_retest-manual' } else { "_retest-$($script:Stamp)" }
 $script:Started = Get-Date
@@ -830,14 +844,37 @@ function Initialize-Run {
             if (-not $d.Count) { throw "there is no drive named '$n' (drives: $((@($all | ForEach-Object { $_.name })) -join ', '))" }
             $chosen += $d[0]
         }
+    } elseif ($WholeCloud) {
+        $chosen = @($all | Where-Object { $_.state -eq 'connected' -and "$($_.cloud_folder)".Trim('/') -eq '' })
     } else {
         $chosen = @($all | Where-Object { $_.state -eq 'connected' -and (@("$($_.cloud_folder)" -split '/') -contains '_synclone-test') })
     }
-    if (-not $chosen.Count) { throw "no test drive found: connect a drive on a cloud folder named _synclone-test first (drives: $((@($all | ForEach-Object { "$($_.name) [$($_.cloud_folder)]" })) -join ', '))" }
+    if (-not $chosen.Count) {
+        $have = (@($all | ForEach-Object { "$($_.name) [$($_.cloud_folder)]" })) -join ', '
+        if ($WholeCloud) { throw "no whole-cloud drive found (drives: $have)" }
+        throw "no test drive found: connect a drive on a cloud folder named _synclone-test first (drives: $have)"
+    }
     foreach ($d in $chosen) {
         # The safety this kit rests on: it works only in drives made on a
-        # folder named _synclone-test, never in a whole cloud.
-        if (@("$($d.cloud_folder)" -split '/') -notcontains '_synclone-test') { throw "'$($d.name)' is not on a cloud folder named _synclone-test (it shows '$($d.cloud_folder)'); the kit does not run there" }
+        # folder named _synclone-test, never in a whole cloud; unless the
+        # whole cloud is an account made for testing and says so itself
+        # (-WholeCloud and the mark at the top of the cloud).
+        $onTestFolder = @("$($d.cloud_folder)" -split '/') -contains '_synclone-test'
+        if (-not $onTestFolder) {
+            if (-not $WholeCloud) { throw "'$($d.name)' is not on a cloud folder named _synclone-test (it shows '$($d.cloud_folder)'); the kit does not run there" }
+            if ("$($d.cloud_folder)".Trim('/') -ne '') { throw "'$($d.name)' is on the cloud folder '$($d.cloud_folder)': neither a whole cloud nor a folder named _synclone-test; the kit does not run there" }
+            $mark = Invoke-Rclone @('lsf', '--files-only', '--max-depth', '1', '--include', "/$($script:ThrowawayMark)", "$($d.remote):") 120
+            if ($mark.Code -ne 0) {
+                # Not looked at, so not worked in: the drive is left out,
+                # with a failure of its own, and the others go on (a cloud
+                # that withdrew its sign-in stopped a whole round, 10 Dec).
+                Add-Result '-' "$($d.name)" 'FAIL' 0 'This cloud could not be read, so the drive is left out of the run' "could not look for the mark of a test account: $(Get-LastLine $mark.Err)"
+                continue
+            }
+            if (@($mark.Out -split "`r?`n" | Where-Object { $_.Trim() -eq $script:ThrowawayMark }).Count -ne 1) {
+                throw "'$($d.name)' is a whole cloud without the file '$($script:ThrowawayMark)' at its top: it is not marked as an account made for testing, and the kit does not run there"
+            }
+        }
         if ($d.state -ne 'connected') { throw "'$($d.name)' is disconnected; connect it again first" }
         if ($d.paused) { throw "'$($d.name)' is paused; resume it first" }
         [void]$script:AllDrives.Add(@{
@@ -845,6 +882,7 @@ function Initialize-Run {
                 Folder = "$($d.folder)"; RunLocal = (Join-Path "$($d.folder)" $script:RunName); Broken = $null; Store = @{}
             })
     }
+    if (-not $script:AllDrives.Count) { throw 'none of the drives could be used (see the lines above)' }
 }
 
 function Get-BuildLines {
@@ -868,7 +906,7 @@ function Get-BuildLines {
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $out += "Windows $os, PowerShell $($PSVersionTable.PSVersion), account $env:USERNAME ($(if ($admin) { 'running as administrator' } else { 'standard rights' }))"
     $out += "Synclone folder: $($s.sync_root)"
-    foreach ($d in $script:AllDrives) { $out += "Drive: $($d.Name) ($($d.Type), cloud folder $($d.CloudFolder))" }
+    foreach ($d in $script:AllDrives) { $out += "Drive: $($d.Name) ($($d.Type), $(if ($d.CloudFolder) { "cloud folder $($d.CloudFolder)" } else { 'the whole cloud of an account marked as made for testing' }))" }
     return $out
 }
 

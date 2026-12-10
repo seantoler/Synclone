@@ -6,6 +6,9 @@ Does the file work of a retest round in the test account, checks the results and
 | --- | --- |
 | `retest.ps1` | The retest: checks 1 to 9 on the test drives (8d renames each test drive's folder and back). Also `-PrepareManual` and `-RemoveManual` for the manual page's files, and `-Local` to prove the kit without any cloud account. |
 | `installer-check.ps1` | The installer paths that need no administrator: the new build over the running copy; with `-AlsoUninstall`, uninstalled keeping settings and installed again. |
+| `desktop-checks.ps1` | The steps of the manual page a script can do on the desktop after all: Explorer's Home, Send to > Compressed (zipped) folder, Compress to > ZIP file, the status icons, "What needs attention" with two items, Windows Security's history, and on Drime the website's editor saving in place (in Edge, in the session already signed in). It works Explorer's own menus, so nobody may be at the keyboard. |
+| `vm-run.ps1` | Runs a whole round in the Hyper-V test machine from the PC that hosts it: snapshot, install, connect, the three scripts above, reports back, a one-screen summary. See "The test machine" below. |
+| `vm-guest.ps1` | The part of `vm-run.ps1` that runs inside the machine. Not for use by hand. |
 | `installer-gui.ps1` (in `scripts/`) | Presses the installer's and the uninstaller's buttons; shared with the release workflow's installer test. |
 
 The **Windows release** workflow packs these as the artifact `synclone-retest-kit`, next to the installer. It is a workflow artifact only, never a release asset.
@@ -60,3 +63,56 @@ powershell -ExecutionPolicy Bypass -File scripts\retest\retest.ps1 -Local -Servi
 Starts a developer build of the service in `target\tmp\retest-local-<pid>` with its own settings folder, pipe, Synclone folder and a temporary rclone config holding two drives backed by rclone's local backend, then runs the same checks. No cloud account, no real Synclone folder and no real rclone settings are used. CI runs this on Windows on every push (`ci.yml`), and the release workflow runs it against the installed build (`-InstalledCopy`, CI only).
 
 What the local backend cannot show is reported as SKIP, never PASS: check 6a (Drime moving a file's time by itself).
+
+## Whole clouds (`-WholeCloud`)
+
+`retest.ps1 -WholeCloud` runs on drives that show a whole cloud, so that whole-cloud behaviour is tested too. It does so only for a cloud whose top folder holds a file named `synclone-throwaway-account.txt`: the mark that the account was made for testing and everything in it may be created, changed and deleted. A whole-cloud drive without the mark is refused, with or without the switch; without the switch only drives on a `_synclone-test` folder are accepted, as before. The kit still keeps its files inside `_retest-<time>` (at the top of the cloud), but check 8c disconnects and connects the whole drive and 8d renames its folder.
+
+The mark is written by `vm-run.ps1 -MarkThrowawayAccounts`, never by the kit itself. Never put it in an account that holds anything you want to keep.
+
+## The test machine
+
+`vm-run.ps1` drives the Hyper-V machine `Synclone-Test` from the PC that hosts it (DECISIONS.md D-054). Windows PowerShell 5.1, an ordinary window, by a member of **Hyper-V Administrators**:
+
+```powershell
+# a build made on this PC from a branch (not signed), on one-folder drives
+powershell -ExecutionPolicy Bypass -File scripts\retest\vm-run.ps1 -Snapshot "<snapshot>" -Installer target\release\bundle\nsis\Synclone_0.1.0-alpha.1_x64-setup.exe
+
+# a signed installer from a Windows release run, on whole clouds and then on one-folder drives
+powershell -ExecutionPolicy Bypass -File scripts\retest\vm-run.ps1 -Snapshot "<snapshot>" -Installer C:\Users\<you>\Downloads\Synclone-0.1.0-alpha.1-windows-x64-setup.exe -Mode Both
+```
+
+What it does, in order: restores the snapshot; waits for tester's desktop; copies in the installer and this folder; installs silently; connects the test drives from the sign-ins the machine already has (no browser); runs `installer-check.ps1`, `retest.ps1` and `desktop-checks.ps1` on tester's desktop; copies every report folder to `target\vm-runs\<time>`; prints the summary (also `summary.txt` there; `run.txt` is everything it printed). Exit code 0 only if nothing failed.
+
+Options: `-Mode Folder` (default), `WholeCloud` or `Both`; `-Only <checks>` (passed to `retest.ps1`); `-AlsoUninstall` (passed to `installer-check.ps1`); `-SkipInstallerCheck`, `-SkipRetest`, `-SkipDesktopChecks`; `-TimeoutScale <n>`; `-SaveSnapshot "<name>"` (takes a snapshot after a run that did not stop early). Without `-Snapshot` the machine is used as it is; without `-Installer` what is installed is tested.
+
+How it gets onto the desktop: the snapshots are taken while tester is signed in, so a restored snapshot comes back with the desktop there. Each step is then started as a scheduled task that runs "only when the user is logged on", which Windows starts in that signed-in session with a standard user's rights and without a password. Nothing is set to sign in automatically and no password is stored in the machine.
+
+It needs the tester account's credential at `%USERPROFILE%\.synclone-vm-tester.xml` on the host (made once with `Get-Credential | Export-Clixml`, readable only by the Windows account that made it). The scripts never print it. Nothing is read from or copied out of the machine's own files.
+
+To build an installer from a branch on the host (about ten minutes; it is not signed, and the runner tells the installer check so):
+
+```powershell
+python scripts\third-party-licenses.py
+cd crates\synclone-app
+$env:GITHUB_SHA = git rev-parse HEAD
+cargo tauri build --ci --config tauri.release.conf.json
+```
+
+## Refreshing the snapshots
+
+A snapshot holds the machine as it was: Windows, Edge's signed-in websites, Synclone and its sign-ins to the clouds. Take a new one when:
+
+- **A cloud sign-in has expired** (the runner's "Connect the test drives" step says a drive could not be connected, or the kit's check 0 fails for one cloud). Google's sign-in for a test app lasts 7 days without use; Microsoft's 90 days; a Drime token until it is revoked.
+- **Windows wants updates**, or the snapshot is months old.
+
+By hand, in the machine's window (Hyper-V Manager, Connect), signed in as tester:
+
+1. Restore the newest snapshot that still works and start from there.
+2. For an expired cloud: tray, the drive, **Disconnect** with "sign out" ticked; then **Add cloud storage**, the same cloud, and sign in in the browser. Passwords and codes are typed by a person; the scripts never see them. Choose the whole cloud and keep the suggested name.
+3. Open Edge and check that the three websites (drive.google.com, onedrive.com, app.drime.cloud) still open signed in; sign in again where they do not.
+4. Leave tester **signed in, at the desktop, with no window open**. Do not shut the machine down and do not lock it.
+5. On the host: `Checkpoint-VM -Name Synclone-Test -SnapshotName "<what it holds, and the date>"`. Use that name with `-Snapshot` from then on. Old snapshots are never deleted by the scripts.
+
+A new cloud account for testing needs, once: `vm-run.ps1 -MarkThrowawayAccounts` (it writes the mark and makes `_synclone-test`).
+

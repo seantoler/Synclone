@@ -19,13 +19,28 @@ The machine can be reached since the owner signed in again (HUMAN_TODO 7, done).
 - [x] At the owner's word, the fault with cloud-only entries (D-053) ships in this pull request; checked on the real OneDrive.
 - Last local run: `cargo test --workspace --no-fail-fast`, 59 test binaries, 368 passed, 0 failed; clippy clean.
 
-### Part 2, branch `vm-runner` (on top of Part 1): the runner, not started
+### Part 2, branch `vm-runner` (on top of Part 1): the runner (D-054)
 
-- [ ] The runner (restore a snapshot, tester's interactive desktop, copy in an installer and the kit, install, connect, run, copy the report out, one-screen summary).
-- [ ] The kit against a whole cloud for accounts marked as throwaway.
-- [ ] The manual page's steps as scripted checks; a browser automation tool for website-only steps.
-- [x] The three tests PR #24 left out: two engine tests and two layer 3 tests. **One failed on main and found a fault, fixed:** a folder deleted in the cloud that held entries never downloaded was made again in the cloud, empty, with every folder inside it (D-053). Engine tests in `dec8_retest.rs`: 23 passed; layer 3 `dec8_retest.rs`: 3 passed.
-- [ ] How to refresh the snapshots.
+- [x] The runner, `scripts/retest/vm-run.ps1` with `vm-guest.ps1`: restores a snapshot, puts tester's desktop on the machine's screen, copies in an installer (signed or built here) and the kit, installs, connects the test drives from the sign-ins in the machine, runs `installer-check.ps1`, `retest.ps1` and `desktop-checks.ps1`, copies the reports to `target\vm-runs\<time>`, prints a summary per drive.
+- [x] The kit against a whole cloud (`retest.ps1 -WholeCloud`) for accounts whose top holds `synclone-throwaway-account.txt`; the `_synclone-test` guard for everything else.
+- [x] The manual page's steps as `desktop-checks.ps1`: D1 Home, D2/D3 Send to, D4 Compress to, D5 icons, D6 What needs attention, D7 Windows Security's history, D8 navigation pane, D9a/D9b Drime's website editor (Edge in the machine, mouse and keys). `docs/RETEST_MANUAL.md` is down to how the windows read and the installer part.
+- [x] The three tests PR #24 left out: two engine tests and two layer 3 tests. **One failed on main and found a fault, fixed:** a folder deleted in the cloud that held entries never downloaded was made again in the cloud, empty, with every folder inside it (D-053; shipped in Part 1's pull request at the owner's word).
+- [x] How to refresh the snapshots: `scripts/retest/README.md`.
+- [ ] **Blocked on the owner (HUMAN_TODO 12):** Microsoft withdrew the throwaway account's sign-in during the round. The full round on all three clouds, and a snapshot with a working OneDrive, wait for that.
+
+Rounds in the machine, local build fe5196b (reports in `target\vm-runs`, not in the repository):
+- `20261209-124801`, kit only, both modes: installer check 4 of 4. Whole clouds: 67 passed, 0 failed, 1 inconclusive (Drime 6a), 2 skipped. One folder: 1 failed, **8a on Drime**.
+- `20261209-140841`, with the desktop checks, both modes: installer check 4 of 4. Whole clouds: Google 21 passed, 1 skipped; Drime 21 passed, 1 inconclusive (6a); OneDrive 20 passed, **2a failed**. Desktop checks: Google 6 of 6, Drime 6 of 6, machine 2 of 2; OneDrive 5 failed and 1 skipped, all after Microsoft withdrew the sign-in. One folder: Google and Drime all passed (6a inconclusive on Drime), desktop checks 6 of 6 each; OneDrive not connected.
+- D9a and D9b, run by themselves on the one-folder Drime drive afterwards: both passed.
+- `20261209-160128`: **the runner's own failure.** With OneDrive's sign-in dead the connect step's cloud calls never ended, and the kit stopped at the first cloud it could not read. Both fixed (4f974c3).
+- `20261209-163552`, the round after that fix, both modes, OneDrive's sign-in still dead: installer check 4 of 4. One folder: Google 21 passed, 1 skipped; Drime 21 passed, 1 inconclusive (6a); desktop checks Google 6 of 6, Drime 8 of 8 (with D9a, D9b), machine 2 of 2; nothing failed. Whole clouds: Google 21 passed, 1 skipped; Drime 21 passed, 1 inconclusive, **8a failed again**; **9b failed** (status stayed "Syncing", 4 waiting, with the dead OneDrive drive connected); desktop checks Google 6 of 6, Drime 8 of 8; OneDrive left out of the kit with one failure line, and 5 desktop checks failed on it, all from the dead sign-in.
+
+Known failures and findings of those rounds, **not fixed** (not part of this work):
+1. **8a on Drime, twice in four rounds:** two files with the same content swapped between two drives at the same moment are read in the Drime drive as a rename, so the file moved out is renamed in the cloud when it should have stayed. Passed in the other rounds; both failures were in rounds where a OneDrive drive was among the drives.
+2. **2a on OneDrive, once:** a new folder's `mkdir` got `500 itemNotFound` from OneDrive; the upload then worked, but a "Could not sync" entry stayed in What needs attention. A passing error of the cloud should not end as an entry.
+3. **A sign-in withdrawn by the cloud:** the log warns every 20 s, downloads fail with wording about the network, a new file keeps its arrows. What the tray and What needs attention say then was not looked at. In the last round the drive read "connected" and the status never left "Syncing" (4 waiting), which failed 9b.
+4. Windows Terminal shows the window of the runner's scheduled task although it is asked to be hidden. Harmless so far.
+5. Left in the throwaway accounts: `_retest-manual` at the top of Google's and Drime's clouds, from a clean-up that stopped when OneDrive refused (the clean-up now goes drive by drive).
 
 ## Earlier: what the 8 Dec retest found (D-051), merged as pull request #24
 
