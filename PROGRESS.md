@@ -60,6 +60,8 @@ Known failures and findings of those rounds, **not fixed** (not part of this wor
 - [x] **2d:** a listing landing between a rename and its answer took the record away; the next rename of the chain uploaded the file as new. Fixed; engine tests with the stand-in answering a rename late (failed before, ending exactly as the round did).
 - [x] **A sign-in gone for good:** one item in What needs attention with "Sign in again", at once for an invalid sign-in and after a day of a hold; the button signs in anew, checks it is the same account and carries on. Engine tests and one through the service.
 - [x] **The CI test that timed out three times by 8 Dec (D-051), and on #29:** the check of a deleted drive folder was put off again by every waiting step, forever while a few waited out of step. Fixed; engine test (failed before).
+- [x] **2d on Drime (round `20261209-232213`):** a rename ran before an older one of the same file that was waiting its turn. Fixed; engine test (failed before). Logging added for the exact trigger.
+- [x] **The kit told to slow down:** Drime's 429 to the kit failed check 5 and was not in the summary; now asked again after a pause and counted.
 - [ ] **Open, found on the way:** a POSIX-style rename between two drives' folders is seen as a delete (the cloud keeps the file; it shows in Synclone's Trash).
 
 ## Earlier: what the 8 Dec retest found (D-051), merged as pull request #24

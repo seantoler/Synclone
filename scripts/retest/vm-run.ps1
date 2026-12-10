@@ -358,7 +358,9 @@ foreach ($rep in $reports) {
         [void]$sum.Add("  $($l -replace '^CALLS  ', 'requests to ')")
         if ($l -match 'told to slow down (\d+), refused (\d+)') {
             $script:Counted = $true
-            if ([int]$Matches[1] -gt 0 -or [int]$Matches[2] -gt 0) { $script:Throttled += @("$($l -replace '^CALLS  ', '') [$($rep.Directory.Name)]") }
+            $kitSlowed = if ($l -match 'the kit told to slow down (\d+)') { [int]$Matches[1] } else { 0 }
+            $null = $l -match 'told to slow down (\d+), refused (\d+)'
+            if ([int]$Matches[1] -gt 0 -or [int]$Matches[2] -gt 0 -or $kitSlowed -gt 0) { $script:Throttled += @("$($l -replace '^CALLS  ', '') [$($rep.Directory.Name)]") }
         }
     }
 }
@@ -368,7 +370,7 @@ if ($script:Counted) {
         [void]$sum.Add('A SERVICE ASKED FOR A SLOWER PACE OR REFUSED during this round:')
         foreach ($t in $script:Throttled) { [void]$sum.Add("  $t") }
     } else {
-        [void]$sum.Add('No service asked for a slower pace or refused during this round (as far as Synclone was told: a pause rclone took by itself inside one request is not counted).')
+        [void]$sum.Add('No service asked Synclone or the kit for a slower pace, or refused, during this round (a pause rclone took by itself inside one request is not counted).')
     }
 }
 if (-not $reports.Count) { [void]$sum.Add('  No report came back.') }

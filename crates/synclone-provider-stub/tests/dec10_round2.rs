@@ -456,3 +456,111 @@ async fn a_deleted_drive_folder_disconnects_the_drive_while_other_steps_keep_wai
     assert_eq!(h.mock.remote_write_calls(), before, "nothing changed in the cloud");
     assert!(h.eng.db.trash(None).unwrap().is_empty());
 }
+
+// ------------------------------------- 2d on Drime, round 20261209-232213
+
+/// Three renames of a synced file, queued as Windows reports them.
+async fn three_renames_queued() -> H {
+    let h = harness().await;
+    h.write_local("c2/d/synced 0.txt", b"renamed three times, synced");
+    h.sync().await;
+    for i in 1..=3 {
+        let (from, to) = (format!("c2/d/synced {}.txt", i - 1), format!("c2/d/synced {i}.txt"));
+        std::fs::rename(h.local(&from), h.local(&to)).unwrap();
+        h.eng
+            .handle_event(ProviderEvent::LocalRenamed {
+                drive: h.d.id,
+                from: rp(&from),
+                to: rp(&to),
+            })
+            .unwrap();
+        h.clock.advance(250);
+    }
+    h.mock.clear_calls();
+    h
+}
+
+fn only_the_final_name(h: &H) {
+    let mut names: Vec<String> = h
+        .mock
+        .store(FS)
+        .files
+        .keys()
+        .filter(|k| k.starts_with("c2/d/"))
+        .cloned()
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["c2/d/synced 3.txt".to_string()],
+        "one copy, final name only"
+    );
+    assert_eq!(h.mock.count("operations/copyfile"), 0, "nothing is uploaded again");
+}
+
+/// The first rename takes Drime ten seconds; another runner (the
+/// service's own loop beside a Refresh) looks for due steps meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_quick_renames_while_the_first_is_slow_and_two_runners_look_leave_one_copy() {
+    let h = three_renames_queued().await;
+    h.clock.advance(5_000);
+    h.mock.set_rename_answer_latency(400);
+    let a = h.eng.run_until_idle(false, 20);
+    let b = async {
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            h.eng.run_due().await.unwrap();
+        }
+    };
+    let (ra, _) = tokio::join!(a, b);
+    ra.unwrap();
+    h.mock.set_rename_answer_latency(0);
+    h.eng.run_until_idle(true, 50).await.unwrap();
+    only_the_final_name(&h);
+}
+
+/// The first rename is answered with an error that passes (Drime said
+/// "429 Too Many Requests" in the same round) and waits to be tried again;
+/// the second must wait for it.
+#[tokio::test]
+async fn three_quick_renames_when_the_first_has_to_be_tried_again_leave_one_copy() {
+    let h = three_renames_queued().await;
+    h.mock
+        .answer_next("operations/movefile", 429, "429 Too Many Requests", 1);
+    for _ in 0..200 {
+        h.clock.advance(500);
+        h.eng.run_until_idle(false, 5).await.unwrap();
+    }
+    h.eng.run_until_idle(true, 50).await.unwrap();
+    only_the_final_name(&h);
+}
+
+/// Another step on the first rename's new name is waiting from before
+/// (a look Windows asked for): the runner takes one step per name at a
+/// time, so the rename waits a turn; the second rename must wait too.
+#[tokio::test]
+async fn three_quick_renames_when_another_step_waits_on_the_first_new_name_leave_one_copy() {
+    let h = harness().await;
+    h.write_local("c2/d/synced 0.txt", b"renamed three times, synced");
+    h.sync().await;
+    h.eng.enqueue_reconcile(h.d.id, &rp("c2/d/synced 1.txt"), 0).unwrap();
+    for i in 1..=3 {
+        let (from, to) = (format!("c2/d/synced {}.txt", i - 1), format!("c2/d/synced {i}.txt"));
+        std::fs::rename(h.local(&from), h.local(&to)).unwrap();
+        h.eng
+            .handle_event(ProviderEvent::LocalRenamed {
+                drive: h.d.id,
+                from: rp(&from),
+                to: rp(&to),
+            })
+            .unwrap();
+        h.clock.advance(250);
+    }
+    h.mock.clear_calls();
+    for _ in 0..40 {
+        h.clock.advance(500);
+        h.eng.run_until_idle(false, 5).await.unwrap();
+    }
+    h.eng.run_until_idle(true, 50).await.unwrap();
+    only_the_final_name(&h);
+}

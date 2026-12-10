@@ -2000,8 +2000,14 @@ impl Engine {
         let Some(it) = self.db.item(d.id, from)? else {
             // Never synced: the new name is just a new local item.
             tracing::info!(
-                "rename {from} to {to} in {}: not in the cloud yet; uploading {to}",
-                d.display_name
+                "rename {from} to {to} in {}: not in the cloud yet; uploading {to} (renames waiting: {:?})",
+                d.display_name,
+                self.db
+                    .ops_for(d.id)?
+                    .iter()
+                    .filter(|o| o.kind == "move")
+                    .map(|o| format!("{} {} {} {}", o.id, o.path, o.state, o.attempts))
+                    .collect::<Vec<_>>()
             );
             return self.reconcile(d, to, Want::Sync).await;
         };
