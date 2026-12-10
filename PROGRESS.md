@@ -59,6 +59,7 @@ Known failures and findings of those rounds, **not fixed** (not part of this wor
 - [x] **8a:** a file that came in from another drive, beside one of the same size and time that had just left, was read as a rename and renamed in the cloud. Fixed; engine tests (the logged timing failed before), a layer 3 guard.
 - [x] **2d:** a listing landing between a rename and its answer took the record away; the next rename of the chain uploaded the file as new. Fixed; engine tests with the stand-in answering a rename late (failed before, ending exactly as the round did).
 - [x] **A sign-in gone for good:** one item in What needs attention with "Sign in again", at once for an invalid sign-in and after a day of a hold; the button signs in anew, checks it is the same account and carries on. Engine tests and one through the service.
+- [x] **The CI test that timed out three times by 8 Dec (D-051), and on #29:** the check of a deleted drive folder was put off again by every waiting step, forever while a few waited out of step. Fixed; engine test (failed before).
 - [ ] **Open, found on the way:** a POSIX-style rename between two drives' folders is seen as a delete (the cloud keeps the file; it shows in Synclone's Trash).
 
 ## Earlier: what the 8 Dec retest found (D-051), merged as pull request #24

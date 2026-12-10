@@ -926,6 +926,19 @@ impl Engine {
     /// the DB and the folder one after the other) looks the same for an
     /// instant (D-027).
     pub fn drive_folder_missing(&self, id: DriveId) -> Result<()> {
+        // A check already waiting keeps its time. Queued again, it would
+        // be put off by every step that finds the folder gone, and with a
+        // few of those waiting out of step it never ran: the drive stayed
+        // connected to a folder that no longer exists (the layer 3 test
+        // that timed out in CI three times by 8 Dec and on #29; D-056).
+        if self
+            .db
+            .ops_for(id)?
+            .iter()
+            .any(|o| o.kind == "rootcheck" && o.state == "pending")
+        {
+            return Ok(());
+        }
         self.db.enqueue_op(
             "rootcheck",
             id,

@@ -415,3 +415,44 @@ async fn signing_in_again_to_another_account_is_refused_and_changes_nothing() {
         b"here before the hold"
     );
 }
+
+// ------------------------------------------- the drive's folder deleted
+
+/// CI on #29 (and three times by 8 Dec, D-051): the drive's folder was
+/// deleted and the drive never disconnected. Every waiting step that
+/// finds the folder gone puts the folder check off by two seconds and
+/// waits two and a half itself; with a few such steps out of step, one
+/// always runs before the check is due, and the check never runs.
+#[tokio::test]
+async fn a_deleted_drive_folder_disconnects_the_drive_while_other_steps_keep_waiting() {
+    let h = harness().await;
+    for p in ["d/x.txt", "y.txt", "z.txt"] {
+        h.write_local(p, p.as_bytes());
+    }
+    h.sync().await;
+    let before = h.mock.remote_write_calls();
+    std::fs::remove_dir_all(h.local("")).unwrap();
+    // Windows' notices of the delete, a few hundred ms apart.
+    for p in ["d", "y.txt", "d/x.txt"] {
+        h.eng
+            .handle_event(ProviderEvent::LocalDeleted {
+                drive: h.d.id,
+                path: rp(p),
+            })
+            .unwrap();
+        h.clock.advance(300);
+    }
+    let mut waited = 0;
+    while h.eng.drive(h.d.id).unwrap().state != DriveState::Disconnected {
+        assert!(
+            waited < 20_000,
+            "the drive is still connected after 20 s: {:#?}",
+            h.eng.db.ops(None).unwrap()
+        );
+        h.clock.advance(100);
+        waited += 100;
+        h.eng.run_until_idle(false, 5).await.unwrap();
+    }
+    assert_eq!(h.mock.remote_write_calls(), before, "nothing changed in the cloud");
+    assert!(h.eng.db.trash(None).unwrap().is_empty());
+}
