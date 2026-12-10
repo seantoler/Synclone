@@ -4601,7 +4601,7 @@ dependencies = [
 
 [[package]]
 name = "synclone-app"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "fantoccini",
@@ -4627,7 +4627,7 @@ dependencies = [
 
 [[package]]
 name = "synclone-cli"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -4641,7 +4641,7 @@ dependencies = [
 
 [[package]]
 name = "synclone-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4662,7 +4662,7 @@ dependencies = [
 
 [[package]]
 name = "synclone-daemon"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -4680,11 +4680,11 @@ dependencies = [
 
 [[package]]
 name = "synclone-provider-macos"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 
 [[package]]
 name = "synclone-provider-stub"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4696,11 +4696,12 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "synclone-provider-windows"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "cloud-filter",
@@ -4718,7 +4719,7 @@ dependencies = [
 
 [[package]]
 name = "synclone-rclone"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

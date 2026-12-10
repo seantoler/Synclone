@@ -503,6 +503,10 @@ const REGRESSIONS: &[(&str, &[Act])] = {
                 LocalRename(2, 0),
             ],
         ),
+        (
+            "#31: a new file renamed onto the name of a deleted new file, then renamed away, is uploaded at its last name",
+            &[LocalWrite(2), LocalWrite(3), LocalDelete(2), LocalRename(3, 2), LocalRename(2, 0)],
+        ),
     ]
 };
 
@@ -534,8 +538,15 @@ fn seeds() -> Vec<u64> {
 fn run_case(acts: &[Act]) {
     // To find a case that never ends: SYNCLONE_PROPTEST_TRACE=1 prints each
     // case before it runs (with `-- --nocapture`); the last one printed is it.
-    if std::env::var_os("SYNCLONE_PROPTEST_TRACE").is_some() {
+    // With `=log`, the engine's log is printed too.
+    if let Some(t) = std::env::var_os("SYNCLONE_PROPTEST_TRACE") {
         eprintln!("case: {acts:?}");
+        if t == "log" {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter("synclone_core=debug")
+                .with_test_writer()
+                .try_init();
+        }
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -557,6 +568,21 @@ fn saved_regression_cases() {
         eprintln!("replaying: {note}");
         run_case(acts);
     }
+}
+
+/// Issue #31, the nightly run's shrunk case, as its own test: write
+/// `d/c.txt` and `d/e/f.txt`, delete `d/c.txt`, rename `d/e/f.txt` to
+/// `d/c.txt`, then to `a.txt`, all before anything is uploaded.
+#[test]
+fn issue_31_a_new_file_renamed_onto_a_deleted_name_then_away_is_uploaded() {
+    use Act::*;
+    run_case(&[
+        LocalWrite(2),
+        LocalWrite(3),
+        LocalDelete(2),
+        LocalRename(3, 2),
+        LocalRename(2, 0),
+    ]);
 }
 
 #[test]

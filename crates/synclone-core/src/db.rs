@@ -1030,6 +1030,14 @@ impl Db {
             .execute("UPDATE ops SET state = 'pending' WHERE state = 'running'", [])
     }
 
+    /// Removes one step if it has not started. Returns whether it was removed.
+    pub fn take_pending_op(&self, id: i64) -> DbResult<bool> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM ops WHERE id = ?1 AND state = 'pending'", [id])?;
+        Ok(n == 1)
+    }
+
     pub fn cancel_ops(&self, drive: DriveId, kind: &str, path: &RelPath) -> DbResult<usize> {
         self.lock().execute(
             "DELETE FROM ops WHERE drive_id = ?1 AND kind = ?2 AND path = ?3 AND state = 'pending'",

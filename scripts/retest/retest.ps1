@@ -655,7 +655,7 @@ function Get-LogLines([int64]$From, [string[]]$Needles, [int]$Max = 12) {
 function Add-Result {
     param([string]$Id, [string]$Drive, [string]$Status, [double]$Seconds, [string]$Title, [string]$Reason, [string[]]$Context)
     [void]$script:Results.Add(@{ Id = $Id; Drive = $Drive; Status = $Status; Seconds = $Seconds; Title = $Title; Reason = $Reason; Context = @($Context) })
-    $line = "{0}  {1,-4} {2,-26} {3,6:0.0}s  {4}" -f $Status, $Id, $Drive, $Seconds, $Title
+    $line = "{0,-4}  {1,-4} {2,-26} {3,6:0.0}s  {4}" -f $Status, $Id, $Drive, $Seconds, $Title
     Say $line
     if ($Status -ne 'PASS' -and $Reason) { Write-Host "             $Reason" }
 }
@@ -680,6 +680,41 @@ function Get-FailureContext($D, [int64]$Mark, [int64]$LogFrom, [string]$Folder) 
 
 # One check: every stage runs for every drive (and variant) before the next
 # stage starts, so the waits of one drive pass while the other works.
+# A service that holds an account, or keeps telling Synclone or the kit to
+# slow down, is not pushed through (owner, 10 Dec): its drives are left
+# out of the checks still to come, with the reason, and the other services
+# go on. Looked at before every check. Limits, counted since the run began:
+# Synclone held by the service (the drive says "waiting for ..."), refused
+# 3 times, told to slow down 30 times, or the kit told to slow down 3 times
+# (each of those already waited 15, 30 and 60 s).
+function Test-ServiceHolds {
+    if ($script:LocalMode) { return }
+    $now = Get-ServiceCalls
+    $waiting = @{}
+    try { foreach ($x in @(Invoke-Rpc 'drive.list')) { if ($x -and $x.waiting) { $waiting[[int64]$x.id] = $true } } } catch { }
+    foreach ($d in $script:AllDrives) {
+        if ($d.Broken) { continue }
+        $n = $d.Remote
+        $why = $null
+        if ($waiting[[int64]$d.Id]) { $why = 'the service is holding the account (Synclone says it is waiting for it)' }
+        elseif ($now -and $now.$n) {
+            $b = if ($script:CallsBefore -and $script:CallsBefore.$n) { $script:CallsBefore.$n } else { @{ told_to_slow_down = 0; refused = 0 } }
+            if ([int64]$now.$n.calls -ge [int64]$b.calls) {
+                $refused = [int64]$now.$n.refused - [int64]$b.refused
+                $slowed = [int64]$now.$n.told_to_slow_down - [int64]$b.told_to_slow_down
+                if ($refused -ge 3) { $why = "the service refused Synclone $refused times" }
+                elseif ($slowed -ge 30) { $why = "the service told Synclone to slow down $slowed times" }
+            }
+        }
+        if (-not $why -and [int]$script:KitSlowed[$n] -ge 3) { $why = "the service told the kit to slow down $([int]$script:KitSlowed[$n]) times" }
+        if ($why) {
+            $d.Broken = "stopped for this service: $why"
+            Say "  $($d.Name): $($d.Broken); the other services go on"
+            [void]$script:Notes.Add("$($d.Name): the checks after this point were not run, $why.")
+        }
+    }
+}
+
 function Invoke-Check {
     param(
         [string]$Id, [string]$Title, [object[]]$Variants, [scriptblock[]]$Stages,
@@ -687,6 +722,7 @@ function Invoke-Check {
     )
     if (-not (Test-Wanted $Id)) { return }
     if (-not $script:LocalMode -and $PauseBetweenChecksSec -gt 0) { Start-Sleep -Seconds $PauseBetweenChecksSec }
+    Test-ServiceHolds
     if (-not $Variants) { $Variants = @(@{ Key = ''; Name = $Title }) }
     $units = New-Object System.Collections.ArrayList
     $drives = if ($On) { $On } else { $script:AllDrives }
@@ -1338,11 +1374,16 @@ function Start-Check6 {
 function Complete-Check6 {
     if (-not (Test-Wanted '6')) { return }
     $title = 'Drime: an uploaded and renamed file is not downloaded or compared, its time unchanged'
+    # 6b is the part that needs Drime to move the file's time by itself
+    # (it did on 6 Dec, D-046; not in any round since). When Drime does not,
+    # there is nothing for Synclone to answer: not applicable, with the
+    # reason, rather than a permanent INCONCLUSIVE on 6a (owner, 10 Dec).
+    $titleB = 'Drime: when Drime moves a renamed file''s time by itself, Synclone asks Drime for its content''s name and downloads nothing'
     foreach ($d in $script:AllDrives) {
         $c = $d.Store.C6
-        if ($script:LocalMode) { Add-Result '6a' $d.Name 'SKIP' 0 $title 'the local backend does not move a file''s time by itself as Drime does'; continue }
-        if ($d.Type -ne 'drime') { Add-Result '6a' $d.Name 'SKIP' 0 $title 'only for drime drives'; continue }
-        if ($d.Broken) { Add-Result '6a' $d.Name 'SKIP' 0 $title "not run: $($d.Broken)"; continue }
+        if ($script:LocalMode) { foreach ($i in '6a', '6b') { Add-Result $i $d.Name 'SKIP' 0 $(if ($i -eq '6a') { $title } else { $titleB }) 'the local backend does not move a file''s time by itself as Drime does' }; continue }
+        if ($d.Type -ne 'drime') { foreach ($i in '6a', '6b') { Add-Result $i $d.Name 'SKIP' 0 $(if ($i -eq '6a') { $title } else { $titleB }) 'only for drime drives' }; continue }
+        if ($d.Broken) { foreach ($i in '6a', '6b') { Add-Result $i $d.Name 'SKIP' 0 $(if ($i -eq '6a') { $title } else { $titleB }) "not run: $($d.Broken)" }; continue }
         try {
             if ($c.Fail) { throw $c.Fail }
             $left = [int]($DrimeWaitMinutes * 60 - ((Get-Date) - $c.RenamedAt).TotalSeconds)
@@ -1362,13 +1403,16 @@ function Complete-Check6 {
             Assert ($now -eq $c.Modified) "its Modified time changed from $($c.Modified.ToString('o')) to $($now.ToString('o'))"
             Wait-Icon $d 'c6/picture renamed.bin' @(2, 3) 'at the end'
             $after = [int]((Get-Date) - $c.RenamedAt).TotalSeconds
+            $secs = ((Get-Date) - $c.T0).TotalSeconds
+            Add-Result '6a' $d.Name 'PASS' $secs $title "$after s after the rename: no download, nothing read back, Modified unchanged"
             if ($asked -gt 0) {
-                Add-Result '6a' $d.Name 'PASS' ((Get-Date) - $c.T0).TotalSeconds $title "Drime moved the file's time by itself: yes, $asked time(s) in the $after s after the rename. No download, nothing read back; Drime was asked for its content's name instead"
+                Add-Result '6b' $d.Name 'PASS' $secs $titleB "Drime moved the file's time by itself $asked time(s) in the $after s after the rename; Synclone asked Drime for its content's name, downloaded nothing and read nothing back"
             } else {
-                Add-Result '6a' $d.Name 'INCONCLUSIVE' ((Get-Date) - $c.T0).TotalSeconds $title "Drime moved the file's time by itself: NO, not once in the $after s after the rename, so this run does not show what Synclone does when it happens. (The rest held: no download, nothing read back, Modified unchanged.) A longer -DrimeWaitMinutes may catch it."
+                Add-Result '6b' $d.Name 'N/A' $secs $titleB "Drime did not move the file's time in the $after s after the rename (it did on 6 Dec, not in any round since), so there was nothing for Synclone to answer. The engine's answer to it is covered by the tests of D-046 and D-048 against a stand-in that does move it."
             }
         } catch {
             Add-Result '6a' $d.Name 'FAIL' ((Get-Date) - $c.T0).TotalSeconds $title "$($_.Exception.Message)" (Get-FailureContext $d $c.Mark $c.LogFrom 'c6')
+            Add-Result '6b' $d.Name 'SKIP' 0 $titleB 'not looked at: 6a failed'
         }
     }
     if ($LargeFileMB -le 0) { return }
@@ -1447,6 +1491,75 @@ function Invoke-Check7 {
             Assert (($left -join '|') -eq 'leave me.txt') "Synclone's Trash should hold only 'leave me.txt' of these; it holds: $($left -join ', ')"
             Assert ((Get-Sha (Read-RunFile $D 'c7t/restore me.txt')) -eq (Get-Sha $body)) 'the restored file does not have its content'
             $S.Note = 'restored 1, deleted 1 from the cloud, 1 left in the Trash'
+        }
+    )
+}
+
+# 10. Issue #31: a file renamed onto the name of a file just deleted, then
+# renamed on, all within a second, as a person does it in Explorer.
+function Invoke-Check10 {
+    $variants = @(
+        @{ Key = 'a'; Name = 'Two new files, one deleted, the other renamed onto its name and on: uploaded at its last name' }
+        @{ Key = 'b'; Name = 'Two synced files, the same steps, then Empty Trash: one rename in the cloud, the deleted file kept until Empty Trash' }
+    )
+    Invoke-Check -Id '10' -Title 'A rename onto a name just deleted (#31)' -Variants $variants -Stages @(
+        {
+            param($D, $S, $V)
+            $S.Folder = "c10/$($V.Key)"
+            $f = $S.Folder
+            $S.Deleted = Text "deleted here ($($V.Key))`r`n"
+            $S.Kept = Text "renamed twice ($($V.Key))`r`n"
+            New-RunFolder $D "$f/sub"
+            # 'a' writes its files in the next stage, right before the
+            # renames: written here, they were uploaded while the other
+            # drives took their turn, and were no longer new.
+            if ($V.Key -eq 'b') {
+                Write-RunFile $D "$f/c.txt" $S.Deleted
+                Write-RunFile $D "$f/sub/f.txt" $S.Kept
+            }
+        },
+        {
+            param($D, $S, $V)
+            $f = $S.Folder
+            if ($V.Key -eq 'a') {
+                Write-RunFile $D "$f/c.txt" $S.Deleted
+                Write-RunFile $D "$f/sub/f.txt" $S.Kept
+            } else {
+                Wait-Uploaded $D "$f/c.txt" $S.Deleted.Length $S.Mark
+                Wait-Uploaded $D "$f/sub/f.txt" $S.Kept.Length $S.Mark
+                Wait-Icon $D "$f/sub/f.txt" @(2, 3) 'after its upload'
+            }
+            Remove-RunFile $D "$f/c.txt"
+            Rename-RunFile $D "$f/sub/f.txt" "$f/c.txt"
+            Rename-RunFile $D "$f/c.txt" "$f/a.txt"
+            $S.ActedAt = Get-Date
+        },
+        {
+            param($D, $S, $V)
+            $f = $S.Folder
+            $kept = Get-Sha $S.Kept
+            Wait-Until { $c = Get-CloudFiles $D $f; $c.ContainsKey('a.txt') -and $c['a.txt'] -eq $S.Kept.Length } -TimeoutSec 120 -What "a.txt in the cloud" -Detail { @(Show-Cloud $D $f) + @(Show-Stuck $D "$f/a.txt") } -EveryMs 1000
+            Wait-Until { @(Get-RunOps $D $f).Count -eq 0 } -TimeoutSec 60 -What 'no step waiting in the folder' -Detail { Show-Stuck $D $f }
+            Wait-Quiet $S.ActedAt 10
+            Assert ((Get-CloudSha $D "$f/a.txt") -eq $kept) 'a.txt in the cloud does not hold the renamed file'
+            $sub = Get-CloudFiles $D "$f/sub"
+            Assert (-not $sub.ContainsKey('f.txt')) "the first name stayed in the cloud: $(Show-Cloud $D "$f/sub")"
+            Assert ((Get-Sha (Read-RunFile $D "$f/a.txt")) -eq $kept) 'a.txt here does not hold the renamed file'
+            $c = Get-CloudFiles $D $f
+            if ($V.Key -eq 'a') {
+                Assert (-not $c.ContainsKey('c.txt')) "the deleted new file reached the cloud: $(Show-Cloud $D $f)"
+                Assert (@(Get-OwnTrash $D $f).Count -eq 0) "Synclone's Trash holds an entry for a file never uploaded"
+                $S.Note = 'a.txt uploaded, nothing else'
+                return
+            }
+            Assert ($c.ContainsKey('c.txt')) "the deleted file left the cloud before Empty Trash: $(Show-Cloud $D $f)"
+            $own = @(Get-OwnTrash $D "$f/c.txt")
+            Assert ($own.Count -eq 1) "Synclone's Trash should hold c.txt; it holds: $((@(Get-OwnTrash $D $f | ForEach-Object { $_.path })) -join ', ')"
+            $r = Invoke-Rpc 'trash.empty' @{ confirm = $true; ids = @([int64]$own[0].id) } 300
+            Assert ([int]$r.deleted -eq 1) "Delete selected reported $($r.deleted) deleted, expected 1"
+            Wait-Until { -not (Get-CloudFiles $D $f).ContainsKey('c.txt') } -TimeoutSec 90 -What 'c.txt to go from the cloud' -Detail { Show-Cloud $D $f } -EveryMs 1000
+            Assert ((Get-CloudSha $D "$f/a.txt") -eq $kept) 'after Empty Trash, a.txt in the cloud does not hold the renamed file'
+            $S.Note = 'renamed once in the cloud; c.txt kept until Empty Trash, then only it went'
         }
     )
 }
@@ -1866,15 +1979,23 @@ function Invoke-PrepareManual {
     return $bad
 }
 
+# The machine's offset from UTC, as "+01:00": its clock and this PC's
+# differ by the time zone only (the runner checks the two in UTC).
+function Get-UtcOffset([datetime]$At) {
+    $o = [TimeZoneInfo]::Local.GetUtcOffset($At)
+    return "$(if ($o -lt [TimeSpan]::Zero) { '-' } else { '+' })$($o.Duration().ToString('hh\:mm'))"
+}
+
 function Write-Report {
     $pass = @($script:Results | Where-Object { $_.Status -eq 'PASS' }).Count
     $fail = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
     $skip = @($script:Results | Where-Object { $_.Status -eq 'SKIP' }).Count
     $inc = @($script:Results | Where-Object { $_.Status -eq 'INCONCLUSIVE' }).Count
+    $na = @($script:Results | Where-Object { $_.Status -eq 'N/A' }).Count
     $took = (Get-Date) - $script:Started
     $out = New-Object System.Collections.ArrayList
     [void]$out.Add("Synclone retest report (kit $($script:KitVersion))")
-    [void]$out.Add("Run $($script:RunName), started $($script:Started.ToString('yyyy-MM-dd HH:mm:ss')), took $([int]$took.TotalMinutes) min $($took.Seconds) s")
+    [void]$out.Add("Run $($script:RunName), started $($script:Started.ToString('yyyy-MM-dd HH:mm:ss')) this computer's time (UTC$(Get-UtcOffset $script:Started)), took $([int]$took.TotalMinutes) min $($took.Seconds) s")
     [void]$out.Add($(if ($script:LocalMode) { 'Mode: LOCAL TEST DRIVES (rclone''s local backend, a developer build; no cloud account)' } else { 'Mode: the installed Synclone and its connected test drives' }))
     foreach ($l in $script:BuildLines) { [void]$out.Add($l) }
     $opts = @()
@@ -1883,11 +2004,12 @@ function Write-Report {
     if ($script:Only) { $opts += "only checks $($script:Only -join ', ')" }
     if ($opts.Count) { [void]$out.Add("Options: $($opts -join '; ')") }
     [void]$out.Add('')
-    [void]$out.Add("RESULT: $(if ($fail) { 'FAILED' } elseif ($inc) { 'PASSED, WITH CHECKS THAT SHOWED NOTHING' } else { 'PASSED' }): $pass passed, $fail failed, $inc inconclusive, $skip skipped")
+    [void]$out.Add("RESULT: $(if ($fail) { 'FAILED' } elseif ($inc) { 'PASSED, WITH CHECKS THAT SHOWED NOTHING' } else { 'PASSED' }): $pass passed, $fail failed, $inc inconclusive, $skip skipped, $na not applicable")
+    if ($na) { [void]$out.Add('N/A (not applicable): what the check is about is something the service does by itself, and it did not do it in this run; the reason says why that is not a fault.') }
     if ($inc) { [void]$out.Add('INCONCLUSIVE: the check ran without a fault, but what it is about did not happen in this run, so it shows nothing either way. Not counted as passed.') }
     [void]$out.Add('')
     foreach ($r in $script:Results) {
-        [void]$out.Add(("{0}  {1,-3} {2,-24} {3,6:0.0}s  {4}" -f $r.Status, $r.Id, $r.Drive, $r.Seconds, $r.Title))
+        [void]$out.Add(("{0,-4}  {1,-3} {2,-24} {3,6:0.0}s  {4}" -f $r.Status, $r.Id, $r.Drive, $r.Seconds, $r.Title))
         if ($r.Reason) { [void]$out.Add("      $(if ($r.Status -eq 'FAIL') { 'WHY: ' } elseif ($r.Status -eq 'INCONCLUSIVE') { 'DID NOT HAPPEN: ' } else { '' })$($r.Reason)") }
         foreach ($c in @($r.Context)) { if ($c) { [void]$out.Add("        $c") } }
     }
@@ -1946,6 +2068,7 @@ try {
     Invoke-Check5
     Invoke-Check7
     Invoke-Check8
+    Invoke-Check10
     Complete-Check6
 } catch {
     Add-Result '-' '(the kit)' 'FAIL' 0 'The run stopped early' (Get-ErrorText $_)

@@ -181,7 +181,21 @@ impl Engine {
             .filter(|d| d.paused || d.state != DriveState::Connected || d.attention.is_some())
             .map(|d| d.id)
             .collect();
-        due.retain(|op| !paused.contains(&op.drive_id) && seen.insert((op.drive_id, op.path.clone())));
+        // Of two steps on one name, a rename is the one that runs: the other
+        // step may be waiting for a later rename of the same file, which in
+        // turn waits for this one. Kept out of the batch, the rename onto a
+        // name that had a change waiting never ran, and the file renamed on
+        // from there was never uploaded (issue #31).
+        let move_paths: std::collections::HashSet<(DriveId, RelPath)> = due
+            .iter()
+            .filter(|op| op.kind == "move" && !paused.contains(&op.drive_id))
+            .map(|op| (op.drive_id, op.path.clone()))
+            .collect();
+        due.retain(|op| {
+            !paused.contains(&op.drive_id)
+                && (op.kind == "move" || !move_paths.contains(&(op.drive_id, op.path.clone())))
+                && seen.insert((op.drive_id, op.path.clone()))
+        });
         // A local rename runs alone on its paths: anything else touching the
         // old or new name waits until the move is done and the DB says where
         // the item is now. (Run side by side, a reconcile of the old name

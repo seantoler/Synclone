@@ -319,18 +319,55 @@ impl Engine {
                 // remembered; `run_due` runs the two one after the other
                 // (finding 8 of the 4 Dec retest: the second rename was
                 // uploaded as a new file and both names stayed in the cloud).
-                let was = match self.db.item(drive, &from)? {
-                    Some(i) => Some((i.synced, i.remote.and_then(|r| r.id))),
-                    None => self
-                        .db
-                        .ops_for(drive)?
-                        .into_iter()
-                        .filter(|o| o.kind == "move" && o.state != "failed" && o.path == from)
-                        .max_by_key(|o| o.id)
-                        .and_then(|o| o.payload.get("was").cloned())
+                //
+                // That earlier rename comes first even when there is a record
+                // at `from`: the record is then whatever was at that name
+                // before, such as a folder deleted here and waiting in
+                // Synclone's Trash. Taken for the renamed item, that deleted
+                // folder was moved in the cloud to the new name, with the
+                // files the user had deleted (found next to issue #31).
+                let earlier = self
+                    .db
+                    .ops_for(drive)?
+                    .into_iter()
+                    .filter(|o| o.kind == "move" && o.state != "failed" && o.path == from)
+                    .max_by_key(|o| o.id);
+                let was = match &earlier {
+                    Some(o) => o
+                        .payload
+                        .get("was")
+                        .cloned()
                         .and_then(|w| serde_json::from_value::<Option<(Option<RemoteMeta>, Option<String>)>>(w).ok())
                         .flatten(),
+                    None => self
+                        .db
+                        .item(drive, &from)?
+                        .map(|i| (i.synced, i.remote.and_then(|r| r.id))),
                 };
+                // An earlier rename onto `from` that has not started yet is
+                // folded into this one: the file goes from where it was to
+                // `to` in one step. Run one after the other, the first could
+                // be refused at a name the cloud still holds, such as a file
+                // deleted here and waiting in Synclone's Trash, and the file
+                // then stayed under its first name in the cloud (found next
+                // to issue #31).
+                let mut from = from;
+                if let Some(o) = earlier.filter(|o| o.state == "pending") {
+                    let first = o.payload.get("from").and_then(|f| f.as_str()).and_then(RelPath::new);
+                    if let Some(first) = first {
+                        if self.db.take_pending_op(o.id)? {
+                            tracing::info!(
+                                "renamed here: {from} to {to} in drive {drive}, before the rename of {first} to {from} ran: one rename of {first} to {to}"
+                            );
+                            from = first;
+                        }
+                    }
+                }
+                if from == to {
+                    // Renamed back before anything ran.
+                    self.enqueue_reconcile(drive, &to, deb)?;
+                    return Ok(());
+                }
                 tracing::info!(
                     "renamed here: {from} to {to} in drive {drive}{}",
                     if was.is_some() { "" } else { " (not in the cloud yet)" }
