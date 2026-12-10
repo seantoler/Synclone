@@ -17,19 +17,17 @@ macro_rules! require_cloud_files {
     };
 }
 
-/// How many items named `name` the Windows Recycle Bin holds (names only).
-fn in_recycle_bin(name: &str) -> usize {
-    ps(&format!(
-        "@((New-Object -ComObject Shell.Application).Namespace(10).Items() | Where-Object {{ $_.Name -eq '{name}' }}).Count"
-    ))
-    .parse()
-    .unwrap()
+/// How many Recycle Bin entries came from `path` (Synclone's own reader of
+/// the bin, as the other layer 3 tests use; the Shell's view of the bin
+/// is not there on CI's runners).
+fn in_recycle_bin(path: &std::path::Path) -> usize {
+    synclone_provider_windows::recycle_bin::find(path).unwrap().len()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removing_a_drive_recycles_its_files_and_leaves_the_cloud_alone() {
     require_cloud_files!();
-    let marker = format!("remove-{}", std::process::id());
+    let marker = "remove".to_string();
     let downloaded = format!("{marker} downloaded.txt");
     let fresh = format!("{marker} new here.txt");
     let h = harness_with(|c| {
@@ -81,8 +79,8 @@ async fn removing_a_drive_recycles_its_files_and_leaves_the_cloud_alone() {
     assert_eq!(r.recycled, 2, "the downloaded file and the new file");
     assert!(!h.local("").exists(), "the drive's folder is gone");
     assert!(h.root.is_dir(), "the Synclone folder stays");
-    assert_eq!(in_recycle_bin(&downloaded), 1);
-    assert_eq!(in_recycle_bin(&fresh), 1);
+    assert_eq!(in_recycle_bin(&h.local(&downloaded)), 1);
+    assert_eq!(in_recycle_bin(&h.local(&fresh)), 1);
     assert_eq!(h.cloud_snapshot(), cloud_before, "the cloud is exactly as it was");
     assert!(h.eng.drives().unwrap().is_empty());
 
