@@ -71,6 +71,10 @@ Deleting a file or folder in the Synclone folder **does not delete it from the c
 
 Files deleted in the cloud are removed here too. If you had downloaded them, the local copy goes to the Windows Recycle Bin.
 
+## Known behaviours
+
+- **A file moved straight from one drive's folder into another's, by some programs, goes to Synclone's Trash instead of being copied.** Moving a file out of a cloud drive normally copies it (see How it works). Some programs move a file in a way that Windows reports as a delete in the first folder and a new file in the second, among them programs that use the rename call of Rust's standard library. The file then arrives in the second drive and is uploaded there. It also stays in the cloud it left and shows in **Synclone's Trash**, as if you had deleted it. **Restore** brings it back to the first drive; **Delete selected from the cloud** finishes the move. Moves made in File Explorer are not affected.
+
 ## Uninstall
 
 Open **Settings** (Windows), then **Apps**, then **Installed apps**, find **Synclone**, then **Uninstall**. Or use **Add or remove programs**. Uninstalling:
