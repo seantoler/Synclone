@@ -22,6 +22,15 @@ macro_rules! require_cloud_files {
     };
 }
 
+/// SHA-256 of a file, read by another program with .NET (CI's runners
+/// cannot load `Get-FileHash` in powershell.exe).
+fn sha256(p: &std::path::Path) -> String {
+    ps(&format!(
+        "$f = [IO.File]::OpenRead({}); try {{ [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($f)) }} finally {{ $f.Dispose() }}",
+        q(p)
+    ))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_large_download_reports_its_progress_to_windows_and_the_tray() {
     require_cloud_files!();
@@ -52,19 +61,13 @@ async fn a_large_download_reports_its_progress_to_windows_and_the_tray() {
         })
     };
     // Read by another program, as opening it would.
-    let hash = ps(&format!(
-        "(Get-FileHash -Algorithm SHA256 -LiteralPath {}).Hash",
-        q(&h.local("large.bin"))
-    ));
+    let hash = sha256(&h.local("large.bin"));
     tokio::time::sleep(Duration::from_millis(300)).await;
     stop.store(true, Ordering::Relaxed);
     sampler.join().unwrap();
     h.eng.api.bwlimit("off").await.unwrap();
 
-    let want = ps(&format!(
-        "(Get-FileHash -Algorithm SHA256 -LiteralPath {}).Hash",
-        q(&h.cloud_path("large.bin"))
-    ));
+    let want = sha256(&h.cloud_path("large.bin"));
     assert_eq!(hash, want, "the content");
     // Windows was told at every step: 96 steps of 1 MiB.
     let reports = h.prov.progress_reports() - before;
