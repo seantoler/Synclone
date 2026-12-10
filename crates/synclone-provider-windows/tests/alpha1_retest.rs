@@ -293,6 +293,11 @@ async fn a_conflict_on_a_drime_like_drive_ends_in_sync() {
         h.item("Test file for Synclone.txt").map(|i| i.local_state) == Some(LocalState::Downloaded)
     })
     .await;
+    // The two edits must both fall after the last look at the file: a look
+    // still waiting from the download that ran between them found the cloud
+    // changed and this copy not, and rightly downloaded the cloud's version
+    // first, so there was no conflict to see (CI on #29, 10 Dec).
+    wait_for("no step waiting", 15, || h.eng.db.ops(None).unwrap().is_empty()).await;
     h.put_cloud("Test file for Synclone.txt", b"cloud v2, edited on the website");
     ps(&format!("[IO.File]::WriteAllText({}, 'edited here')", q(&file)));
     let mut reader = std::process::Command::new("powershell.exe")

@@ -795,6 +795,8 @@ Build #56 (91c3f6a) in a Hyper-V machine, the kit's first run against real cloud
 
 **The kit was told to slow down and did not say so.** In the same round Drime answered one of the kit's own listings with "429 Too Many Requests"; check 5 on Drime failed on that answer, and the summary said no service had asked for a slower pace, since it counted only Synclone's requests. The kit now counts such answers to its own requests, asks again after 15, 30 and 60 s, and the summary names them.
 
+**A layer 3 test that failed in CI on #29's last commit, and once on 5 Dec:** `a_conflict_on_a_drime_like_drive_ends_in_sync` changes the file in the cloud and then here, and waits for a conflict. A look at the file left waiting from its first download ran between the two edits, found the cloud changed and this copy not, and downloaded the cloud's version; the edit here was then an ordinary edit and went up, which is right, and the test waited for a conflict that had no cause. The test now waits until no step is waiting before it makes the two edits; what it checks is unchanged.
+
 **Found on the way, not fixed:** a file moved between two drives' folders with the rename call Rust's standard library uses (a POSIX-style rename) is reported by Windows as a delete in the first drive: the cloud keeps the file and it shows in Synclone's Trash. Explorer and .NET's `File.Move` are reported as moves and behave as a copy. Not looked into further.
 
 ## D-057 Builds use at most 8 jobs; the test machine runs only for a round
