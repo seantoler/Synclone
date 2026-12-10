@@ -803,6 +803,7 @@ try {
     if (-not $mine.Count) { throw "no test drive found (drives: $((@($all | ForEach-Object { "$($_.name) [$($_.cloud_folder)]" })) -join ', '))" }
     $s = Ask 'status' @{}
     Say "Desktop checks, $($s.app) $($s.version) commit $($s.commit), on: $((@($mine | ForEach-Object { $_.name })) -join ', ')"
+    $callsBefore = $null; try { $callsBefore = Ask 'cloud.calls' @{} } catch { }
 
     # The files, each with the icon its step starts from: the kit makes them.
     $prep = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $kit 'retest.ps1'), '-PrepareManual', '-Drives', ((@($mine | ForEach-Object { $_.name })) -join ','))
@@ -844,6 +845,17 @@ try {
     $s = $null; try { $s = Ask 'status' @{} } catch { }
     [void]$out.Add("Synclone desktop checks, $((Get-Date).ToString('yyyy-MM-dd HH:mm'))")
     if ($s) { [void]$out.Add("Build: $($s.app) $($s.version), commit $($s.commit)") }
+    # Requests to each cloud during these checks (D-055), Synclone's own.
+    $callLines = @()
+    try {
+        $callsNow = Ask 'cloud.calls' @{}
+        foreach ($d in @($mine)) {
+            $n = "$($d.remote)"
+            if (-not $callsNow.$n) { continue }
+            $b = if ($callsBefore -and $callsBefore.$n -and [int64]$callsBefore.$n.calls -le [int64]$callsNow.$n.calls) { $callsBefore.$n } else { @{ calls = 0; told_to_slow_down = 0; refused = 0 } }
+            $callLines += "CALLS  $n ($($d.type)): Synclone $([int64]$callsNow.$n.calls - [int64]$b.calls), told to slow down $([int64]$callsNow.$n.told_to_slow_down - [int64]$b.told_to_slow_down), refused $([int64]$callsNow.$n.refused - [int64]$b.refused)"
+        }
+    } catch { }
     $pass = @($script:Results | Where-Object { $_.Status -eq 'PASS' }).Count
     $fail = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
     $inc = @($script:Results | Where-Object { $_.Status -eq 'INCONCLUSIVE' }).Count
@@ -855,6 +867,7 @@ try {
         if ($r.Reason) { [void]$out.Add("      $(if ($r.Status -eq 'FAIL') { 'WHY: ' } elseif ($r.Status -eq 'INCONCLUSIVE') { 'DID NOT HAPPEN: ' } else { '' })$($r.Reason)") }
         foreach ($c in @($r.Context)) { if ($c) { [void]$out.Add("        $c") } }
     }
+    if ($callLines.Count) { [void]$out.Add(''); [void]$out.Add('Requests to each cloud during these checks:'); foreach ($l in $callLines) { [void]$out.Add($l) } }
     [void]$out.Add('')
     [void]$out.Add("Pictures of the screen at each step are beside this file.")
     [IO.File]::WriteAllLines((Join-Path $script:OutDir 'report.txt'), [string[]]@($out), (New-Object Text.UTF8Encoding $true))

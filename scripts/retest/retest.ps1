@@ -95,7 +95,12 @@ param(
     # and the final status check always run.
     [string[]]$Only,
     # Whole-cloud drives of accounts marked as made for testing.
-    [switch]$WholeCloud
+    [switch]$WholeCloud,
+    # A pause before each check, and the least time between two of the
+    # kit's own questions to one cloud: a round should not look like an
+    # attack to the service (D-055). Not used with -Local.
+    [int]$PauseBetweenChecksSec = 3,
+    [int]$CloudQuestionEveryMs = 2000
 )
 
 $ErrorActionPreference = 'Stop'
@@ -127,7 +132,7 @@ $script:LocalService = $null
 $script:AllowedMethods = @(
     'status', 'drive.list', 'settings.get', 'activity', 'ops', 'attention', 'trash.list', 'conflicts.list',
     'sync', 'drive.pause', 'drive.resume', 'drive.remove', 'drive.connect', 'trash.restore', 'trash.empty',
-    'conflicts.resolve'
+    'conflicts.resolve', 'cloud.calls'
 )
 
 function Say([string]$text) {
@@ -321,7 +326,45 @@ function Protect-Text([string]$Text) {
 
 function Invoke-Rclone([string[]]$Arguments, [int]$TimeoutSec = 300) {
     $all = @($script:RcloneConfigArgs) + $Arguments + @('--retries', '2', '--low-level-retries', '3', '--contimeout', '20s')
+    # The cloud sign-ins this command names ("name:" or "name:folder"):
+    # counted for the report, and spaced, so that a wait which asks the
+    # cloud again and again does not ask it twice a second.
+    $names = @($Arguments | ForEach-Object { if ("$_" -match '^([A-Za-z0-9][A-Za-z0-9 _\-]+):') { $Matches[1] } } | Select-Object -Unique)
+    if (-not $script:KitCalls) { $script:KitCalls = @{}; $script:KitLast = @{} }
+    foreach ($n in $names) {
+        if (-not $script:LocalMode -and $script:KitLast[$n]) {
+            $wait = $CloudQuestionEveryMs - ((Get-Date) - $script:KitLast[$n]).TotalMilliseconds
+            if ($wait -gt 0) { Start-Sleep -Milliseconds ([int]$wait) }
+        }
+    }
+    foreach ($n in $names) { $script:KitCalls[$n] = 1 + [int]$script:KitCalls[$n]; $script:KitLast[$n] = Get-Date }
     return (Start-Tool $script:RcloneExe $all $TimeoutSec)
+}
+
+# Requests to each cloud sign-in: Synclone's own (asked of the service,
+# which counts them since it started) and the kit's rclone commands.
+function Get-ServiceCalls {
+    try { return (Invoke-Rpc 'cloud.calls' @{} 30) } catch { return $null }
+}
+
+function Get-CallLines {
+    $out = @()
+    $now = Get-ServiceCalls
+    $names = @($script:AllDrives | ForEach-Object { $_.Remote } | Select-Object -Unique)
+    foreach ($n in $names) {
+        $kit = [int]$script:KitCalls[$n]
+        $kind = "$((@($script:AllDrives | Where-Object { $_.Remote -eq $n }) | Select-Object -First 1).Type)"
+        if ($now -and $now.$n) {
+            $b = if ($script:CallsBefore -and $script:CallsBefore.$n) { $script:CallsBefore.$n } else { @{ calls = 0; told_to_slow_down = 0; refused = 0 } }
+            # The service started again during the run: its count began anew.
+            $again = [int64]$now.$n.calls -lt [int64]$b.calls
+            if ($again) { $b = @{ calls = 0; told_to_slow_down = 0; refused = 0 } }
+            $out += "CALLS  $n ($kind): Synclone $([int64]$now.$n.calls - [int64]$b.calls), the kit $kit, told to slow down $([int64]$now.$n.told_to_slow_down - [int64]$b.told_to_slow_down), refused $([int64]$now.$n.refused - [int64]$b.refused)$(if ($again) { ' (the service started again during the run; counted from then)' })"
+        } else {
+            $out += "CALLS  $n ($kind): Synclone not counted (a build before the count), the kit $kit"
+        }
+    }
+    return $out
 }
 
 function Get-LastLine([string]$Text) {
@@ -630,6 +673,7 @@ function Invoke-Check {
         [string]$OnlyType, [string]$SkipLocal, [object[]]$On
     )
     if (-not (Test-Wanted $Id)) { return }
+    if (-not $script:LocalMode -and $PauseBetweenChecksSec -gt 0) { Start-Sleep -Seconds $PauseBetweenChecksSec }
     if (-not $Variants) { $Variants = @(@{ Key = ''; Name = $Title }) }
     $units = New-Object System.Collections.ArrayList
     $drives = if ($On) { $On } else { $script:AllDrives }
@@ -1834,6 +1878,11 @@ function Write-Report {
         if ($r.Reason) { [void]$out.Add("      $(if ($r.Status -eq 'FAIL') { 'WHY: ' } elseif ($r.Status -eq 'INCONCLUSIVE') { 'DID NOT HAPPEN: ' } else { '' })$($r.Reason)") }
         foreach ($c in @($r.Context)) { if ($c) { [void]$out.Add("        $c") } }
     }
+    if (-not $PrepareManual -and -not $RemoveManual -and $script:AllDrives) {
+        [void]$out.Add('')
+        [void]$out.Add('Requests to each cloud during this run (one request to rclone may be several to the service):')
+        foreach ($l in @(Get-CallLines)) { [void]$out.Add($l) }
+    }
     if ($script:Notes.Count) {
         [void]$out.Add('')
         [void]$out.Add('Notes:')
@@ -1875,6 +1924,7 @@ try {
     foreach ($l in $script:BuildLines) { Say $l }
     Say "Run folder: $($script:RunName) in each drive. Report: $($script:OutDir)"
     Invoke-Preflight
+    $script:CallsBefore = Get-ServiceCalls
     Start-Check6
     Invoke-Check1
     Invoke-Check2

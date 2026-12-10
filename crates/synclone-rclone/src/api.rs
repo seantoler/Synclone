@@ -26,6 +26,12 @@ pub const REMOTE_WRITE_CALLS: &[&str] = &[
 
 #[async_trait]
 pub trait RcloneApi: Send + Sync {
+    /// Requests made so far, by cloud sign-in (see [`CallCount`]). Only
+    /// the real client counts.
+    fn calls_by_remote(&self) -> std::collections::BTreeMap<String, CallCount> {
+        Default::default()
+    }
+
     // ---- core ----
     async fn version(&self) -> Result<VersionInfo>;
     /// Set the bandwidth limit, e.g. `"off"`, `"10M"`, `"1M:2M"`.

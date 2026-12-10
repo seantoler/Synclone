@@ -1103,6 +1103,9 @@ impl Daemon {
                 e.db.resolve_conflict(id)?;
                 json!({"resolved": id})
             }
+            // Requests to each cloud sign-in since the service started,
+            // for the test kit's account of a round (D-055).
+            "cloud.calls" => serde_json::to_value(e.api.calls_by_remote())?,
             "activity" => {
                 let n = p.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
                 // Each line names its cloud drive: two drives can both have

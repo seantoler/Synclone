@@ -36,6 +36,8 @@ pub struct RcClient {
     outside: reqwest::Client,
     endpoint: Endpoint,
     group_seq: AtomicU64,
+    /// Requests by cloud sign-in; see [`CallCount`].
+    counts: std::sync::Mutex<std::collections::BTreeMap<String, CallCount>>,
     /// Upper bound on how long one synchronous rc request may take.
     pub request_timeout: Duration,
 }
@@ -58,6 +60,7 @@ impl RcClient {
             outside,
             endpoint,
             group_seq: AtomicU64::new(0),
+            counts: Default::default(),
             request_timeout: Duration::from_secs(120),
         }
     }
@@ -66,8 +69,59 @@ impl RcClient {
         &self.endpoint
     }
 
+    /// The cloud sign-ins a request names ("fs", "srcFs", "dstFs":
+    /// `name:` or `name:path`; a local folder is not one).
+    fn remotes_of(params: &Value) -> Vec<String> {
+        let mut out = Vec::new();
+        for key in ["fs", "srcFs", "dstFs"] {
+            if let Some(v) = params.get(key).and_then(Value::as_str) {
+                if let Some((name, _)) = v.split_once(':') {
+                    // "C:\..." is a disk, not a sign-in.
+                    if name.len() > 1 && !name.contains(['/', '\\']) && !out.iter().any(|o| o == name) {
+                        out.push(name.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn count(&self, remotes: &[String], f: impl Fn(&mut CallCount)) {
+        let mut g = self.counts.lock().unwrap();
+        for r in remotes {
+            f(g.entry(r.clone()).or_default());
+        }
+    }
+
+    fn count_answer(&self, remotes: &[String], e: &RcloneError) {
+        match e.kind {
+            ErrorKind::RateLimited => self.count(remotes, |c| c.told_to_slow_down += 1),
+            ErrorKind::Refused => self.count(remotes, |c| c.refused += 1),
+            _ => {}
+        }
+    }
+
+    /// Requests so far, by cloud sign-in.
+    pub fn counts(&self) -> std::collections::BTreeMap<String, CallCount> {
+        self.counts.lock().unwrap().clone()
+    }
+
     /// One synchronous rc call.
     pub async fn call(&self, path: &str, params: Value) -> Result<Value> {
+        let remotes = if path.starts_with("job/") || path.starts_with("core/") {
+            Vec::new()
+        } else {
+            Self::remotes_of(&params)
+        };
+        self.count(&remotes, |c| c.calls += 1);
+        let r = self.call_uncounted(path, params).await;
+        if let Err(e) = &r {
+            self.count_answer(&remotes, e);
+        }
+        r
+    }
+
+    async fn call_uncounted(&self, path: &str, params: Value) -> Result<Value> {
         let url = format!("{}/{}", self.endpoint.url.trim_end_matches('/'), path);
         let resp = self
             .http
@@ -99,6 +153,7 @@ impl RcClient {
     /// Start `path` as an async job and wait for it to finish.
     pub async fn call_async(&self, path: &str, mut params: Value) -> Result<Value> {
         let group = format!("synclone/{}", self.group_seq.fetch_add(1, Ordering::Relaxed));
+        let remotes = Self::remotes_of(&params);
         if let Value::Object(m) = &mut params {
             m.insert("_async".into(), Value::Bool(true));
             m.insert("_group".into(), Value::String(group));
@@ -118,6 +173,7 @@ impl RcClient {
                 // job/status carries no HTTP status; classify by message.
                 let mut err = RcloneError::from_response(path, 500, &st.error);
                 err.status = None;
+                self.count_answer(&remotes, &err);
                 return Err(err);
             }
             tokio::time::sleep(delay).await;
@@ -243,6 +299,10 @@ fn decode<T: serde::de::DeserializeOwned>(path: &str, v: Value) -> Result<T> {
 
 #[async_trait]
 impl RcloneApi for RcClient {
+    fn calls_by_remote(&self) -> std::collections::BTreeMap<String, CallCount> {
+        self.counts()
+    }
+
     async fn version(&self) -> Result<VersionInfo> {
         decode("core/version", self.call("core/version", json!({})).await?)
     }

@@ -329,6 +329,7 @@ try {
 
 # The summary: one screen.
 $sum = New-Object System.Collections.ArrayList
+$script:Counted = $false; $script:Throttled = @()
 [void]$sum.Add('')
 [void]$sum.Add("SUMMARY  run $stamp, machine '$VmName'$(if ($Snapshot) { ", snapshot '$Snapshot'" })")
 $anyFail = $failedRun
@@ -351,6 +352,23 @@ foreach ($rep in $reports) {
             if ($x.Reason) { [void]$sum.Add("           $(if ($x.Reason.Length -gt 230) { $x.Reason.Substring(0, 230) + '...' } else { $x.Reason })") }
         }
         foreach ($x in @($g.Group | Where-Object { $_.Status -eq 'INCONCLUSIVE' })) { [void]$sum.Add("      inconclusive: $("$($x.Id) $($x.Title)".Trim())") }
+    }
+    # Requests to each cloud during that part of the round (D-055).
+    foreach ($l in @([IO.File]::ReadAllLines($rep.FullName) | Where-Object { $_ -match '^CALLS  ' })) {
+        [void]$sum.Add("  $($l -replace '^CALLS  ', 'requests to ')")
+        if ($l -match 'told to slow down (\d+), refused (\d+)') {
+            $script:Counted = $true
+            if ([int]$Matches[1] -gt 0 -or [int]$Matches[2] -gt 0) { $script:Throttled += @("$($l -replace '^CALLS  ', '') [$($rep.Directory.Name)]") }
+        }
+    }
+}
+if ($script:Counted) {
+    [void]$sum.Add('')
+    if ($script:Throttled.Count) {
+        [void]$sum.Add('A SERVICE ASKED FOR A SLOWER PACE OR REFUSED during this round:')
+        foreach ($t in $script:Throttled) { [void]$sum.Add("  $t") }
+    } else {
+        [void]$sum.Add('No service asked for a slower pace or refused during this round (as far as Synclone was told: a pause rclone took by itself inside one request is not counted).')
     }
 }
 if (-not $reports.Count) { [void]$sum.Add('  No report came back.') }
