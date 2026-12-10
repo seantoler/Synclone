@@ -305,6 +305,13 @@ impl Engine {
                 ms: 5_000,
                 why: "paused".into(),
             }),
+            // The service refuses the account as a whole for now (D-055):
+            // wait, without counting a try and without a line per step.
+            // The drive says so once; the step runs when it answers again.
+            Err(e) if super::cloud::is_refused_for_now(&e) => Ok(Outcome::Defer {
+                ms: self.refused_wait_ms(op.drive_id).unwrap_or(0).max(5_000),
+                why: format!("the service refuses for now: {e:#}"),
+            }),
             other => other,
         };
         match outcome {

@@ -72,6 +72,9 @@ struct Inner {
     unlistable: HashSet<(String, String)>,
     /// Every cloud call fails as a network error (no network).
     offline: bool,
+    /// What every call about files is answered with while the service
+    /// refuses the account; see [`MockRclone::set_refusing`].
+    refusing: Option<String>,
     /// Whether the service answers [`RcloneApi::content_tag`].
     content_tags: bool,
     /// Content tags handed out, by ID: the tag and the digest of the
@@ -560,6 +563,18 @@ impl MockRclone {
         });
     }
 
+    /// Make the next `times` calls to `method` fail with what rclone
+    /// passed on from a service, word for word: HTTP `status` from rc and
+    /// `message`, sorted into a kind the way a real answer is
+    /// ([`RcloneError::from_response`]).
+    pub fn answer_next(&self, method: &str, status: u16, message: &str, times: usize) {
+        let mut g = self.inner.lock().unwrap();
+        let q = g.faults.entry(method.to_string()).or_default();
+        for _ in 0..times {
+            q.push_back(RcloneError::from_response(method, status, message));
+        }
+    }
+
     /// Make every stat and transfer take `ms`, so concurrent operations
     /// really interleave (as they do against a real cloud).
     pub fn set_latency(&self, ms: u64) {
@@ -569,6 +584,14 @@ impl MockRclone {
     /// No network: every cloud call fails until this is set back.
     pub fn set_offline(&self, on: bool) {
         self.inner.lock().unwrap().offline = on;
+    }
+
+    /// The service refuses the account: until `None` is set, every call
+    /// about files is answered with `message` (rc's status 500), as
+    /// Microsoft did for some hours on 10 Dec with
+    /// "failed to get root: accessDenied: Access denied".
+    pub fn set_refusing(&self, message: Option<&str>) {
+        self.inner.lock().unwrap().refusing = message.map(str::to_string);
     }
 
     /// Listing folder `path` of `fs` always fails, as OneDrive's locked
@@ -656,6 +679,11 @@ impl MockRclone {
                 status: None,
                 message: "dial tcp: lookup api: no such host (offline)".into(),
             });
+        }
+        if let Some(message) = &g.refusing {
+            if method.starts_with("operations/") && method != "operations/fsinfo" || method == "sync/move" {
+                return Err(RcloneError::from_response(method, 500, message));
+            }
         }
         if let Some(q) = g.faults.get_mut(method) {
             if let Some(e) = q.pop_front() {

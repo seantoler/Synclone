@@ -323,7 +323,20 @@ function Open-Submenu($e) {
 }
 
 # Error boxes Explorer put up (the zip folder's "0x8007018B" box, for one).
+# A box counts as an error only when it is there at two looks, two seconds
+# apart, both times without a progress bar and without a title ending in
+# "...". Windows' own "Compressing..." box has, for a moment while it
+# opens, neither its title nor its bar: looked at once, it was taken for
+# an error (D3 on OneDrive, 10 Dec; the picture shows the box at work).
 function Get-ErrorBoxes {
+    $first = @(Get-ErrorBoxesOnce)
+    if (-not $first.Count) { return @() }
+    Start-Sleep -Seconds 2
+    $again = @(Get-ErrorBoxesOnce)
+    return @($again | Where-Object { $h = $_.Handle; @($first | Where-Object { $_.Handle -eq $h }).Count -gt 0 })
+}
+
+function Get-ErrorBoxesOnce {
     $root = [System.Windows.Automation.AutomationElement]::RootElement
     $out = @()
     foreach ($top in @($root.FindAll([System.Windows.Automation.TreeScope]::Children, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, '#32770'))))) {
@@ -519,6 +532,10 @@ function Invoke-DriveChecks($D) {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         if ($made -lt 2) { foreach ($n in @('nul.txt', 'aux.txt')) { [void](Invoke-Cloud @('deletefile', "$base/$n")) } }
         if ($made -lt 2) { throw "SKIP: this cloud does not take files named nul.txt and aux.txt, so the kit has nothing here that needs attention" }
+        # Whatever happens next, the two files go again: left behind, they
+        # are two items needing attention in every later check (Drime's D6
+        # failed for Google Drive's leftovers, 10 Dec).
+        try {
         [void](Ask 'sync' @{ drive_id = $D.id } 300)
         $items = $null
         try { $items = Wait-For { $a = @((Ask 'attention' @{}).items); if ($a.Count -ge 2) { , $a } } 120 'two items in What needs attention' } catch { }
@@ -549,13 +566,31 @@ while ((Get-Date) -lt $until -and -not $close) {
 }
 $r = @{ window = [bool]$win; close = [bool]$close }
 if ($close) {
+    # What the window says at the moment it is found, and again later:
+    # an empty list at first that fills is the page still asking; an
+    # empty list that stays while the service lists items is a fault.
+    $r.texts_at_first = @($win.FindAll($T::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $C::Text))) | ForEach-Object { "$($_.Current.Name)" })
+    # In front of whatever else is open, so the picture taken next shows it.
+    Add-Type -Namespace SyncloneLook -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);'
+    [SyncloneLook.Win]::keybd_event(0xE8, 0, 0, [UIntPtr]::Zero); [SyncloneLook.Win]::keybd_event(0xE8, 0, 2, [UIntPtr]::Zero)
+    [void][SyncloneLook.Win]::SetForegroundWindow([IntPtr]$win.Current.NativeWindowHandle)
     Start-Sleep -Seconds 7   # the page asks the service every five seconds
     $w = $win.Current.BoundingRectangle; $b = $close.Current.BoundingRectangle
     $r.win = @([int]$w.Left, [int]$w.Top, [int]$w.Right, [int]$w.Bottom)
     $r.button = @([int]$b.Left, [int]$b.Top, [int]$b.Right, [int]$b.Bottom)
     $r.offscreen = [bool]$close.Current.IsOffscreen
     $r.handle = [int]$win.Current.NativeWindowHandle
-    $r.texts = @($win.FindAll($T::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $C::Text))) | ForEach-Object { "$($_.Current.Name)" })
+    # The page puts its list in anew every five seconds: texts found just
+    # before that are no longer part of the page when their words are
+    # asked for, and answer with nothing (10 Dec, Google Drive: a heading
+    # and four empty texts, two items of two texts each). Read again
+    # until no text is empty.
+    foreach ($try in 1..6) {
+        $r.texts = @($win.FindAll($T::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $C::Text))) | ForEach-Object { "$($_.Current.Name)" })
+        $r.reads = $try
+        if (@($r.texts | Where-Object { -not $_ }).Count -eq 0) { break }
+        Start-Sleep -Milliseconds 700
+    }
 }
 [IO.File]::WriteAllText($Out, ($r | ConvertTo-Json -Compress -Depth 4))
 '@)
@@ -573,12 +608,15 @@ if ($close) {
         $w = @($seen.win); $b = @($seen.button)
         Assert (-not $seen.offscreen -and ($b[3] - $b[1]) -gt 0 -and $b[1] -ge $w[1] -and $b[3] -le $w[3] -and $b[0] -ge $w[0] -and $b[2] -le $w[2]) "the Close button is not inside the window (button $($b -join ','); window $($w -join ','))"
         $shown = @($seen.texts)
-        Assert (@($shown | Where-Object { $_ -like '*nul.txt*' -or $_ -like '*aux.txt*' }).Count -ge 2) "the window does not name both files (it shows: $(($shown | Select-Object -First 8) -join ' | '))"
-        [void][SyncloneDesk.Win]::PostMessage([IntPtr][int]$seen.handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-        Start-Sleep -Seconds 1
-        # Away again, so the drive ends with nothing needing attention.
-        foreach ($n in @('nul.txt', 'aux.txt')) { [void](Invoke-Cloud @('deletefile', "$base/$n")) }
-        [void](Ask 'sync' @{ drive_id = $D.id } 300)
+        $listed = @((Ask 'attention' @{}).items).Count
+        Assert (@($shown | Where-Object { $_ -like '*nul.txt*' -or $_ -like '*aux.txt*' }).Count -ge 2) "the window does not name both files while the service lists $listed item(s). At first sight it showed: $((@($seen.texts_at_first) | Select-Object -First 8) -join ' | '); seven seconds later: $(($shown | Select-Object -First 8) -join ' | ')"
+        } finally {
+            foreach ($w in @(Get-Process Synclone -ErrorAction SilentlyContinue | Where-Object { "$($_.MainWindowTitle)" -like 'What needs attention*' })) { try { [void]$w.CloseMainWindow() } catch { } }
+            Start-Sleep -Seconds 1
+            # Away again, so the drive ends with nothing needing attention.
+            foreach ($n in @('nul.txt', 'aux.txt')) { [void](Invoke-Cloud @('deletefile', "$base/$n")) }
+            try { [void](Ask 'sync' @{ drive_id = $D.id } 300) } catch { }
+        }
         [void](Wait-For { @((Ask 'attention' @{}).items).Count -eq 0 } 120 'What needs attention to be empty again')
     }
 }
@@ -765,14 +803,27 @@ try {
     if (-not $mine.Count) { throw "no test drive found (drives: $((@($all | ForEach-Object { "$($_.name) [$($_.cloud_folder)]" })) -join ', '))" }
     $s = Ask 'status' @{}
     Say "Desktop checks, $($s.app) $($s.version) commit $($s.commit), on: $((@($mine | ForEach-Object { $_.name })) -join ', ')"
+    $callsBefore = $null; try { $callsBefore = Ask 'cloud.calls' @{} } catch { }
 
     # The files, each with the icon its step starts from: the kit makes them.
     $prep = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $kit 'retest.ps1'), '-PrepareManual', '-Drives', ((@($mine | ForEach-Object { $_.name })) -join ','))
     if ($WholeCloud) { $prep += '-WholeCloud' }
-    & powershell.exe @prep | ForEach-Object { Write-Host "    $_" }
-    if ($LASTEXITCODE -ne 0) { throw 'retest.ps1 -PrepareManual could not make the files these checks start from' }
+    $prepLines = @(& powershell.exe @prep | ForEach-Object { Write-Host "    $_"; "$_" })
+    if ($LASTEXITCODE -ne 0) {
+        # A drive whose files could not be made fails by itself; the
+        # checks go on with the others (10 Dec: OneDrive not ready stopped
+        # Google Drive's and Drime's checks too).
+        $ready = @()
+        foreach ($d in $mine) {
+            $why = @($prepLines | Where-Object { $_ -match ('^\s*(\[[0-9:]+\]\s*)?' + [regex]::Escape("$($d.name)") + ': (NOT ready|not prepared): (.*)$') } | ForEach-Object { $Matches[3] }) | Select-Object -First 1
+            if ($why) { Add-Result '-' "$($d.name)" 'FAIL' 0 'The files this drive''s checks start from could not be made, so its checks did not run' "$why" }
+            else { $ready += $d }
+        }
+        if ($ready.Count -eq $mine.Count) { throw 'retest.ps1 -PrepareManual could not make the files these checks start from' }
+        $checked = $ready
+    } else { $checked = $mine }
 
-    foreach ($d in $mine) { Invoke-DriveChecks $d; if ("$($d.type)" -eq 'drime') { Invoke-DrimeChecks $d } }
+    foreach ($d in $checked) { Invoke-DriveChecks $d; if ("$($d.type)" -eq 'drime') { Invoke-DrimeChecks $d } }
     Invoke-MachineChecks
 } catch {
     Add-Result '' '' 'FAIL' 0 'The desktop checks could not run' "$($_.Exception.Message)"
@@ -794,6 +845,17 @@ try {
     $s = $null; try { $s = Ask 'status' @{} } catch { }
     [void]$out.Add("Synclone desktop checks, $((Get-Date).ToString('yyyy-MM-dd HH:mm'))")
     if ($s) { [void]$out.Add("Build: $($s.app) $($s.version), commit $($s.commit)") }
+    # Requests to each cloud during these checks (D-055), Synclone's own.
+    $callLines = @()
+    try {
+        $callsNow = Ask 'cloud.calls' @{}
+        foreach ($d in @($mine)) {
+            $n = "$($d.remote)"
+            if (-not $callsNow.$n) { continue }
+            $b = if ($callsBefore -and $callsBefore.$n -and [int64]$callsBefore.$n.calls -le [int64]$callsNow.$n.calls) { $callsBefore.$n } else { @{ calls = 0; told_to_slow_down = 0; refused = 0 } }
+            $callLines += "CALLS  $n ($($d.type)): Synclone $([int64]$callsNow.$n.calls - [int64]$b.calls), told to slow down $([int64]$callsNow.$n.told_to_slow_down - [int64]$b.told_to_slow_down), refused $([int64]$callsNow.$n.refused - [int64]$b.refused)"
+        }
+    } catch { }
     $pass = @($script:Results | Where-Object { $_.Status -eq 'PASS' }).Count
     $fail = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
     $inc = @($script:Results | Where-Object { $_.Status -eq 'INCONCLUSIVE' }).Count
@@ -805,6 +867,7 @@ try {
         if ($r.Reason) { [void]$out.Add("      $(if ($r.Status -eq 'FAIL') { 'WHY: ' } elseif ($r.Status -eq 'INCONCLUSIVE') { 'DID NOT HAPPEN: ' } else { '' })$($r.Reason)") }
         foreach ($c in @($r.Context)) { if ($c) { [void]$out.Add("        $c") } }
     }
+    if ($callLines.Count) { [void]$out.Add(''); [void]$out.Add('Requests to each cloud during these checks:'); foreach ($l in $callLines) { [void]$out.Add($l) } }
     [void]$out.Add('')
     [void]$out.Add("Pictures of the screen at each step are beside this file.")
     [IO.File]::WriteAllLines((Join-Path $script:OutDir 'report.txt'), [string[]]@($out), (New-Object Text.UTF8Encoding $true))

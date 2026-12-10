@@ -18,10 +18,46 @@ use super::Engine;
 use crate::scope;
 use crate::types::{Drive, RelPath};
 
+/// The waits before making a folder is asked again; see [`Cloud::mkdir`].
+const MKDIR_WAITS_MS: [u64; 2] = [500, 1500];
+
 pub struct Cloud<'a> {
     api: &'a dyn RcloneApi,
     db: &'a crate::db::Db,
     d: &'a Drive,
+    eng: &'a Engine,
+}
+
+/// A service refusing a drive's account as a whole (D-055): since when,
+/// when it is asked next, and what it last said.
+#[derive(Debug, Clone)]
+pub struct Refusal {
+    pub since: i64,
+    pub next_ask: i64,
+    pub last: synclone_rclone::RcloneError,
+}
+
+/// How often a service that refuses is asked again: every minute for the
+/// first ten, then every five. One question, not one per waiting step.
+fn ask_again_after_ms(refused_for_ms: i64) -> i64 {
+    if refused_for_ms < 10 * 60_000 {
+        60_000
+    } else {
+        5 * 60_000
+    }
+}
+
+/// Whether `e` is (or wraps) the answer of a service that refuses the
+/// account as a whole for now.
+pub fn is_refused_for_now(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<synclone_rclone::RcloneError>()
+            .map(|r| r.is_refused())
+            .unwrap_or(false)
+            || c.downcast_ref::<CloudError>()
+                .map(|ce| matches!(ce, CloudError::Rclone(r) if r.is_refused()))
+                .unwrap_or(false)
+    })
 }
 
 /// The refusal for a paused drive (see the module notes). The op runner
@@ -54,11 +90,125 @@ impl Engine {
             api: self.api.as_ref(),
             db: self.db.as_ref(),
             d,
+            eng: self,
         }
+    }
+
+    /// While the drive's service refuses the account as a whole: plain
+    /// words about it, for the tray and the drive's details. `None` when
+    /// the service answers. (D-055)
+    pub fn waiting_for_service(&self, id: crate::types::DriveId) -> Option<String> {
+        if !self.refused.lock().unwrap().contains_key(&id) {
+            return None;
+        }
+        let d = self.drive(id).ok()?;
+        let service = super::drives::service_name(&d.provider_type);
+        Some(format!(
+            "{service} is not letting Synclone in right now. Nothing is wrong with your files: nothing has been changed or removed, \
+             and what you change here is kept. Synclone asks again every few minutes and carries on by itself when {service} lets it in. \
+             If this lasts longer than a day, open {service} in your browser and sign in there once."
+        ))
+    }
+
+    /// How long until the drive's service is asked again, while it refuses.
+    pub(crate) fn refused_wait_ms(&self, id: crate::types::DriveId) -> Option<i64> {
+        let now = self.now();
+        self.refused.lock().unwrap().get(&id).map(|r| (r.next_ask - now).max(0))
     }
 }
 
 impl Cloud<'_> {
+    /// Before a call: while the service refuses the account, only one
+    /// call every so often goes through to ask again; the others get the
+    /// service's last answer without asking it. A service that refuses is
+    /// not asked once per waiting step.
+    fn gate(&self) -> Result<(), CloudError> {
+        let now = self.eng.now();
+        let mut g = self.eng.refused.lock().unwrap();
+        if let Some(r) = g.get_mut(&self.d.id) {
+            if now < r.next_ask {
+                return Err(CloudError::Rclone(r.last.clone()));
+            }
+            r.next_ask = now + ask_again_after_ms(now - r.since);
+        }
+        Ok(())
+    }
+
+    /// After a call: note that the service refuses, or that it answers
+    /// again. Said once each way, in the log and in Recent activity.
+    fn seen<T>(&self, r: std::result::Result<T, synclone_rclone::RcloneError>) -> Result<T, CloudError> {
+        let now = self.eng.now();
+        let service = super::drives::service_name(&self.d.provider_type);
+        match &r {
+            Err(e) if e.is_refused() => {
+                let mut g = self.eng.refused.lock().unwrap();
+                match g.get_mut(&self.d.id) {
+                    Some(have) => have.last = e.clone(),
+                    None => {
+                        g.insert(
+                            self.d.id,
+                            Refusal {
+                                since: now,
+                                next_ask: now + ask_again_after_ms(0),
+                                last: e.clone(),
+                            },
+                        );
+                        drop(g);
+                        tracing::warn!(
+                            "{}: {service} refuses the account for now; waiting and asking again: {e}",
+                            self.d.display_name
+                        );
+                        self.db.log_activity_with(
+                            Some(self.d.id),
+                            None,
+                            "drive",
+                            &format!(
+                                "{}: {service} is not letting Synclone in right now. Nothing is lost; syncing carries on by itself when it does.",
+                                self.d.display_name
+                            ),
+                            Some(&e.to_string()),
+                            false,
+                        );
+                    }
+                }
+            }
+            // Any answer about the files themselves, "not there" included,
+            // is the service talking again.
+            Ok(_)
+            | Err(synclone_rclone::RcloneError {
+                kind: synclone_rclone::ErrorKind::NotFound,
+                ..
+            }) => {
+                let was = self.eng.refused.lock().unwrap().remove(&self.d.id);
+                if let Some(was) = was {
+                    tracing::info!(
+                        "{}: {service} answers again after {} min; syncing again",
+                        self.d.display_name,
+                        (now - was.since) / 60_000
+                    );
+                    self.db.log_activity(
+                        Some(self.d.id),
+                        None,
+                        "drive",
+                        &format!(
+                            "{}: {service} is letting Synclone in again; syncing again",
+                            self.d.display_name
+                        ),
+                        false,
+                    );
+                    // What waited runs now, not at its next turn.
+                    let c = self.db.lock();
+                    let _ = c.execute(
+                        "UPDATE ops SET not_before = 0 WHERE state = 'pending' AND drive_id = ?1",
+                        [self.d.id],
+                    );
+                }
+            }
+            Err(_) => {}
+        }
+        r.map_err(CloudError::from)
+    }
+
     fn path(&self, rel: &RelPath) -> Result<String> {
         let p = self.d.remote_path(rel);
         scope::check(self.d, &p)?;
@@ -82,12 +232,14 @@ impl Cloud<'_> {
 
     pub async fn list(&self, rel: &RelPath, opts: &ListOpts) -> Result<Vec<RemoteEntry>, CloudError> {
         let p = self.path(rel)?;
-        Ok(self.api.list(&self.d.fs(), &p, opts).await?)
+        self.gate()?;
+        self.seen(self.api.list(&self.d.fs(), &p, opts).await)
     }
 
     pub async fn stat(&self, rel: &RelPath, opts: &ListOpts) -> Result<Option<RemoteEntry>, CloudError> {
         let p = self.path(rel)?;
-        Ok(self.api.stat(&self.d.fs(), &p, opts).await?)
+        self.gate()?;
+        self.seen(self.api.stat(&self.d.fs(), &p, opts).await)
     }
 
     /// The service's capabilities. Asked of the remote's root: it names no
@@ -96,24 +248,60 @@ impl Cloud<'_> {
         Ok(self.api.fsinfo(&self.d.fs()).await?)
     }
 
+    /// Make the folder `rel`, with the folders above it.
+    ///
+    /// "Not found" in answer to making something can only be about the
+    /// folder it goes in, and rclone makes that one first: so the service
+    /// does not know yet what it was just given. OneDrive answered so on
+    /// 10 Dec ("itemNotFound: Item not found", a folder inside a folder
+    /// made a moment before; D-055), the answer was read as final like any
+    /// "not found", and the folder stood in "What needs attention" until
+    /// the next look made it. Asked again here after a short wait, twice;
+    /// an answer that still stands is passed on as one to try again later,
+    /// never as final.
     pub async fn mkdir(&self, rel: &RelPath) -> Result<(), CloudError> {
         self.not_paused()?;
         let p = self.path(rel)?;
-        Ok(self.api.mkdir(&self.d.fs(), &p).await?)
+        let mut waits = MKDIR_WAITS_MS.iter();
+        loop {
+            self.gate()?;
+            match self.api.mkdir(&self.d.fs(), &p).await {
+                Ok(()) => return self.seen(Ok(())),
+                Err(e) if e.is_not_found() => match waits.next() {
+                    Some(ms) => {
+                        tracing::info!(
+                            "{}: the cloud does not know the folder {} goes in yet ({e}); asking again in {ms} ms",
+                            self.d.display_name,
+                            rel.as_str()
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
+                        self.not_paused()?;
+                    }
+                    None => {
+                        let mut e = e;
+                        e.kind = synclone_rclone::ErrorKind::Other;
+                        return Err(e.into());
+                    }
+                },
+                Err(e) => return self.seen(Err(e)),
+            }
+        }
     }
 
     /// Upload the local file `dir/name` to `rel`.
     pub async fn upload(&self, dir: &str, name: &str, rel: &RelPath) -> Result<(), CloudError> {
         self.not_paused()?;
         let p = self.path(rel)?;
-        Ok(self.api.copyfile(dir, name, &self.d.fs(), &p).await?)
+        self.gate()?;
+        self.seen(self.api.copyfile(dir, name, &self.d.fs(), &p).await)
     }
 
     /// Download `rel` to the local file `dir/name`.
     pub async fn download(&self, rel: &RelPath, dir: &str, name: &str) -> Result<(), CloudError> {
         self.not_paused()?;
         let p = self.path(rel)?;
-        Ok(self.api.copyfile(&self.d.fs(), &p, dir, name).await?)
+        self.gate()?;
+        self.seen(self.api.copyfile(&self.d.fs(), &p, dir, name).await)
     }
 
     /// Copy `rel` of this drive to `to` of drive `dst`, cloud to cloud
@@ -129,25 +317,29 @@ impl Cloud<'_> {
     pub async fn movefile(&self, from: &RelPath, to: &RelPath) -> Result<(), CloudError> {
         self.not_paused()?;
         let (f, t) = (self.path(from)?, self.path(to)?);
-        Ok(self.api.movefile(&self.d.fs(), &f, &self.d.fs(), &t).await?)
+        self.gate()?;
+        self.seen(self.api.movefile(&self.d.fs(), &f, &self.d.fs(), &t).await)
     }
 
     pub async fn movedir(&self, from: &RelPath, to: &RelPath) -> Result<(), CloudError> {
         self.not_paused()?;
         let (f, t) = (self.path(from)?, self.path(to)?);
-        Ok(self.api.movedir(&self.d.fs(), &f, &t).await?)
+        self.gate()?;
+        self.seen(self.api.movedir(&self.d.fs(), &f, &t).await)
     }
 
     pub async fn deletefile(&self, rel: &RelPath) -> Result<(), CloudError> {
         self.not_paused()?;
         let p = self.path(rel)?;
-        Ok(self.api.deletefile(&self.d.fs(), &p).await?)
+        self.gate()?;
+        self.seen(self.api.deletefile(&self.d.fs(), &p).await)
     }
 
     pub async fn purge(&self, rel: &RelPath) -> Result<(), CloudError> {
         self.not_paused()?;
         let p = self.path(rel)?;
-        Ok(self.api.purge(&self.d.fs(), &p).await?)
+        self.gate()?;
+        self.seen(self.api.purge(&self.d.fs(), &p).await)
     }
 }
 

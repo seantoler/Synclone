@@ -178,7 +178,11 @@ impl Engine {
                     && matches!(&e, super::cloud::CloudError::Rclone(_))
                     && !matches!(
                         e.kind(),
-                        Some(synclone_rclone::ErrorKind::Network | synclone_rclone::ErrorKind::RateLimited)
+                        Some(
+                            synclone_rclone::ErrorKind::Network
+                                | synclone_rclone::ErrorKind::RateLimited
+                                | synclone_rclone::ErrorKind::Refused
+                        )
                     ) =>
             {
                 // A folder that is gone answers like this too on OneDrive

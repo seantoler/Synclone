@@ -680,15 +680,22 @@ impl Daemon {
                     .iter()
                     .filter(|d| d.state == DriveState::Connected && d.attention.is_some())
                     .count();
-                let state = if failed > 0 || conflicts > 0 || unsyncable > 0 || held > 0 {
-                    "Attention needed"
-                } else if all_paused {
-                    "Paused"
-                } else if pending > 0 {
-                    "Syncing"
-                } else {
-                    "Up to date"
-                };
+                // Services that refuse an account as a whole for now
+                // (D-055): said in the headline, and not as something
+                // that needs the user.
+                let mut waiting: Vec<String> = drives
+                    .iter()
+                    .filter(|d| d.state == DriveState::Connected && !d.paused && e.waiting_for_service(d.id).is_some())
+                    .map(|d| synclone_core::engine::drives::service_name(&d.provider_type).to_string())
+                    .collect();
+                waiting.sort_unstable();
+                waiting.dedup();
+                let state = headline_state(
+                    failed > 0 || conflicts > 0 || unsyncable > 0 || held > 0,
+                    all_paused,
+                    &waiting,
+                    pending,
+                );
                 json!({
                     "app": APP_NAME,
                     "version": VERSION,
@@ -704,6 +711,7 @@ impl Daemon {
                     "conflicts": conflicts,
                     "unsyncable": unsyncable,
                     "drives_needing_attention": held,
+                    "waiting_for": waiting,
                     "rclone": format!("{:?}", self.rclone.state()),
                     "sync_root": self.config.sync_root,
                 })
@@ -730,6 +738,9 @@ impl Daemon {
                         "compared_by_text": self.engine.compare_method(&d).describe(),
                         "location": d.location(),
                         "attention": d.attention,
+                        // The service refuses the account for now: plain
+                        // words, or null (D-055).
+                        "waiting": e.waiting_for_service(d.id),
                     }));
                 }
                 Value::Array(out)
@@ -1092,6 +1103,9 @@ impl Daemon {
                 e.db.resolve_conflict(id)?;
                 json!({"resolved": id})
             }
+            // Requests to each cloud sign-in since the service started,
+            // for the test kit's account of a round (D-055).
+            "cloud.calls" => serde_json::to_value(e.api.calls_by_remote())?,
             "activity" => {
                 let n = p.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
                 // Each line names its cloud drive: two drives can both have
@@ -1362,4 +1376,47 @@ pub fn service_form(prov: &synclone_rclone::ProviderInfo) -> Value {
         "token_help_url": token_help,
         "options": options,
     })
+}
+
+/// The one line the tray shows first. Something that needs the user comes
+/// before everything; a service that refuses an account for now (D-055) is
+/// said by name, because "Syncing" would not be true and "Attention
+/// needed" would ask the user for something they cannot do.
+pub fn headline_state<S: AsRef<str>>(attention: bool, all_paused: bool, waiting_for: &[S], pending: usize) -> String {
+    if attention {
+        "Attention needed".into()
+    } else if all_paused {
+        "Paused".into()
+    } else if let [one] = waiting_for {
+        format!("Waiting for {}", one.as_ref())
+    } else if !waiting_for.is_empty() {
+        "Waiting for cloud services".into()
+    } else if pending > 0 {
+        "Syncing".into()
+    } else {
+        "Up to date".into()
+    }
+}
+
+#[cfg(test)]
+mod headline_tests {
+    use super::headline_state;
+
+    #[test]
+    fn a_service_that_refuses_for_now_is_named_and_is_not_attention() {
+        assert_eq!(headline_state(false, false, &["OneDrive"], 4), "Waiting for OneDrive");
+        assert_eq!(headline_state(false, false, &["OneDrive"], 0), "Waiting for OneDrive");
+        assert_eq!(
+            headline_state(false, false, &["Google Drive", "OneDrive"], 0),
+            "Waiting for cloud services"
+        );
+    }
+
+    #[test]
+    fn the_other_headlines_are_as_before() {
+        assert_eq!(headline_state(true, false, &["OneDrive"], 4), "Attention needed");
+        assert_eq!(headline_state::<&str>(false, true, &[], 4), "Paused");
+        assert_eq!(headline_state::<&str>(false, false, &[], 4), "Syncing");
+        assert_eq!(headline_state::<&str>(false, false, &[], 0), "Up to date");
+    }
 }
