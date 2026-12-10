@@ -1,0 +1,7 @@
+# At most 8 compilers and linkers at once (D-057). With one per logical
+# processor (24 on the development PC) a rebuild of the workspace's own
+# crates took 18 GB for compilers and then 8.6 GB for linkers, which with
+# the 8 GB test machine running exhausted the PC's memory. CI runners have
+# fewer processors than this and are not slowed.
+[build]
+jobs = 8

@@ -70,6 +70,9 @@ param(
     [double]$TimeoutScale = 1,
     [string]$SaveSnapshot,
     [string]$VmName = 'Synclone-Test',
+    # Keep the machine running after the round (it is shut down by
+    # default: the owner's rule of 10 Dec, D-057).
+    [switch]$LeaveRunning,
     [string]$CredentialPath = (Join-Path $env:USERPROFILE '.synclone-vm-tester.xml'),
     [string]$OutRoot
 )
@@ -230,6 +233,9 @@ try {
         Say "Restoring the snapshot '$Snapshot'"
         Restore-VMSnapshot -VMName $VmName -Name $Snapshot -Confirm:$false
     } else { Say 'No snapshot named: the machine is used as it is' }
+    # Never a round while something is built or tested on this PC (D-057).
+    $busy = @(Get-Process -Name cargo, rustc, link, clippy-driver -ErrorAction SilentlyContinue)
+    if ($busy.Count) { throw "a build or test run is going on on this PC ($(@($busy | ForEach-Object Name | Select-Object -Unique) -join ', ')); start the round when it has ended" }
     if ((Get-VM -Name $VmName).State -ne 'Running') { Say 'Starting the machine'; Start-VM -Name $VmName }
     $script:Session = New-GuestSession
     $desk = Wait-Desktop $script:Session
@@ -325,6 +331,11 @@ try {
         try { Checkpoint-VM -Name $VmName -SnapshotName $SaveSnapshot; Say "Snapshot taken: '$SaveSnapshot'" } catch { Say "Could not take the snapshot: $($_.Exception.Message)" }
     }
     if ($script:Session) { Remove-PSSession $script:Session -ErrorAction SilentlyContinue }
+    # The machine runs only for a round: its 8 GB are needed for builds
+    # and test runs on this PC (D-057).
+    if (-not $LeaveRunning) {
+        try { Stop-VM -Name $VmName -Force -ErrorAction Stop; Say 'The machine is shut down.' } catch { Say "Could not shut the machine down: $($_.Exception.Message)" }
+    }
 }
 
 # The summary: one screen.
