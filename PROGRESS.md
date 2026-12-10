@@ -26,7 +26,7 @@ The machine can be reached since the owner signed in again (HUMAN_TODO 7, done).
 - [x] The manual page's steps as `desktop-checks.ps1`: D1 Home, D2/D3 Send to, D4 Compress to, D5 icons, D6 What needs attention, D7 Windows Security's history, D8 navigation pane, D9a/D9b Drime's website editor (Edge in the machine, mouse and keys). `docs/RETEST_MANUAL.md` is down to how the windows read and the installer part.
 - [x] The three tests PR #24 left out: two engine tests and two layer 3 tests. **One failed on main and found a fault, fixed:** a folder deleted in the cloud that held entries never downloaded was made again in the cloud, empty, with every folder inside it (D-053; shipped in Part 1's pull request at the owner's word).
 - [x] How to refresh the snapshots: `scripts/retest/README.md`.
-- [ ] **Blocked on the owner (HUMAN_TODO 12):** Microsoft withdrew the throwaway account's sign-in during the round. The full round on all three clouds, and a snapshot with a working OneDrive, wait for that.
+- [ ] **Blocked, and not by a sign-in any more (HUMAN_TODO 12, last part):** the owner signed in again on 10 Dec; the website works, but Microsoft answers every call a program makes for this account's files with `403 accessDenied`, for the old sign-in and for a new one. The full round on all three clouds, and a snapshot with a working OneDrive, wait for Microsoft or for a second test account. Pull requests #25 and #26 were merged on 10 Dec at the owner's word.
 
 Rounds in the machine, local build fe5196b (reports in `target\vm-runs`, not in the repository):
 - `20261209-124801`, kit only, both modes: installer check 4 of 4. Whole clouds: 67 passed, 0 failed, 1 inconclusive (Drime 6a), 2 skipped. One folder: 1 failed, **8a on Drime**.
