@@ -676,6 +676,63 @@ async fn attention_needed_explains_itself() {
         .is_empty());
 }
 
+/// A service that refuses for now is waited out and is not "Attention
+/// needed" (D-055); a sign-in the service calls invalid is one item in
+/// What needs attention, with what the button needs (D-056).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_that_is_gone_is_one_item_in_what_needs_attention() {
+    let d = daemon().await;
+    let c = &d.client;
+    let added = c
+        .add_drive(
+            json!({"type": "alias", "name": "Cloud", "params": {"remote": d.cloud().display().to_string()}}),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let id = added["id"].as_i64().unwrap();
+    c.ui_call("sync", json!({})).await.unwrap();
+    let eng = &d.daemon.engine;
+
+    eng.refused_for_test(id, "failed to get root: accessDenied: Access denied");
+    let s = c.ui_call("status", json!({})).await.unwrap();
+    assert!(s["state"].as_str().unwrap().starts_with("Waiting for "), "{s}");
+    assert!(c.ui_call("attention", json!({})).await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    eng.refused_for_test(
+        id,
+        "failed to get root: couldn't fetch token: invalid_grant: maybe token expired? - try refreshing with \"rclone config reconnect onedrive:\"",
+    );
+    assert_eq!(
+        c.ui_call("status", json!({})).await.unwrap()["state"],
+        "Attention needed"
+    );
+    let a = c.ui_call("attention", json!({})).await.unwrap();
+    let items = a["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{a}");
+    assert_eq!(items[0]["kind"], "sign_in");
+    assert_eq!(items[0]["drive_id"], id);
+    let title = items[0]["title"].as_str().unwrap();
+    assert!(title.starts_with("Sign in to ") && title.ends_with(" again"), "{title}");
+    let text = items[0]["text"].as_str().unwrap();
+    assert!(text.contains("Nothing has been changed or removed"), "{text}");
+    for word in ["rclone", "remote", "token", "invalid_grant"] {
+        assert!(
+            !format!("{title} {text}").to_lowercase().contains(word),
+            "{word} in: {title} {text}"
+        );
+    }
+
+    eng.forget_holds_for_test();
+    assert!(c.ui_call("attention", json!({})).await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
 /// Retest item 8 (1 Dec): on first run, before any cloud is added, the
 /// Synclone folder can be put elsewhere; afterwards it cannot. The choice
 /// is written to the state folder, where the restarted service reads it.

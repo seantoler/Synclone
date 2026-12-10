@@ -137,6 +137,23 @@ impl Engine {
         Ok(false)
     }
 
+    /// Whether a rename made here from `from` to `to` is waiting or
+    /// running: then the cloud showing the item at `to` is that rename
+    /// seen half done, not a rename made in the cloud. (A rename in the
+    /// cloud to some other name is rule 11's business.)
+    pub(crate) fn own_rename_under_way(&self, d: DriveId, from: &RelPath, to: &RelPath) -> Result<bool> {
+        for op in self.db.ops_for(d)? {
+            if op.kind != "move" || op.state == "failed" {
+                continue;
+            }
+            let op_from = op.payload.get("from").and_then(|f| f.as_str()).and_then(RelPath::new);
+            if &op.path == to && op_from.as_ref() == Some(from) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Ask for a reconcile of `p`, `delay_ms` from now (debounce).
     pub fn enqueue_reconcile(&self, d: DriveId, p: &RelPath, delay_ms: i64) -> Result<()> {
         self.db
@@ -289,6 +306,7 @@ impl Engine {
                 self.enqueue_reconcile(drive, &path, deb)?;
             }
             E::LocalRenamed { drive, from, to } => {
+                self.forget_came_in(drive, &from);
                 self.touch_parent(drive, &from);
                 self.touch_parent(drive, &to);
                 // Remember which cloud object (if any) was at `from` when the
@@ -326,6 +344,7 @@ impl Engine {
                 )?;
             }
             E::LocalMovedOut { drive, path } => {
+                self.forget_came_in(drive, &path);
                 self.touch_parent(drive, &path);
                 // After the OS finished the move (and before the watcher's
                 // own reconciles, which wait for this one).
@@ -338,6 +357,7 @@ impl Engine {
                 from_drive,
                 from,
             } => {
+                self.note_came_in(drive, &path);
                 self.touch_parent(drive, &path);
                 self.db.enqueue_op(
                     "copyin",
@@ -1169,6 +1189,11 @@ impl Engine {
         if gone.is_dir || gone.local_state != LocalState::Downloaded || gone.synced.is_none() {
             return Ok(None);
         }
+        // It left for another place: its cloud original stays (D-037), and
+        // a file of its size and time beside it is another file (D-056).
+        if self.pending_move_out_covering(d.id, &gone.path)? {
+            return Ok(None);
+        }
         let parent = gone.path.parent();
         let mut found: Vec<RelPath> = Vec::new();
         for op in self.db.ops_for(d.id)? {
@@ -1184,6 +1209,14 @@ impl Engine {
                 None => true,
                 Some(i) => i.synced.is_none() && i.remote.is_none(),
             };
+            if self.came_from_another_drive(d.id, &op.path) {
+                tracing::info!(
+                    "{} is gone and {} is of its size and time, but that one came from another drive: not a rename",
+                    gone.path,
+                    op.path
+                );
+                continue;
+            }
             if unsynced && self.provider.local_status(d, &op.path)? == LocalStatus::File(fp) {
                 found.push(op.path);
             }
@@ -1196,6 +1229,12 @@ impl Engine {
     /// in its folder a synced, downloaded file of exactly this size and
     /// modified time that is gone.
     fn unreported_rename_from(&self, d: &Drive, p: &RelPath, fp: LocalFingerprint) -> Result<Option<RelPath>> {
+        // A file that came from another drive is not one of this drive's
+        // under a new name, whatever is missing beside it (8a of the
+        // rounds of 9 and 10 Dec; D-056).
+        if self.came_from_another_drive(d.id, p) {
+            return Ok(None);
+        }
         let mut found = Vec::new();
         for it in self.db.children(d.id, &p.parent().unwrap_or_default())? {
             if it.path != *p
@@ -1204,6 +1243,7 @@ impl Engine {
                 && it.synced.is_some()
                 && it.local_base == Some(fp)
                 && self.provider.local_status(d, &it.path)? == LocalStatus::Absent
+                && !self.pending_move_out_covering(d.id, &it.path)?
             {
                 found.push(it.path);
             }
@@ -1960,8 +2000,14 @@ impl Engine {
         let Some(it) = self.db.item(d.id, from)? else {
             // Never synced: the new name is just a new local item.
             tracing::info!(
-                "rename {from} to {to} in {}: not in the cloud yet; uploading {to}",
-                d.display_name
+                "rename {from} to {to} in {}: not in the cloud yet; uploading {to} (renames waiting: {:?})",
+                d.display_name,
+                self.db
+                    .ops_for(d.id)?
+                    .iter()
+                    .filter(|o| o.kind == "move")
+                    .map(|o| format!("{} {} {} {}", o.id, o.path, o.state, o.attempts))
+                    .collect::<Vec<_>>()
             );
             return self.reconcile(d, to, Want::Sync).await;
         };
@@ -2130,7 +2176,24 @@ impl Engine {
                 .await
                 .with_context(|| format!("renaming {from} to {to}"))?;
         }
-        self.db.move_subtree(d.id, from, to)?;
+        // The record follows, unless a look at the cloud between the
+        // rename and its answer has taken it to the new name already:
+        // moving "nothing" there would remove it, and the next rename of
+        // a chain would upload the file as a new one (2d on OneDrive in
+        // the round of 10 Dec, D-056).
+        if self.db.item(d.id, from)?.is_some() {
+            self.db.move_subtree(d.id, from, to)?;
+        } else {
+            tracing::info!(
+                "rename {from} to {to} in {}: the record was no longer at {from} when the cloud answered",
+                d.display_name
+            );
+            if self.db.item(d.id, to)?.is_none() {
+                let mut back = it.clone();
+                back.path = to.clone();
+                self.db.upsert_item(&back)?;
+            }
+        }
         // Remote metadata at the new path (IDs usually survive a move).
         if let Some(nr) = self.stat_remote(d, to).await? {
             if let Some(mut moved) = self.db.item(d.id, to)? {

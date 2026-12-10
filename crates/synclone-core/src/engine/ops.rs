@@ -202,18 +202,40 @@ impl Engine {
         // Renames of the same item run one after the other, oldest first: a
         // file renamed twice is moved A to B, then B to C. Run side by side,
         // the second finds nothing at B yet and uploads C as a new file
-        // (finding 8 of the 4 Dec retest).
+        // (finding 8 of the 4 Dec retest). An older rename that is not due
+        // now (it waits to be tried again, or for its turn) holds the newer
+        // ones as well: 2d on Drime in the round of 10 Dec, D-056.
+        let mut waiting_moves: Vec<Op> = Vec::new();
+        for id in due
+            .iter()
+            .filter(|o| o.kind == "move")
+            .map(|o| o.drive_id)
+            .collect::<std::collections::HashSet<_>>()
+        {
+            waiting_moves.extend(self.db.ops_for(id)?.into_iter().filter(|o| o.kind == "move"));
+        }
         let held: std::collections::HashSet<i64> = due
             .iter()
             .filter(|op| op.kind == "move")
             .filter(|op| {
                 let from = move_from(op);
-                moves.iter().any(|m| {
+                let before = moves.iter().chain(waiting_moves.iter()).find(|m| {
                     m.id != op.id
                         && m.drive_id == op.drive_id
+                        && m.state != "failed"
                         && (m.state == "running" || m.id < op.id)
                         && (move_involves(m, &op.path) || from.as_ref().map(|f| move_involves(m, f)).unwrap_or(false))
-                })
+                });
+                if let Some(m) = before {
+                    tracing::info!(
+                        "rename to {} waits for the rename to {} (step {}, {}) to finish",
+                        op.path,
+                        m.path,
+                        m.id,
+                        m.state
+                    );
+                }
+                before.is_some()
             })
             .map(|op| op.id)
             .collect();

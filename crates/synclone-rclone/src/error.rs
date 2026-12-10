@@ -102,6 +102,22 @@ impl RcloneError {
     }
 
     /// The service refuses the account as a whole for now.
+    /// The service says the sign-in itself is no longer valid: waiting
+    /// will not bring it back, the user has to sign in again (D-056).
+    pub fn says_sign_in_is_gone(&self) -> bool {
+        let lower = self.message.to_lowercase();
+        self.kind == ErrorKind::Refused
+            && [
+                "invalid_grant",
+                "expired or revoked",
+                "token has been revoked",
+                "invalid_client",
+                "unauthorized_client",
+            ]
+            .iter()
+            .any(|w| lower.contains(w))
+    }
+
     pub fn is_refused(&self) -> bool {
         self.kind == ErrorKind::Refused
     }

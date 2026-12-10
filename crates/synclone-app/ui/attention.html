@@ -28,8 +28,31 @@ async function retry(id) {
   }
   load();
 }
+let signingIn = false;
+async function signInAgain(a) {
+  if (signingIn) return;
+  signingIn = true;
+  delete $('error').dataset.kept;
+  show('error', false);
+  load();
+  try {
+    await invoke('sign_in_again', { params: { drive_id: a.drive_id } });
+  } catch (e) {
+    // Stays until the next try: the list is read again every few seconds.
+    $('error').dataset.kept = '1';
+    $('error').textContent = errorText(e);
+    show('error', true);
+  }
+  signingIn = false;
+  load();
+}
 function item(a) {
   const buttons = [];
+  if (a.kind === 'sign_in') {
+    const b = el('button', { onclick: () => signInAgain(a), text: signingIn ? 'Waiting for the sign-in in your browser\u2026' : 'Sign in again' });
+    b.disabled = signingIn;
+    buttons.push(b);
+  }
   if (a.kind === 'failed') buttons.push(el('button', { onclick: () => retry(a.id), text: 'Try again' }));
   if (a.kind === 'conflicts') buttons.push(el('button', { onclick: () => invoke('open_window', { page: 'conflicts' }), text: 'Open Conflicts' }));
   const parts = [el('h2', { text: a.title }), el('p', { text: a.text || '' })];
@@ -48,7 +71,7 @@ async function load() {
     show('error', true);
     return;
   }
-  show('error', false);
+  if (!$('error').dataset.kept) show('error', false);
   replaceKeepingOpen($('items'), r.items.map(item));
   show('empty', r.items.length === 0);
   show('retry-all', r.items.filter((a) => a.kind === 'failed').length > 1);

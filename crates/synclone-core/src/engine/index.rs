@@ -369,6 +369,19 @@ impl Engine {
         // Renames by ID: only if the old path is really gone remotely
         // (Drive lets one file have several parents).
         for (new_path, meta, old) in rename_candidates {
+            // A rename made here is on its way to the cloud and this
+            // listing met it half done: the step that renames keeps the
+            // record, and nothing is read from it as a change in the cloud
+            // (2d on OneDrive in the round of 10 Dec, D-056).
+            if self.own_rename_under_way(drive.id, &old.path, &new_path)? {
+                tracing::info!(
+                    "{} is listed as {} while a rename made here is under way; left to that rename",
+                    old.path,
+                    new_path
+                );
+                missing.retain(|m| m.path != old.path);
+                continue;
+            }
             let old_parent = old.path.parent().unwrap_or_default();
             let old_gone = if old_parent == task.path {
                 !listed_names.contains(old.path.name())

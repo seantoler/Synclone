@@ -100,6 +100,12 @@ impl Client {
         self.with_browser("drive.sign_in", params, on_browser).await
     }
 
+    /// Sign in again for a connected cloud whose sign-in is no longer
+    /// accepted (the button in What needs attention, D-056).
+    pub async fn sign_in_again(&self, params: Value, on_browser: &mut (dyn FnMut(String) + Send)) -> Result<Value> {
+        self.with_browser("drive.sign_in_again", params, on_browser).await
+    }
+
     async fn with_browser(
         &self,
         method: &str,

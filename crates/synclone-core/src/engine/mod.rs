@@ -149,6 +149,9 @@ pub struct Engine {
     /// (D-055). In memory only: after a restart the first answer says it
     /// again.
     pub(crate) refused: std::sync::Mutex<std::collections::HashMap<crate::types::DriveId, cloud::Refusal>>,
+    /// Files and folders that came into a drive from another drive and
+    /// are still at that name: never the new name of a rename (D-056).
+    pub(crate) came_in: std::sync::Mutex<std::collections::HashSet<(crate::types::DriveId, String)>>,
 }
 
 impl Engine {
@@ -177,6 +180,7 @@ impl Engine {
             hot: Default::default(),
             tags: Default::default(),
             refused: Default::default(),
+            came_in: Default::default(),
         })
     }
 

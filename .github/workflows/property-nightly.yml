@@ -20,6 +20,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # One job per processor here: the cap of 8 in .cargo/config.toml is for
+  # the development PC, and runners have fewer processors (D-057).
+  CARGO_BUILD_JOBS: default
   RUST_BACKTRACE: 1
 
 jobs:

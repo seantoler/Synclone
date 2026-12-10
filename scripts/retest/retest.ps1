@@ -337,8 +337,21 @@ function Invoke-Rclone([string[]]$Arguments, [int]$TimeoutSec = 300) {
             if ($wait -gt 0) { Start-Sleep -Milliseconds ([int]$wait) }
         }
     }
-    foreach ($n in $names) { $script:KitCalls[$n] = 1 + [int]$script:KitCalls[$n]; $script:KitLast[$n] = Get-Date }
-    return (Start-Tool $script:RcloneExe $all $TimeoutSec)
+    if (-not $script:KitSlowed) { $script:KitSlowed = @{} }
+    # Told to slow down ("429 Too Many Requests", Drime in round
+    # 20261209-232213): counted, and asked again after a pause, three
+    # times at most. The cloud's answer is not a fault of what is checked.
+    $waits = @(15, 30, 60)
+    for ($try = 0; ; $try++) {
+        foreach ($n in $names) { $script:KitCalls[$n] = 1 + [int]$script:KitCalls[$n]; $script:KitLast[$n] = Get-Date }
+        $r = Start-Tool $script:RcloneExe $all $TimeoutSec
+        $slowed = $r.Code -ne 0 -and "$($r.Err)" -match '429|Too Many Requests|rateLimitExceeded|userRateLimitExceeded|activityLimitReached'
+        if (-not $slowed) { return $r }
+        foreach ($n in $names) { $script:KitSlowed[$n] = 1 + [int]$script:KitSlowed[$n] }
+        if ($try -ge $waits.Count -or $script:LocalMode) { return $r }
+        Say "  $($names -join ', ') asked the kit to slow down; asking again in $($waits[$try]) s"
+        Start-Sleep -Seconds $waits[$try]
+    }
 }
 
 # Requests to each cloud sign-in: Synclone's own (asked of the service,
@@ -359,9 +372,9 @@ function Get-CallLines {
             # The service started again during the run: its count began anew.
             $again = [int64]$now.$n.calls -lt [int64]$b.calls
             if ($again) { $b = @{ calls = 0; told_to_slow_down = 0; refused = 0 } }
-            $out += "CALLS  $n ($kind): Synclone $([int64]$now.$n.calls - [int64]$b.calls), the kit $kit, told to slow down $([int64]$now.$n.told_to_slow_down - [int64]$b.told_to_slow_down), refused $([int64]$now.$n.refused - [int64]$b.refused)$(if ($again) { ' (the service started again during the run; counted from then)' })"
+            $out += "CALLS  $n ($kind): Synclone $([int64]$now.$n.calls - [int64]$b.calls), the kit $kit, told to slow down $([int64]$now.$n.told_to_slow_down - [int64]$b.told_to_slow_down), refused $([int64]$now.$n.refused - [int64]$b.refused), the kit told to slow down $([int]$script:KitSlowed[$n])$(if ($again) { ' (the service started again during the run; counted from then)' })"
         } else {
-            $out += "CALLS  $n ($kind): Synclone not counted (a build before the count), the kit $kit"
+            $out += "CALLS  $n ($kind): Synclone not counted (a build before the count), the kit $kit, the kit told to slow down $([int]$script:KitSlowed[$n])"
         }
     }
     return $out

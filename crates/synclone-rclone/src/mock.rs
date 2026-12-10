@@ -91,6 +91,10 @@ struct Inner {
     uploads_show_early: bool,
     /// Extra time every upload to a cloud takes, in ms.
     upload_latency_ms: u64,
+    /// Time between a rename being done in the cloud and its answer.
+    rename_answer_latency_ms: u64,
+    /// The account the next new sign-in reaches (`fs` of a remote).
+    next_sign_in_account: Option<String>,
     /// Asking about a path whose folder is gone fails as OneDrive does
     /// ([`MockRclone::fail_under_missing_folders`]).
     missing_folders_fail: bool,
@@ -618,6 +622,22 @@ impl MockRclone {
         self.inner.lock().unwrap().upload_latency_ms = ms;
     }
 
+    /// The next sign-in that is made reaches the account `fs` is signed
+    /// in to: the new remote shows that account's files, IDs included
+    /// (signing in again to the same account, D-056). Without this a new
+    /// sign-in reaches an empty account.
+    pub fn next_sign_in_reaches_account_of(&self, fs: &str) {
+        self.inner.lock().unwrap().next_sign_in_account = Some(fs.to_string());
+    }
+
+    /// A rename within one cloud is done at once and answered `ms` later:
+    /// time in which a look at the cloud finds the file under its new
+    /// name while the step that renamed it still waits for its answer
+    /// (2d on OneDrive in the round of 10 Dec, D-056).
+    pub fn set_rename_answer_latency(&self, ms: u64) {
+        self.inner.lock().unwrap().rename_answer_latency_ms = ms;
+    }
+
     /// Asking about a path whose folder no longer exists fails the way
     /// OneDrive did in the 8 Dec retest, for `operations/stat` and
     /// `operations/list` alike: HTTP 500, "couldn't list files:
@@ -973,7 +993,14 @@ impl RcloneApi for MockRclone {
                 .collect();
             m.insert("type".into(), Value::String(kind.into()));
             g.config.insert(name.to_string(), m);
-            g.stores.entry(format!("{name}:")).or_default();
+            match g.next_sign_in_account.take().and_then(|fs| g.stores.get(&fs).cloned()) {
+                Some(same) => {
+                    g.stores.insert(format!("{name}:"), same);
+                }
+                None => {
+                    g.stores.entry(format!("{name}:")).or_default();
+                }
+            }
         }
         if matches!(kind, "drive" | "onedrive") && opts.non_interactive {
             return Ok(ConfigStep {
@@ -1415,19 +1442,25 @@ impl RcloneApi for MockRclone {
             if !self.exists(src_fs, src_remote) {
                 return Err(not_found("operations/movefile", "object not found"));
             }
-            let mut g = self.inner.lock().unwrap();
-            Self::rename_locked(&mut g, src_fs, src_remote, dst_remote);
-            if self.like_drime {
-                // The server stamps the rename's time; the ID stays.
-                let now = Self::now(&g);
-                let now = DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now);
-                if let Some(o) = g
-                    .stores
-                    .get_mut(src_fs)
-                    .and_then(|s| s.files.get_mut(dst_remote.trim_matches('/')))
-                {
-                    o.mod_time = now;
+            let wait = {
+                let mut g = self.inner.lock().unwrap();
+                Self::rename_locked(&mut g, src_fs, src_remote, dst_remote);
+                if self.like_drime {
+                    // The server stamps the rename's time; the ID stays.
+                    let now = Self::now(&g);
+                    let now = DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now);
+                    if let Some(o) = g
+                        .stores
+                        .get_mut(src_fs)
+                        .and_then(|s| s.files.get_mut(dst_remote.trim_matches('/')))
+                    {
+                        o.mod_time = now;
+                    }
                 }
+                g.rename_answer_latency_ms
+            };
+            if wait > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
             }
             return Ok(());
         }
