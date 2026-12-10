@@ -47,7 +47,7 @@ async function load() {
   $('attention-text').textContent = drive.attention || '';
   $('folder').textContent = drive.folder;
   $('state').textContent =
-    drive.state !== 'connected' ? 'Disconnected' : drive.attention ? 'Not syncing (attention needed)' : drive.paused ? 'Paused' : 'Syncing';
+    drive.state !== 'connected' ? 'Disconnected' : drive.attention ? 'Not syncing (attention needed)' : drive.paused ? 'Paused' : drive.waiting ? drive.waiting : 'Syncing';
   $('compared').textContent = drive.compared_by_text || '';
   $('details').textContent = `Details: rclone remote "${drive.remote}" (${drive.type}), path ${drive.location}`; /* rclone-terms */
 }

@@ -72,6 +72,9 @@ struct Inner {
     unlistable: HashSet<(String, String)>,
     /// Every cloud call fails as a network error (no network).
     offline: bool,
+    /// What every call about files is answered with while the service
+    /// refuses the account; see [`MockRclone::set_refusing`].
+    refusing: Option<String>,
     /// Whether the service answers [`RcloneApi::content_tag`].
     content_tags: bool,
     /// Content tags handed out, by ID: the tag and the digest of the
@@ -583,6 +586,14 @@ impl MockRclone {
         self.inner.lock().unwrap().offline = on;
     }
 
+    /// The service refuses the account: until `None` is set, every call
+    /// about files is answered with `message` (rc's status 500), as
+    /// Microsoft did for some hours on 10 Dec with
+    /// "failed to get root: accessDenied: Access denied".
+    pub fn set_refusing(&self, message: Option<&str>) {
+        self.inner.lock().unwrap().refusing = message.map(str::to_string);
+    }
+
     /// Listing folder `path` of `fs` always fails, as OneDrive's locked
     /// Personal Vault does ("ObjectHandle is Invalid").
     pub fn set_unlistable(&self, fs: &str, path: &str) {
@@ -668,6 +679,11 @@ impl MockRclone {
                 status: None,
                 message: "dial tcp: lookup api: no such host (offline)".into(),
             });
+        }
+        if let Some(message) = &g.refusing {
+            if method.starts_with("operations/") && method != "operations/fsinfo" || method == "sync/move" {
+                return Err(RcloneError::from_response(method, 500, message));
+            }
         }
         if let Some(q) = g.faults.get_mut(method) {
             if let Some(e) = q.pop_front() {

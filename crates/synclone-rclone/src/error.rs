@@ -20,6 +20,12 @@ pub enum ErrorKind {
     /// The source changed while it was being copied (rclone's local backend
     /// reports "source file is being updated").
     SourceChanged,
+    /// The service refuses the account as a whole for now: its sign-in is
+    /// not accepted ("couldn't fetch token", "invalid_grant") or the top of
+    /// the storage itself is denied ("failed to get root: accessDenied").
+    /// Microsoft did both for some hours on 10 Dec and then let go (D-055).
+    /// "Access denied" for one file or folder is not this.
+    Refused,
     /// Anything else.
     Other,
 }
@@ -47,7 +53,13 @@ impl RcloneError {
     /// Classify an rc error response.
     pub fn from_response(path: &str, status: u16, message: &str) -> Self {
         let lower = message.to_ascii_lowercase();
-        let kind = if status == 401 || status == 403 && lower.contains("auth") {
+        let whole_account = lower.contains("couldn't fetch token")
+            || lower.contains("invalid_grant")
+            || lower.contains("failed to get root")
+                && (lower.contains("accessdenied") || lower.contains("access denied"));
+        let kind = if whole_account {
+            ErrorKind::Refused
+        } else if status == 401 || status == 403 && lower.contains("auth") {
             ErrorKind::Unauthorized
         } else if lower.contains("source file is being updated")
             || lower.contains("can't copy - source file is being updated")
@@ -89,6 +101,11 @@ impl RcloneError {
         }
     }
 
+    /// The service refuses the account as a whole for now.
+    pub fn is_refused(&self) -> bool {
+        self.kind == ErrorKind::Refused
+    }
+
     pub fn is_not_found(&self) -> bool {
         self.kind == ErrorKind::NotFound
     }
@@ -97,7 +114,11 @@ impl RcloneError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self.kind,
-            ErrorKind::RateLimited | ErrorKind::Network | ErrorKind::SourceChanged | ErrorKind::Other
+            ErrorKind::RateLimited
+                | ErrorKind::Network
+                | ErrorKind::SourceChanged
+                | ErrorKind::Refused
+                | ErrorKind::Other
         )
     }
 }

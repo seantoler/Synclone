@@ -366,10 +366,15 @@ fn build_menu(
         let connected = d["state"] == "connected";
         let paused = d["paused"].as_bool().unwrap_or(false);
         let attention = d["attention"].is_string();
+        // The service refuses the account for now (D-055).
+        let waiting = d["waiting"].is_string();
         let label = match (connected, paused) {
             (false, _) => format!("{name} (disconnected)"),
             (true, _) if attention => format!("{name} (attention needed)"),
             (true, true) => format!("{name} (paused)"),
+            (true, false) if waiting => {
+                format!("{name} (waiting for {})", d["service"].as_str().unwrap_or("the cloud"))
+            }
             _ => name.to_string(),
         };
         let mut sub = SubmenuBuilder::new(app, label);

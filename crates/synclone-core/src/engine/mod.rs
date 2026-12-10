@@ -145,6 +145,10 @@ pub struct Engine {
     /// `None` in the value means it answered; a time means it did not, and
     /// is not asked again before then. In memory only.
     pub(crate) tags: std::sync::Mutex<std::collections::HashMap<crate::types::DriveId, Option<i64>>>,
+    /// Drives whose service refuses the account as a whole for now
+    /// (D-055). In memory only: after a restart the first answer says it
+    /// again.
+    pub(crate) refused: std::sync::Mutex<std::collections::HashMap<crate::types::DriveId, cloud::Refusal>>,
 }
 
 impl Engine {
@@ -172,6 +176,7 @@ impl Engine {
             busy: Default::default(),
             hot: Default::default(),
             tags: Default::default(),
+            refused: Default::default(),
         })
     }
 
