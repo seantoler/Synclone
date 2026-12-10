@@ -23,6 +23,23 @@ impl Engine {
             .any(|o| o.kind == "movedout" && o.state != "failed" && p.starts_with(&o.path)))
     }
 
+    /// Whether `p` (or a folder above it) came into `d` from another
+    /// drive and has not been renamed, moved or deleted since.
+    pub(crate) fn came_from_another_drive(&self, d: DriveId, p: &RelPath) -> bool {
+        let g = self.came_in.lock().unwrap();
+        g.iter()
+            .any(|(id, at)| *id == d && RelPath::new(at).map(|at| p.starts_with(&at)).unwrap_or(false))
+    }
+
+    pub(crate) fn note_came_in(&self, d: DriveId, p: &RelPath) {
+        self.came_in.lock().unwrap().insert((d, p.as_str().to_string()));
+    }
+
+    /// The name is no longer the one that came in.
+    pub(crate) fn forget_came_in(&self, d: DriveId, p: &RelPath) {
+        self.came_in.lock().unwrap().remove(&(d, p.as_str().to_string()));
+    }
+
     /// `p` left drive `d`. Its cloud original stays; show it as a
     /// placeholder again. Makes no remote calls.
     pub(crate) fn moved_out(&self, d: &Drive, p: &RelPath) -> Result<Outcome> {

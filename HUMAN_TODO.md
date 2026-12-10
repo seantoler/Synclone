@@ -224,3 +224,10 @@ During the round of 10 Dec (from 20:31 UTC on 9 Dec by the machine's logs) Micro
 
 1. **The wording of a hold.** While a service refuses an account the tray's first line reads "Waiting for OneDrive" (or the service's name), the drive's line "(waiting for OneDrive)", and the drive's Details: "OneDrive is not letting Synclone in right now. Nothing is wrong with your files: nothing has been changed or removed, and what you change here is kept. Synclone asks again every few minutes and carries on by itself when OneDrive lets it in. If this lasts longer than a day, open OneDrive in your browser and sign in there once." Say if you want other words. It was tested against the stand-in only: Microsoft was not refusing during the round, so the tray has not been seen saying it.
 2. **Two faults the round left** (PROGRESS, "Open after that round"): 8a on Drime and the new 2d on OneDrive. Decide whether they come before the release.
+
+## 14. Signing in again (D-056): to be seen once with a real service
+
+The item "Sign in to OneDrive again" and its button are tested against the stand-in only; no service was refusing. When a sign-in is next refused for good (or to try it: revoke Synclone's access in the Microsoft or Google account's security page of a throwaway account, wait for the tray to say "Attention needed"):
+1. Open What needs attention: one item, "Sign in to ... again".
+2. Press "Sign in again", sign in to the same account in the browser. The item goes, the tray returns to "Up to date", files made meanwhile upload.
+3. Once more with another account: the window says it is a different account and nothing changes.

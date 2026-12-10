@@ -411,6 +411,109 @@ impl Engine {
         Ok(remote)
     }
 
+    /// Sign in again for a drive whose sign-in the service no longer
+    /// accepts (D-056): the usual sign-in in the browser, then the drive,
+    /// and every other drive on the same sign-in, is reached through the
+    /// new one. Nothing in the cloud or on this computer is touched. A
+    /// sign-in to another account is refused and changes nothing: the
+    /// drive's records would otherwise be compared with a stranger's files.
+    pub async fn sign_in_again(
+        &self,
+        id: DriveId,
+        ask: &mut (dyn FnMut(&ConfigQuestion) -> Answer + Send),
+        events: &mut (dyn FnMut(FlowEvent) + Send),
+    ) -> Result<Drive> {
+        let d = self.drive(id)?;
+        let service = service_name(&d.provider_type);
+        let old = d.remote_name.clone();
+        // The user's own app registration, if the old sign-in had one.
+        let mut params = Map::new();
+        if let Ok(cfg) = self.api.config_get(&old).await {
+            for k in ["client_id", "client_secret"] {
+                if let Some(v) = cfg.get(k).filter(|v| v.as_str().is_some_and(|s| !s.is_empty())) {
+                    params.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+        let new = self.sign_in(&d.provider_type, service, params, ask, events).await?;
+        let drives = self.db.drives_on_remote(&old)?;
+        let mut same = true;
+        for dr in &drives {
+            match self.same_account(dr, &new).await {
+                Ok(true) => {}
+                Ok(false) => same = false,
+                Err(e) => {
+                    let _ = self.api.config_delete(&new).await;
+                    return Err(e.context(format!(
+                        "could not check the new sign-in to {service}; nothing was changed"
+                    )));
+                }
+            }
+        }
+        if !same {
+            let _ = self.api.config_delete(&new).await;
+            bail!(
+                "That sign-in is to a different {service} account than the one {} belongs to. Nothing was changed.                  Sign in again with the account this folder was connected with.",
+                d.display_name
+            );
+        }
+        for dr in &drives {
+            self.db.set_drive_remote(dr.id, &new)?;
+            self.hold_is_over(dr.id);
+            self.db.run_drive_ops_now(dr.id)?;
+            self.db.log_activity(
+                Some(dr.id),
+                None,
+                "drive",
+                &format!("{}: signed in to {service} again; syncing again", dr.display_name),
+                false,
+            );
+        }
+        tracing::info!("drives on {old} are now on the new sign-in {new}");
+        // The old sign-in is of no use any more; only Synclone's own
+        // record of it is removed.
+        if let Err(e) = self.api.config_delete(&old).await {
+            tracing::warn!("could not remove the old sign-in {old}: {e}");
+        }
+        self.drive(id)
+    }
+
+    /// Whether the sign-in `remote` reaches the account `d` belongs to:
+    /// something the drive knows by the service's own ID is there under
+    /// the same ID. A drive that knows nothing yet is taken on trust,
+    /// except that its folder must exist.
+    async fn same_account(&self, d: &Drive, remote: &str) -> Result<bool> {
+        let fs = format!("{remote}:");
+        let mut asked = 0;
+        for it in self.db.children(d.id, &RelPath::root())? {
+            let Some(want) = it.remote.as_ref().and_then(|r| r.id.clone()) else {
+                continue;
+            };
+            asked += 1;
+            let found = self
+                .api
+                .stat(&fs, &d.remote_path(&it.path), &synclone_rclone::ListOpts::default())
+                .await?;
+            if found.and_then(|e| e.id) == Some(want) {
+                return Ok(true);
+            }
+            if asked >= 5 {
+                break;
+            }
+        }
+        if asked > 0 {
+            return Ok(false);
+        }
+        if d.root_path.is_empty() {
+            return Ok(true);
+        }
+        Ok(self
+            .api
+            .stat(&fs, &d.root_path, &synclone_rclone::ListOpts::default())
+            .await?
+            .is_some())
+    }
+
     /// Google Drive can be added without the user's own client.
     pub fn google_available(&self) -> bool {
         self.settings.google_client.is_some() || !self.settings.google_needs_own_client

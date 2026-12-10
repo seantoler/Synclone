@@ -690,8 +690,14 @@ impl Daemon {
                     .collect();
                 waiting.sort_unstable();
                 waiting.dedup();
+                // A sign-in the user has to make again (D-056) does need
+                // the user.
+                let sign_in = drives
+                    .iter()
+                    .filter(|d| d.state == DriveState::Connected && e.sign_in_needed(d.id).is_some())
+                    .count();
                 let state = headline_state(
-                    failed > 0 || conflicts > 0 || unsyncable > 0 || held > 0,
+                    failed > 0 || conflicts > 0 || unsyncable > 0 || held > 0 || sign_in > 0,
                     all_paused,
                     &waiting,
                     pending,
@@ -710,7 +716,7 @@ impl Daemon {
                     "trash_latest": e.trash_list()?.iter().map(|t| t.id).max().unwrap_or(0),
                     "conflicts": conflicts,
                     "unsyncable": unsyncable,
-                    "drives_needing_attention": held,
+                    "drives_needing_attention": held + sign_in,
                     "waiting_for": waiting,
                     "rclone": format!("{:?}", self.rclone.state()),
                     "sync_root": self.config.sync_root,
@@ -798,6 +804,21 @@ impl Daemon {
                     }
                     Err(err) => return Err(err),
                 }
+            }
+            // The button of the "Sign in to ... again" item (D-056).
+            "drive.sign_in_again" => {
+                let id = p
+                    .get("drive_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("which cloud?"))?;
+                let ev = events.clone();
+                let mut on_event = move |fe: FlowEvent| {
+                    if let FlowEvent::OpenBrowser(url) = fe {
+                        let _ = ev.send(json!({"open_browser": url}));
+                    }
+                };
+                let d = e.sign_in_again(id, &mut |_| Answer::Cancel, &mut on_event).await?;
+                self.drive_json(&d)
             }
             "drive.connect" if p.get("drive_id").is_some() => {
                 // A disconnected drive, again: its own account and folder.
@@ -1147,6 +1168,25 @@ impl Daemon {
                                 "text": why,
                             }));
                         }
+                    }
+                }
+                // A sign-in that has to be made again: one item per
+                // sign-in, whatever number of folders is connected on it.
+                let mut asked: Vec<String> = Vec::new();
+                for d in e.drives()? {
+                    if d.state != DriveState::Connected || asked.contains(&d.remote_name) {
+                        continue;
+                    }
+                    if let Some(text) = e.sign_in_needed(d.id) {
+                        asked.push(d.remote_name.clone());
+                        let service = service_name(&d.provider_type);
+                        items.push(json!({
+                            "kind": "sign_in",
+                            "drive_id": d.id,
+                            "service": service,
+                            "title": format!("Sign in to {service} again"),
+                            "text": text,
+                        }));
                     }
                 }
                 for op in e.failed_steps()? {

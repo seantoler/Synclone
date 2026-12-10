@@ -54,6 +54,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             rpc,
             sign_in,
+            sign_in_again,
             open_path,
             reveal_path,
             open_url,
@@ -435,6 +436,28 @@ async fn sign_in(
     state: State<'_, Arc<AppState>>,
     params: Value,
 ) -> Result<Value, String> {
+    browser_sign_in(app, window, state, params, false).await
+}
+
+/// Sign in again for a connected cloud (What needs attention, D-056):
+/// the same browser sign-in; the cloud's folder carries on afterwards.
+#[tauri::command]
+async fn sign_in_again(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    params: Value,
+) -> Result<Value, String> {
+    browser_sign_in(app, window, state, params, true).await
+}
+
+async fn browser_sign_in(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    params: Value,
+    again: bool,
+) -> Result<Value, String> {
     let no_browser = synclone_core::dev_env_os("SYNCLONE_NO_BROWSER").is_some();
     let (app2, window2) = (app.clone(), window.clone());
     let mut on_browser = move |url: String| {
@@ -443,11 +466,12 @@ async fn sign_in(
             let _ = app.opener().open_url(url, None::<&str>);
         }
     };
-    let r = state
-        .client
-        .sign_in(params, &mut on_browser)
-        .await
-        .map_err(|e| format!("{e:#}"));
+    let r = if again {
+        state.client.sign_in_again(params, &mut on_browser).await
+    } else {
+        state.client.sign_in(params, &mut on_browser).await
+    }
+    .map_err(|e| format!("{e:#}"));
     // Back from the browser: bring the wizard to the front (the owner's
     // decision, 29 Nov). Windows lets a background app only flash its
     // taskbar button, so it goes on top for a moment as well.

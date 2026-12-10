@@ -552,6 +552,14 @@ impl Db {
     }
 
     /// Make every waiting op of drive `id` due now (a drive resumed).
+    /// The drive is reached through another sign-in from now on (the user
+    /// signed in again, D-056). Nothing else about it changes.
+    pub fn set_drive_remote(&self, id: DriveId, remote: &str) -> DbResult<()> {
+        self.lock()
+            .execute("UPDATE drives SET remote_name = ?2 WHERE id = ?1", params![id, remote])?;
+        Ok(())
+    }
+
     pub fn run_drive_ops_now(&self, id: DriveId) -> DbResult<()> {
         self.lock().execute(
             "UPDATE ops SET not_before = 0 WHERE drive_id = ?1 AND state = 'pending'",

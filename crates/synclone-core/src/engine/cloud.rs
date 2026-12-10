@@ -37,6 +37,16 @@ pub struct Refusal {
     pub last: synclone_rclone::RcloneError,
 }
 
+/// A hold that has lasted this long is no longer taken for one that
+/// passes by itself: the user is asked to sign in again (D-056). A day:
+/// the holds seen so far lasted hours, and the sentence shown during a
+/// hold already says "longer than a day".
+pub const SIGN_IN_AGAIN_AFTER_MS: i64 = 24 * 60 * 60 * 1000;
+
+fn since_key(id: crate::types::DriveId) -> String {
+    format!("refused_since_{id}")
+}
+
 /// How often a service that refuses is asked again: every minute for the
 /// first ten, then every five. One question, not one per waiting step.
 fn ask_again_after_ms(refused_for_ms: i64) -> i64 {
@@ -110,6 +120,62 @@ impl Engine {
         ))
     }
 
+    /// The drive's sign-in has to be made again by the user: the service
+    /// said the sign-in itself is no longer valid, or it has refused for
+    /// longer than [`SIGN_IN_AGAIN_AFTER_MS`]. Plain words for What needs
+    /// attention; `None` otherwise. The drive goes on waiting and asking
+    /// meanwhile, and carries on by itself if the service lets it in.
+    pub fn sign_in_needed(&self, id: crate::types::DriveId) -> Option<String> {
+        let (since, gone) = {
+            let g = self.refused.lock().unwrap();
+            let r = g.get(&id)?;
+            (r.since, r.last.says_sign_in_is_gone())
+        };
+        if !gone && self.now() - since < SIGN_IN_AGAIN_AFTER_MS {
+            return None;
+        }
+        let d = self.drive(id).ok()?;
+        let service = super::drives::service_name(&d.provider_type);
+        Some(if gone {
+            format!(
+                "{service} no longer accepts this computer's sign-in. Nothing has been changed or removed, and what you change here is kept.                  Sign in to {service} again and syncing carries on where it stopped."
+            )
+        } else {
+            format!(
+                "{service} has not let Synclone in for more than a day. Nothing has been changed or removed, and what you change here is kept.                  Sign in to {service} again and syncing carries on where it stopped."
+            )
+        })
+    }
+
+    /// The service answers for this drive again (or the drive has a new
+    /// sign-in): the hold is over.
+    pub(crate) fn hold_is_over(&self, id: crate::types::DriveId) -> Option<Refusal> {
+        let was = self.refused.lock().unwrap().remove(&id);
+        if was.is_some() {
+            let _ = self.db.set_setting(&since_key(id), "");
+        }
+        was
+    }
+
+    /// Tests of the service and its windows: the drive's service has
+    /// just refused the account with `message` (rclone's words).
+    pub fn refused_for_test(&self, id: crate::types::DriveId, message: &str) {
+        let now = self.now();
+        self.refused.lock().unwrap().insert(
+            id,
+            Refusal {
+                since: now,
+                next_ask: now + ask_again_after_ms(0),
+                last: synclone_rclone::RcloneError::from_response("operations/list", 500, message),
+            },
+        );
+    }
+
+    /// Tests: what a restart of Synclone forgets about holds.
+    pub fn forget_holds_for_test(&self) {
+        self.refused.lock().unwrap().clear();
+    }
+
     /// How long until the drive's service is asked again, while it refuses.
     pub(crate) fn refused_wait_ms(&self, id: crate::types::DriveId) -> Option<i64> {
         let now = self.now();
@@ -145,10 +211,22 @@ impl Cloud<'_> {
                 match g.get_mut(&self.d.id) {
                     Some(have) => have.last = e.clone(),
                     None => {
+                        // Since when: kept across a restart of Synclone, so
+                        // that a hold is not counted from the start again.
+                        let key = since_key(self.d.id);
+                        let since = self
+                            .db
+                            .setting(&key)
+                            .ok()
+                            .flatten()
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .filter(|s| *s <= now)
+                            .unwrap_or(now);
+                        let _ = self.db.set_setting(&key, &since.to_string());
                         g.insert(
                             self.d.id,
                             Refusal {
-                                since: now,
+                                since,
                                 next_ask: now + ask_again_after_ms(0),
                                 last: e.clone(),
                             },
@@ -179,8 +257,7 @@ impl Cloud<'_> {
                 kind: synclone_rclone::ErrorKind::NotFound,
                 ..
             }) => {
-                let was = self.eng.refused.lock().unwrap().remove(&self.d.id);
-                if let Some(was) = was {
+                if let Some(was) = self.eng.hold_is_over(self.d.id) {
                     tracing::info!(
                         "{}: {service} answers again after {} min; syncing again",
                         self.d.display_name,

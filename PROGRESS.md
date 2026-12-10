@@ -54,9 +54,12 @@ Known failures and findings of those rounds, **not fixed** (not part of this wor
 
 **The round on that build, `20261209-211610`** (local build b8513f5, three clouds, both modes). Installer check 4 of 4. Desktop checks: every one passed on every drive in both modes (Google 6, Drime 8, OneDrive 5 and 1 skipped, machine 2). Kit, whole clouds: Google 21 passed, 1 skipped; Drime 21 passed, 1 inconclusive (6a), **8a failed**; OneDrive 21 passed, 1 skipped. Kit, one folder: Google 21 passed, 1 skipped; Drime 21 passed, 1 inconclusive (6a); OneDrive 20 passed, 1 skipped, **2d failed**. No service asked for a slower pace or refused. Requests to rclone per cloud over the whole round (Synclone's plus the kit's): Google Drive about 2,190, Drime about 2,040, OneDrive about 2,420.
 
-**Open after that round, not fixed:**
-1. **8a on Drime, three times in six rounds** (finding 1 below): two files with the same content swapped between two drives at once are read in the Drime drive as a rename.
-2. **New: 2d on OneDrive, once.** After three quick renames of a synced file (`synced 0.txt` to `1`, `2`, `3`) the cloud held `synced 1.txt` and `synced 3.txt`. The log: the first rename was made in the cloud, and two thousandths of a second later the second rename found no record of `synced 1.txt` ("not in the cloud yet; uploading synced 2.txt"), so the last name was uploaded as a new file and `synced 1.txt` stayed. Not an answer of OneDrive: Synclone's own record of the file was missing between two renames of a chain. The same check passed on OneDrive in the rounds before and on the other two clouds in this one. It is the kind of fault of finding 8 of the 4 Dec retest; not looked into further.
+### After the round `20261209-211610`, branch `moves-between-drives` (D-056)
+
+- [x] **8a:** a file that came in from another drive, beside one of the same size and time that had just left, was read as a rename and renamed in the cloud. Fixed; engine tests (the logged timing failed before), a layer 3 guard.
+- [x] **2d:** a listing landing between a rename and its answer took the record away; the next rename of the chain uploaded the file as new. Fixed; engine tests with the stand-in answering a rename late (failed before, ending exactly as the round did).
+- [x] **A sign-in gone for good:** one item in What needs attention with "Sign in again", at once for an invalid sign-in and after a day of a hold; the button signs in anew, checks it is the same account and carries on. Engine tests and one through the service.
+- [ ] **Open, found on the way:** a POSIX-style rename between two drives' folders is seen as a delete (the cloud keeps the file; it shows in Synclone's Trash).
 
 ## Earlier: what the 8 Dec retest found (D-051), merged as pull request #24
 
