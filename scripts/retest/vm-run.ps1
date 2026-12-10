@@ -58,6 +58,9 @@
   Passed to retest.ps1: run only on these drives (names as the kit lists
   them, for example Drime_synclone-test).
 
+.PARAMETER LargeFile
+  Passed to retest.ps1: also check 12, a large file there and back.
+
 .PARAMETER SaveSnapshot
   After the run, take a snapshot with this name.
 
@@ -82,6 +85,7 @@ param(
     [switch]$MarkThrowawayAccounts,
     [string[]]$Only,
     [string[]]$Drives,
+    [switch]$LargeFile,
     [switch]$AlsoUninstall,
     [switch]$SkipInstallerCheck,
     [switch]$SkipRetest,
@@ -370,6 +374,7 @@ try {
             if ($guestRecord -and $Snapshot) { $a += " -Snapshot '$($Snapshot -replace "'", "''")'" }
             if ($Drives) { $a += " -Drives $(($Drives | ForEach-Object { "'$($_ -replace "'", "''")'" }) -join ',')" }
             if ($Only) { $a += " -Only $(($Only | ForEach-Object { "'$_'" }) -join ',')" }
+            if ($LargeFile) { $a += ' -LargeFile' }
             [void](Invoke-Step "Retest kit ($what)" "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$guestKit\retest.ps1' $a; exit `$LASTEXITCODE" 14400 "retest-$m")
         }
         if (-not $SkipDesktopChecks -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'desktop-checks.ps1'))) {
