@@ -23,6 +23,10 @@ fn watch(h: &H) -> (Arc<AtomicBool>, Arc<Mutex<Vec<Transfer>>>, tokio::task::Joi
             v.lock().unwrap().extend(eng.transfers.list());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        // One more look once the work is over, before the clock moves on:
+        // the last transfer may have finished after the last look above
+        // (CI, all three systems).
+        v.lock().unwrap().extend(eng.transfers.list());
     });
     (stop, seen, task)
 }
