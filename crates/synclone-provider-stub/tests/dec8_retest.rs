@@ -683,3 +683,136 @@ async fn refresh_does_not_use_up_a_failing_steps_tries() {
     assert_eq!(r.waiting, 1);
     assert!(h.eng.failed_steps().unwrap().is_empty());
 }
+
+// ----- What pull request #24 left without a test of its own (10 Dec) -----
+
+/// A file made here inside the folder and never uploaded, not even once:
+/// when the folder is deleted in the cloud the file is kept and uploaded,
+/// and the rest of the folder goes. With the cloud answering plainly and
+/// with OneDrive's error.
+#[tokio::test]
+async fn a_new_file_never_uploaded_in_a_folder_deleted_in_the_cloud_is_kept_and_uploaded() {
+    for with_error in [false, true] {
+        let h = harness().await;
+        synced_run_folder(&h).await;
+        h.mock.fail_under_missing_folders(with_error);
+        h.write_local("run/c4/brand new.txt", b"made here, never uploaded");
+        assert!(h.item("run/c4/brand new.txt").is_none(), "not known yet");
+        h.mock.remove(FS, "run");
+        settle(&h).await;
+        let why = format!("with_error={with_error}\n{:#?}", lines(&h));
+        assert_eq!(
+            h.read_local("run/c4/brand new.txt").as_deref(),
+            Some(&b"made here, never uploaded"[..]),
+            "{why}"
+        );
+        assert_eq!(
+            h.remote("run/c4/brand new.txt").as_deref(),
+            Some(&b"made here, never uploaded"[..]),
+            "{why}"
+        );
+        assert!(!h.local("run/c1").exists() && !h.local("run/top.txt").exists(), "{why}");
+        assert!(
+            !h.local("run/c4/both changed.txt").exists() && !h.local("run/c4/deep").exists(),
+            "{why}"
+        );
+        assert_eq!(h.recycled().len(), 4, "the four synced files went to the bin\n{why}");
+        assert!(h.eng.trash_list().unwrap().is_empty(), "{why}");
+        assert!(h.eng.failed_steps().unwrap().is_empty(), "{why}");
+        assert!(h.eng.db.ops(None).unwrap().is_empty(), "{:#?}", h.eng.db.ops(None));
+    }
+}
+
+/// Entries that were only ever shown (cloud-only, nothing of them on this
+/// computer) are removed with the folder: not kept, not put in the bin,
+/// not put in Synclone's Trash. The one downloaded file beside them goes
+/// to the bin.
+#[tokio::test]
+async fn cloud_only_entries_in_a_folder_deleted_in_the_cloud_are_removed() {
+    for with_error in [false, true] {
+        let h = harness().await;
+        for (p, data) in [
+            ("run/c1/shown only.txt", &b"one"[..]),
+            ("run/c4/deep/shown only too.txt", b"two"),
+            ("run/c4/opened.txt", b"three"),
+        ] {
+            h.put(p, data);
+        }
+        h.sync().await;
+        h.open("run/c4/opened.txt").await;
+        assert!(h.is_placeholder("run/c1/shown only.txt") && h.is_placeholder("run/c4/deep/shown only too.txt"));
+        h.mock.fail_under_missing_folders(with_error);
+        h.mock.remove(FS, "run");
+        settle(&h).await;
+        let why = format!(
+            "with_error={with_error}\nhere: {:?}\nknown: {:?}\nsteps: {:?}\n{:#?}",
+            h.stub
+                .scan(&h.d)
+                .unwrap()
+                .into_iter()
+                .map(|e| format!("{} {:?}", e.path, e.status))
+                .collect::<Vec<_>>(),
+            h.eng
+                .db
+                .subtree(h.d.id, &rp("run"))
+                .unwrap()
+                .iter()
+                .map(|i| format!(
+                    "{} dir={} remote={} synced={} {:?}",
+                    i.path,
+                    i.is_dir,
+                    i.remote.is_some(),
+                    i.synced.is_some(),
+                    i.local_state
+                ))
+                .collect::<Vec<_>>(),
+            h.eng
+                .db
+                .ops(None)
+                .unwrap()
+                .iter()
+                .map(|o| format!("{} {} {} {:?}", o.kind, o.path, o.state, o.last_error))
+                .collect::<Vec<_>>(),
+            lines(&h)
+        );
+        assert!(!h.local("run").exists(), "{why}");
+        assert_eq!(
+            h.recycled(),
+            vec![b"three".to_vec()],
+            "only the downloaded file is in the bin\n{why}"
+        );
+        assert!(h.eng.trash_list().unwrap().is_empty(), "{why}");
+        assert!(h.eng.db.subtree(h.d.id, &rp("run")).unwrap().is_empty(), "{why}");
+        assert_nothing_put_back(&h);
+        assert!(h.eng.failed_steps().unwrap().is_empty(), "{why}");
+    }
+}
+
+/// Seen on the real OneDrive (10 Dec): a folder deleted in the cloud while
+/// it is open in Explorer answers the next look at it with an error, not
+/// with "not there". Recent activity then said "the cloud did not let
+/// Synclone read the folder" for each folder of the deleted tree. That
+/// line is for a folder that exists and cannot be listed (the Personal
+/// Vault), not for one that is gone.
+#[tokio::test]
+async fn a_folder_deleted_in_the_cloud_is_not_reported_as_one_the_cloud_will_not_let_us_read() {
+    let h = harness().await;
+    synced_run_folder(&h).await;
+    h.stub.set_open_folders(vec![
+        (h.d.id, rp("run")),
+        (h.d.id, rp("run/c4")),
+        (h.d.id, rp("run/c4/deep")),
+    ]);
+    h.mock.fail_under_missing_folders(true);
+    h.mock.remove(FS, "run");
+    for _ in 0..4 {
+        h.clock.advance(60_000);
+        let _ = h.eng.poll_hot(h.d.id).await;
+        let _ = h.eng.poll_drive(h.d.id).await;
+        h.sync().await;
+    }
+    settle(&h).await;
+    let said: Vec<String> = lines(&h).into_iter().filter(|l| l.contains("did not let")).collect();
+    assert!(said.is_empty(), "{said:#?}");
+    assert_run_folder_gone(&h);
+}

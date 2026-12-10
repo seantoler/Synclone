@@ -11,8 +11,16 @@ function step(name) {
   for (const s of ['where', 'pick', 'other', 'signin', 'what', 'name', 'done']) show(`step-${s}`, s === name);
 }
 
+// A failure in plain words. When the service sent technical text as well
+// (after "Details:"), it goes under a closed "Details" (O2, D-052).
 function fail(id, e) {
-  $(id).textContent = errorText(e);
+  const [plain, ...rest] = errorText(e).split('\n\nDetails: ');
+  $(id).textContent = plain;
+  if (rest.length) {
+    $(id).append(
+      el('details', {}, el('summary', { text: 'Details' }), el('div', { class: 'note', text: rest.join('\n\nDetails: ') })),
+    );
+  }
   show(id, true);
 }
 

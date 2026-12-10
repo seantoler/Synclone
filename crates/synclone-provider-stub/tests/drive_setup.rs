@@ -213,3 +213,93 @@ async fn without_a_google_client_a_distribution_build_refuses_google_drive_plain
     );
     assert!(dev.google_available());
 }
+
+/// What the wizard's sign-in step is given when a sign-in fails (O2 of the
+/// 10 Dec round): a plain sentence first, the technical text after
+/// "Details:".
+async fn failed_sign_in(mock: &MockRclone, kind: &str) -> (String, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let eng = engine(mock, &tmp, EngineSettings::default());
+    let approver = {
+        let mock = mock.clone();
+        tokio::spawn(async move {
+            for _ in 0..100 {
+                if mock.oauth_pending().is_some() {
+                    mock.complete_oauth(true);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    let e = eng
+        .sign_in(kind, "Cloud", Map::new(), &mut |_| Answer::Cancel, &mut |_| {})
+        .await
+        .unwrap_err();
+    approver.abort();
+    let text = format!("{e:#}");
+    let (plain, details) = text
+        .split_once(synclone_core::engine::drives::DETAILS_MARK)
+        .unwrap_or_else(|| panic!("no Details part in: {text}"));
+    (plain.to_string(), details.to_string())
+}
+
+fn assert_plain(plain: &str) {
+    for word in [
+        "config/",
+        "rclone",
+        "HTTP",
+        "remote",
+        "backend",
+        "400",
+        "b!",
+        "{",
+        "ObjectHandle",
+        "failed:",
+    ] {
+        assert!(!plain.contains(word), "{word:?} in the plain sentence: {plain}");
+    }
+    assert!(
+        plain.len() < 260 && !plain.contains('\n'),
+        "short, one paragraph: {plain}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_onedrive_that_cannot_be_opened_is_said_plainly_with_the_details_kept() {
+    let mock = MockRclone::new();
+    mock.set_onedrive_drives(vec![synclone_rclone::MockOneDrive {
+        id: "b!uPDBgBQwQUGvbM3OSFSodj".into(),
+        name: "OneDrive".into(),
+        drive_type: "personal".into(),
+        root_readable: false,
+    }]);
+    let (plain, details) = failed_sign_in(&mock, "onedrive").await;
+    assert_plain(&plain);
+    assert!(
+        plain.contains("OneDrive") && plain.contains("Nothing was connected"),
+        "{plain}"
+    );
+    assert!(plain.contains("try again"), "says what to try: {plain}");
+    assert!(
+        details.contains("ObjectHandle is Invalid") && details.contains("400"),
+        "{details}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn any_other_failed_sign_in_is_said_plainly_too() {
+    for (message, expect) in [
+        ("dial tcp: lookup api.drime.cloud: no such host", "internet"),
+        ("couldn't list files: 401 Unauthorized: bad token", "not accepted"),
+        ("something nobody has seen before (code 0x1234)", "could not connect"),
+    ] {
+        let mock = MockRclone::new();
+        mock.fail_next_with("config/create", synclone_rclone::ErrorKind::Other, message);
+        let (plain, details) = failed_sign_in(&mock, "drime").await;
+        assert_plain(&plain);
+        assert!(plain.contains(expect), "{expect:?} expected in: {plain}");
+        assert!(plain.contains("Drime"), "{plain}");
+        assert!(details.contains(message), "{details}");
+    }
+}

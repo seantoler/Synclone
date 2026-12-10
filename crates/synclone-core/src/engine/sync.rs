@@ -1081,8 +1081,19 @@ impl Engine {
                 // was seen can write that record back). Until D-051 only
                 // files that had been in sync were waited for, and the
                 // folder was made again in the cloud for the rest.
-                let only_here =
-                    |c: &Item| c.unsyncable.is_some() || (!c.is_dir && c.remote.is_none() && c.synced.is_none());
+                // An entry that was only ever shown (cloud-only) has no
+                // synced state either, but nothing of it is on this
+                // computer: it went with the folder too. Counted as
+                // something to keep, it had every folder of a deleted
+                // tree made again in the cloud, empty (found on 10 Dec by
+                // the test PR #24 lacked, D-053).
+                let only_here = |c: &Item| {
+                    c.unsyncable.is_some()
+                        || (!c.is_dir
+                            && c.remote.is_none()
+                            && c.synced.is_none()
+                            && c.local_state != LocalState::Placeholder)
+                };
                 let waiting: Vec<&Item> = children.iter().filter(|c| !only_here(c)).collect();
                 if !waiting.is_empty() {
                     // Look again shortly. Each of them is looked at for

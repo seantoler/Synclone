@@ -1,8 +1,33 @@
 # Progress
 
-_Last updated: 2026-12-09 (Windows 11 PC session; the 8 Dec retest in a virtual machine, D-051)._
+_Last updated: 2026-12-10 (Windows 11 PC session; OneDrive on a new personal account, D-052; the test-machine runner not started)._
 
-## Current work: what the 8 Dec retest found (D-051), branch `dec8-vm-retest-fixes`
+## Current work: two pieces asked for on 10 Dec, each its own pull request
+
+The owner wants the agent to run the retests itself in the Hyper-V machine "Synclone-Test". Part 1: OneDrive will not connect on a new personal Microsoft account (possible release blocker). Part 2: a runner that drives the test machine.
+
+The machine can be reached since the owner signed in again (HUMAN_TODO 7, done). The agent drives it from this PC: PowerShell Direct with the tester credential, and a scheduled task with an interactive sign-in for whatever must run on tester's desktop. Snapshots made by the agent: "Agent - as found 10 Dec, before the first agent run" and "Agent - three clouds signed in, whole-cloud drives, local build fe5196b (10 Dec)".
+
+### Part 1, branch `onedrive-personal-drive` (D-052)
+
+- [x] **O1** Cause found by reading rclone 1.76.0: Synclone answers rclone's "which drive" question with rclone's default, the first drive of Microsoft's list, and stopped at the error. Fixed: the first drive that can be read is connected. Failing test first, against a stand-in that returns such a list.
+- [x] **O2** A failed sign-in is one plain paragraph; the technical text is under "Details".
+- [x] **O3** Test added for the Personal Vault on a whole drive; it passed without a change (D-052 says what that does and does not show).
+- [x] Checked in the test machine with installers built on this PC from the branch (a6d124a, 030fe42, fe5196b): OneDrive connects; the drive is Microsoft's own drive for the account (same ID as `/me/drive`); a file made in the machine is on onedrive.com (screenshot) and a file made in the cloud appears and opens in the machine. No password was needed: Edge's session was enough.
+- [x] The account's list of drives (the old logs did not hold it; the sign-in now logs it): four "personal" drives, three GUID-named ones with "b!" IDs that cannot be read, and "OneDrive" third. D-052.
+- [x] The Personal Vault on the real OneDrive: quiet, as asked. On the way: its warning is logged once, and a deleted folder is no longer reported with the vault's line. D-052.
+- [x] At the owner's word, the fault with cloud-only entries (D-053) ships in this pull request; checked on the real OneDrive.
+- Last local run: `cargo test --workspace --no-fail-fast`, 59 test binaries, 368 passed, 0 failed; clippy clean.
+
+### Part 2, branch `vm-runner` (on top of Part 1): the runner, not started
+
+- [ ] The runner (restore a snapshot, tester's interactive desktop, copy in an installer and the kit, install, connect, run, copy the report out, one-screen summary).
+- [ ] The kit against a whole cloud for accounts marked as throwaway.
+- [ ] The manual page's steps as scripted checks; a browser automation tool for website-only steps.
+- [x] The three tests PR #24 left out: two engine tests and two layer 3 tests. **One failed on main and found a fault, fixed:** a folder deleted in the cloud that held entries never downloaded was made again in the cloud, empty, with every folder inside it (D-053). Engine tests in `dec8_retest.rs`: 23 passed; layer 3 `dec8_retest.rs`: 3 passed.
+- [ ] How to refresh the snapshots.
+
+## Earlier: what the 8 Dec retest found (D-051), merged as pull request #24
 
 Build #56 (91c3f6a) was retested on 8 Dec in a Hyper-V machine, the kit's first run against real clouds: 41 passed, 4 failed, 1 skipped; all passed on Drime; the installer check 6 of 6; the manual page passed on both drives. Evidence in `target\retest-vm-2026-12-08` (not in the repository). Causes, fixes and what is not known are in D-051.
 
