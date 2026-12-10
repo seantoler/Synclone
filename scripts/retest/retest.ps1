@@ -1780,6 +1780,14 @@ function Invoke-PrepareManual {
             }
             foreach ($f in $mine) {
                 if ($f.State -eq 'cloud') { Set-FreeUpSpace $d $f.Name }
+                elseif ($f.State -eq 'device') {
+                    # A file an earlier run left in the cloud is here as
+                    # cloud-only and was not written again above: opening
+                    # it brings it to this device, as a person would
+                    # (OneDrive's whole cloud, 10 Dec: the step waited 45 s
+                    # for an outlined check nothing was going to give).
+                    if ((Get-Icon $d $f.Name) -eq 1) { [void](Read-RunFile $d $f.Name) }
+                }
                 elseif ($f.State -eq 'kept') {
                     $r = Start-Tool (Join-Path $env:SystemRoot 'System32\attrib.exe') @('+P', '-U', (Get-LocalPath $d $f.Name)) 60
                     if ($r.Code -ne 0 -or $r.Out.Trim()) { throw "Always keep on this device on $($f.Name) was refused: $($r.Out.Trim())" }
