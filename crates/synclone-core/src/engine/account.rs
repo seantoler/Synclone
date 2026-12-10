@@ -77,33 +77,51 @@ impl Engine {
         Ok(())
     }
 
-    /// A drive connected to a cloud that shows nothing at all, and that
-    /// holds nothing either, and has never held anything: a sign-in that
-    /// works may be for another account than the one the user meant (a
-    /// wrong Drime token on 10 Dec showed only an empty folder). Said in
-    /// What needs attention, in plain words; syncing goes on. Gone as soon
-    /// as there is anything on either side, and for good: a drive that
-    /// once had files and is emptied later is the user's doing.
-    pub fn shows_nothing(&self, d: &Drive) -> Result<bool> {
-        if d.state != DriveState::Connected || d.attention.is_some() {
-            return Ok(false);
+    /// A drive that held files in the cloud and whose last full look found
+    /// nothing there at all: the number of files it held. A sign-in that
+    /// works may be for another account than the one meant (D-061). Said
+    /// in What needs attention until anything shows in the cloud again or
+    /// the user says they emptied it ([`Engine::emptied_on_purpose`]). A
+    /// service refusing the account is never read as empty.
+    pub fn shows_nothing(&self, d: &Drive) -> Result<Option<u64>> {
+        if d.state != DriveState::Connected || d.attention.is_some() || self.waiting_for_service(d.id).is_some() {
+            return Ok(None);
         }
-        let seen = format!("had_files:{}", d.id);
-        if self.db.setting(&seen)?.is_some_and(|v| !v.is_empty()) {
-            return Ok(false);
-        }
-        if self.db.listed_at(d.id, &RelPath::root())?.is_none() {
-            return Ok(false);
-        }
-        if !self
+        Ok(self
             .db
-            .subtree(d.id, &RelPath::root())?
-            .into_iter()
-            .all(|i| i.path.is_root())
-        {
-            self.db.set_setting(&seen, "1")?;
-            return Ok(false);
-        }
-        Ok(!self.provider.scan(d)?.iter().any(|e| !e.path.is_root()))
+            .setting(&emptied_key(d.id))?
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0))
     }
+
+    /// After a full look at the cloud (`poll_drive`): `held` files of the
+    /// records were not listed any more. If nothing at all is left in the
+    /// cloud, the drive is marked as showing nothing; anything there
+    /// clears the mark.
+    pub(crate) fn note_cloud_contents(&self, d: &Drive, held: u64) -> Result<()> {
+        let left = self.db.any_in_cloud(d.id)?;
+        let key = emptied_key(d.id);
+        if left {
+            if self.db.setting(&key)?.is_some_and(|v| !v.is_empty()) {
+                self.db.set_setting(&key, "")?;
+            }
+        } else if held > 0 {
+            tracing::warn!(
+                "{}: the cloud shows nothing at all, where it held {held} file(s)",
+                d.display_name
+            );
+            self.db.set_setting(&key, &held.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The user emptied the drive in the cloud themselves: nothing to say.
+    pub fn emptied_on_purpose(&self, id: DriveId) -> Result<()> {
+        self.db.set_setting(&emptied_key(id), "")?;
+        Ok(())
+    }
+}
+
+pub(crate) fn emptied_key(id: DriveId) -> String {
+    format!("emptied:{id}")
 }

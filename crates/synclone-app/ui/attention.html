@@ -54,6 +54,7 @@ function item(a) {
     buttons.push(b);
   }
   if (a.kind === 'failed') buttons.push(el('button', { onclick: () => retry(a.id), text: 'Try again' }));
+  if (a.kind === 'empty') buttons.push(el('button', { onclick: () => rpc('drive.emptied_ok', { drive_id: a.drive_id }).then(load), text: 'I emptied it' }));
   if (a.kind === 'empty') buttons.push(el('button', { onclick: () => invoke('open_window', { page: 'remove', driveId: a.drive_id }), text: 'Remove\u2026' }));
   if (a.kind === 'conflicts') buttons.push(el('button', { onclick: () => invoke('open_window', { page: 'conflicts' }), text: 'Open Conflicts' }));
   const parts = [el('h2', { text: a.title }), el('p', { text: a.text || '' })];

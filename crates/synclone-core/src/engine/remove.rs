@@ -237,7 +237,7 @@ impl Engine {
         self.db.delete_drive(id)?;
         // Drive numbers are used again by the next drive added: nothing
         // kept under this one may carry over to it.
-        self.db.set_setting(&format!("had_files:{id}"), "")?;
+        self.db.set_setting(&super::account::emptied_key(id), "")?;
         self.hold_is_over(id);
         self.forget_account_of(&d)?;
         if deleted_sign_in {

@@ -68,32 +68,46 @@ async fn started(base: &Path, cloud: &Path) -> Arc<Daemon> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_empty_cloud_is_said_and_the_drive_can_be_removed_and_not_imported_again() {
+async fn a_cloud_that_shows_nothing_any_more_is_said_and_the_drive_can_be_removed_and_not_imported_again() {
     let tmp = Tmp::new("empty");
     let cloud = tmp.0.join("cloud");
     std::fs::create_dir_all(&cloud).unwrap();
+    std::fs::write(cloud.join("held.txt"), b"held").unwrap();
     let d = started(&tmp.0, &cloud).await;
     let drive = d.engine.drives().unwrap().into_iter().next().expect("imported");
-    call(&d, "sync", json!({ "drive_id": drive.id })).await.unwrap();
+    d.engine.poll_drive(drive.id).await.unwrap();
+    let attention = |v: Value| -> Vec<Value> {
+        v["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| i["kind"] == "empty")
+            .collect()
+    };
+    assert!(attention(call(&d, "attention", json!({})).await.unwrap()).is_empty());
 
     // rclone's own disk names no account.
     let list = call(&d, "drive.list", json!({})).await.unwrap();
     assert_eq!(list[0]["account"], Value::Null);
 
-    let items = call(&d, "attention", json!({})).await.unwrap();
-    let items = items["items"]
-        .as_array()
-        .cloned()
-        .unwrap_or_else(|| items.as_array().cloned().unwrap());
-    let empty: Vec<_> = items.iter().filter(|i| i["kind"] == "empty").collect();
-    assert_eq!(empty.len(), 1, "{items:?}");
+    // The cloud shows nothing any more.
+    std::fs::remove_file(cloud.join("held.txt")).unwrap();
+    d.engine.poll_drive(drive.id).await.unwrap();
+    let empty = attention(call(&d, "attention", json!({})).await.unwrap());
+    assert_eq!(empty.len(), 1);
+    let text = empty[0]["text"].as_str().unwrap();
     assert!(
-        empty[0]["text"].as_str().unwrap().contains("finds nothing at all"),
-        "{}",
-        empty[0]
+        text.contains("finds nothing at all") && text.contains("was 1 file"),
+        "{text}"
     );
     let status = call(&d, "status", json!({})).await.unwrap();
-    assert_eq!(status["drives_needing_attention"], 1);
+    assert_eq!(status["drives_needing_attention"], 1, "{status}");
+    // "I emptied it".
+    call(&d, "drive.emptied_ok", json!({ "drive_id": drive.id }))
+        .await
+        .unwrap();
+    assert!(attention(call(&d, "attention", json!({})).await.unwrap()).is_empty());
 
     let preview = call(&d, "drive.remove_preview", json!({ "drive_id": drive.id }))
         .await

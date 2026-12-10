@@ -836,6 +836,27 @@ impl Db {
         Ok(())
     }
 
+    /// Whether any record below the drive's top is in the cloud (one row
+    /// read, whatever the drive's size).
+    pub fn any_in_cloud(&self, drive: DriveId) -> DbResult<bool> {
+        self.lock().query_row(
+            "SELECT EXISTS (SELECT 1 FROM items WHERE drive_id = ?1 AND path <> '' AND remote_size IS NOT NULL)",
+            [drive],
+            |r| r.get(0),
+        )
+    }
+
+    /// Files in the cloud below the folder `dir`, counted in the database.
+    pub fn count_files_in_cloud_under(&self, drive: DriveId, dir: &RelPath) -> DbResult<i64> {
+        let prefix = format!("{}/", dir.as_str());
+        self.lock().query_row(
+            "SELECT count(*) FROM items WHERE drive_id = ?1 AND is_dir = 0 AND remote_size IS NOT NULL \
+             AND substr(path, 1, length(?2)) = ?2",
+            rusqlite::params![drive, prefix],
+            |r| r.get(0),
+        )
+    }
+
     pub fn count_items(&self, drive: DriveId) -> DbResult<i64> {
         self.lock()
             .query_row("SELECT count(*) FROM items WHERE drive_id = ?1", [drive], |r| r.get(0))

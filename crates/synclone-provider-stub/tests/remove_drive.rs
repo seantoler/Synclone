@@ -301,18 +301,40 @@ async fn each_drive_shows_the_account_it_is_signed_in_to() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_new_drive_whose_cloud_shows_nothing_says_so_until_there_is_something() {
+async fn a_drive_whose_cloud_suddenly_shows_nothing_says_so_until_there_is_something() {
     let w = world();
-    w.mock.add_remote("empty");
-    let d = w.eng.connect_remote("empty", Some("Empty")).await.unwrap();
-    assert!(!w.eng.shows_nothing(&d).unwrap(), "not before the first look");
+    w.mock.add_remote("mine");
+    // A new, empty drive expects nothing: nothing is said.
+    let d = w.eng.connect_remote("mine", Some("Mine")).await.unwrap();
     w.eng.sync_drive_now(d.id).await.unwrap();
-    assert!(w.eng.shows_nothing(&d).unwrap());
-    w.mock.put("empty:", "now.txt", b"something");
-    w.eng.sync_drive_now(d.id).await.unwrap();
-    assert!(!w.eng.shows_nothing(&d).unwrap());
-    // Emptied later by the user: not said again.
-    w.mock.remove("empty:", "now.txt");
-    w.eng.sync_drive_now(d.id).await.unwrap();
-    assert!(!w.eng.shows_nothing(&d).unwrap());
+    w.eng.poll_drive(d.id).await.unwrap();
+    assert_eq!(w.eng.shows_nothing(&d).unwrap(), None);
+    w.mock.put("mine:", "a.txt", b"a");
+    w.mock.put("mine:", "f/b.txt", b"b");
+    w.eng.poll_drive(d.id).await.unwrap();
+    assert_eq!(w.eng.shows_nothing(&d).unwrap(), None);
+    // The sign-in now sees nothing at all, as one for another account would.
+    w.mock.remove("mine:", "a.txt");
+    w.mock.remove("mine:", "f/b.txt");
+    w.mock.remove("mine:", "f");
+    w.eng.poll_drive(d.id).await.unwrap();
+    assert_eq!(w.eng.shows_nothing(&d).unwrap(), Some(2));
+    // Said until anything shows again.
+    w.eng.poll_drive(d.id).await.unwrap();
+    assert_eq!(w.eng.shows_nothing(&d).unwrap(), Some(2));
+    w.mock.put("mine:", "back.txt", b"back");
+    w.eng.poll_drive(d.id).await.unwrap();
+    assert_eq!(w.eng.shows_nothing(&d).unwrap(), None);
+    // Or until the user says they emptied it.
+    w.mock.remove("mine:", "back.txt");
+    w.eng.poll_drive(d.id).await.unwrap();
+    assert_eq!(w.eng.shows_nothing(&d).unwrap(), Some(1));
+    w.eng.emptied_on_purpose(d.id).unwrap();
+    assert_eq!(w.eng.shows_nothing(&d).unwrap(), None);
+    w.eng.poll_drive(d.id).await.unwrap();
+    assert_eq!(
+        w.eng.shows_nothing(&d).unwrap(),
+        None,
+        "not said again for the same emptiness"
+    );
 }

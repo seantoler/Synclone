@@ -700,8 +700,11 @@ impl Daemon {
                     .iter()
                     .filter(|d| d.state == DriveState::Connected && e.sign_in_needed(d.id).is_some())
                     .count();
-                // A new drive whose cloud shows nothing at all (D-061).
-                let empty = drives.iter().filter(|d| e.shows_nothing(d).unwrap_or(false)).count();
+                // A drive whose cloud shows nothing any more (D-061).
+                let empty = drives
+                    .iter()
+                    .filter(|d| e.shows_nothing(d).ok().flatten().is_some())
+                    .count();
                 let state = headline_state(
                     failed > 0 || conflicts > 0 || unsyncable > 0 || held > 0 || sign_in > 0 || empty > 0,
                     all_paused,
@@ -900,6 +903,12 @@ impl Daemon {
             "drive.remove_preview" => {
                 let d = self.drive_arg(&p)?;
                 serde_json::to_value(e.remove_preview(d.id)?)?
+            }
+            // What needs attention: the drive's cloud was emptied on purpose.
+            "drive.emptied_ok" => {
+                let d = self.drive_arg(&p)?;
+                e.emptied_on_purpose(d.id)?;
+                json!({ "ok": true })
             }
             "drive.remove_for_good" => {
                 let d = self.drive_arg(&p)?;
@@ -1190,10 +1199,10 @@ impl Daemon {
                         }
                     }
                 }
-                // A sign-in that works and sees nothing at all, while the
-                // drive holds nothing either (D-061).
+                // A sign-in that works and sees nothing at all where the
+                // drive held files (D-061).
                 for d in e.drives()? {
-                    if e.shows_nothing(&d).unwrap_or(false) {
+                    if let Some(held) = e.shows_nothing(&d).ok().flatten() {
                         let service = service_name(&d.provider_type);
                         let who = e.account_of(&d).map(|a| format!(" as {}", a.name)).unwrap_or_default();
                         let place = if d.root_path.is_empty() {
@@ -1204,9 +1213,10 @@ impl Daemon {
                         items.push(json!({
                             "kind": "empty",
                             "drive_id": d.id,
-                            "title": format!("{} is empty", d.display_name),
+                            "title": format!("{} shows nothing in the cloud", d.display_name),
                             "text": format!(
-                                "Synclone is signed in to {service}{who} and finds nothing at all {place}. If you expected your files here, this may be another account than the one you meant: remove {} and add it again, signing in to the right account. Nothing has been changed.",
+                                "Synclone is signed in to {service}{who} and finds nothing at all {place}, where there {}. Nothing was deleted from {service}. If you emptied it yourself, choose \u{201c}I emptied it\u{201d}. If you expected your files here, this may be another account than the one you meant: remove {} and add it again, signing in to the right account.",
+                                if held == 1 { "was 1 file".to_string() } else { format!("were {held} files") },
                                 d.display_name
                             ),
                         }));
