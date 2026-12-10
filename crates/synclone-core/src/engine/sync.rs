@@ -344,15 +344,28 @@ impl Engine {
                         .item(drive, &from)?
                         .map(|i| (i.synced, i.remote.and_then(|r| r.id))),
                 };
-                // An earlier rename onto `from` that has not started yet is
+                // An earlier rename onto `from` that has not started yet,
+                // where the cloud still holds another file at `from` (one
+                // deleted here, in Synclone's Trash or with its step waiting), is
                 // folded into this one: the file goes from where it was to
-                // `to` in one step. Run one after the other, the first could
-                // be refused at a name the cloud still holds, such as a file
-                // deleted here and waiting in Synclone's Trash, and the file
-                // then stayed under its first name in the cloud (found next
-                // to issue #31).
+                // `to` in one step. Run one after the other, the first is
+                // refused at that name, and the file stayed under its first
+                // name in the cloud (found next to issue #31). Any other
+                // renames in a row still run one after the other, oldest
+                // first (D-056).
                 let mut from = from;
-                if let Some(o) = earlier.filter(|o| o.state == "pending") {
+                let taken_in_cloud = self
+                    .db
+                    .trash(Some("pending"))?
+                    .iter()
+                    .any(|t| t.drive_id == drive && t.path == from)
+                    || self.db.item(drive, &from)?.is_some_and(|i| i.synced.is_some())
+                    || self
+                        .db
+                        .ops_for(drive)?
+                        .iter()
+                        .any(|o| o.path == from && o.kind != "move" && o.state != "failed");
+                if let Some(o) = earlier.filter(|o| o.state == "pending" && taken_in_cloud) {
                     let first = o.payload.get("from").and_then(|f| f.as_str()).and_then(RelPath::new);
                     if let Some(first) = first {
                         if self.db.take_pending_op(o.id)? {

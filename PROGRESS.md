@@ -1,8 +1,17 @@
 # Progress
 
-_Last updated: 2026-12-10 (Windows 11 PC session; OneDrive on a new personal account, D-052; the test-machine runner not started)._
+_Last updated: 2026-12-10 (post-release batch 1 under way)._
 
-## Current work: two pieces asked for on 10 Dec, each its own pull request
+## Current work: post-release batch 1 (asked 10 Dec, after alpha.1)
+
+Three pull requests, merged only at the owner's word, then one round in the test machine on the combined build. No tag, publish or release.
+
+- **PR 1, #32, branch `fix-31-rename-onto-trashed`:** issue #31 fixed (D-059): a rename now wins its name in a batch; the pending rename is used for what the file was; and two renames in a row are folded into one, but only where the cloud still holds another file at the middle name (a Trash entry, a synced record, or a step waiting there). Any other renames in a row still run one after the other (D-056). The first CI run failed on `rename_races` (the folding was broader then); that is why it is narrower. Version 0.1.0-alpha.2 (D-058). Kit: check 10 (#31), 6a/6b split with N/A, holds and throttling stop a service's part (D-060).
+- **PR 2, branch `remove-drive` (on PR 1):** Remove a drive and the account per drive (D-061). Kit check 11.
+- **PR 3 (on PR 1): progress.** Not started yet when this was written: per-file progress in the engine, service, `cfctl status`, the tray and Recent activity; Explorer's progress and the "8.00 GB" figure.
+- Then: the round on the combined build from the snapshot "Agent - three clouds, one-folder drives, build fe5196b (10 Dec, OneDrive back)", with the upgrade over alpha.1.
+
+## Earlier: two pieces asked for on 10 Dec, each its own pull request
 
 The owner wants the agent to run the retests itself in the Hyper-V machine "Synclone-Test". Part 1: OneDrive will not connect on a new personal Microsoft account (possible release blocker). Part 2: a runner that drives the test machine.
 
