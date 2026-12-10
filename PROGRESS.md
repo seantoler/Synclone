@@ -62,6 +62,8 @@ Known failures and findings of those rounds, **not fixed** (not part of this wor
 - [x] **The CI test that timed out three times by 8 Dec (D-051), and on #29:** the check of a deleted drive folder was put off again by every waiting step, forever while a few waited out of step. Fixed; engine test (failed before).
 - [x] **2d on Drime (round `20261209-232213`):** a rename ran before an older one of the same file that was waiting its turn. Fixed; engine test (failed before). Logging added for the exact trigger.
 - [x] **The kit told to slow down:** Drime's 429 to the kit failed check 5 and was not in the summary; now asked again after a pause and counted.
+- [x] **Memory (D-057):** the run stopped for low memory was 24 compilers (17.9 GB) and 17 linkers (8.6 GB) at once beside the 8 GB test machine; the tests stay flat. Builds capped at 8 jobs here; the runner shuts the machine down after a round and starts none during a build.
+- [x] **Round `20261210-011913`** (local build 3158540, three clouds, both modes): **passed**. Installer check 4 of 4. Desktop checks all passed (Google 6, Drime 8, OneDrive 5 and 1 skipped, machine 2) in both modes. Kit, both modes: Google 22 passed, 1 skipped; Drime 22 passed, 1 inconclusive (6a); OneDrive 21 passed, 1 skipped. 8a and 2d passed on every drive; the new log shows renames of the chain waiting for the older one, and no "not in the cloud yet". No service asked Synclone or the kit for a slower pace or refused.
 - [ ] **Open, found on the way:** a POSIX-style rename between two drives' folders is seen as a delete (the cloud keeps the file; it shows in Synclone's Trash).
 
 ## Earlier: what the 8 Dec retest found (D-051), merged as pull request #24
