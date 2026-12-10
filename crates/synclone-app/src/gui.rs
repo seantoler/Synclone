@@ -296,6 +296,10 @@ async fn refresh_menu(app: &AppHandle, st: &AppState) {
             let state = s["state"].as_str().unwrap_or("");
             let pending = s["pending"].as_i64().unwrap_or(0);
             let head = match state {
+                // Bytes moving: what and how far (D-062).
+                "Syncing" if s["transfer_line"].is_string() => {
+                    format!("{APP_NAME} — {}", s["transfer_line"].as_str().unwrap_or(""))
+                }
                 "Syncing" => format!(
                     "{APP_NAME} — Syncing {pending} item{}…",
                     if pending == 1 { "" } else { "s" }

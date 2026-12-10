@@ -47,8 +47,13 @@
   cloud. Without this switch, and for every drive without the mark, only
   drives on a folder named _synclone-test are accepted, as before.
 
+.PARAMETER LargeFile
+  Also check 12: a large file there and back (sizes per service: Drime and
+  Google Drive 4097 MB, OneDrive 1024 MB, -Local 64 MB), with free space
+  looked at first, progress, File Explorer's copy dialog, and the hash.
+
 .PARAMETER LargeFileMB
-  Also upload a file of this many MB and time it (off by default).
+  Check 12 with this size for every drive instead.
 
 .PARAMETER KeepRunFolder
   Leave the run's subfolders (here and in the cloud) for inspection.
@@ -62,7 +67,7 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File retest.ps1
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File retest.ps1 -Drives Drime_synclone-test -LargeFileMB 200
+  powershell -ExecutionPolicy Bypass -File retest.ps1 -Drives Drime_synclone-test -LargeFile
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\retest\retest.ps1 -Local -ServiceExe target\debug\synclonectl.exe
 #>
@@ -70,6 +75,7 @@
 param(
     [string[]]$Drives,
     [int]$LargeFileMB = 0,
+    [switch]$LargeFile,
     [switch]$KeepRunFolder,
     # Make (or remove) the folder _retest-manual in each test drive, with the
     # files the manual checks start from, each showing the icon its step needs.
@@ -137,6 +143,7 @@ $script:Paused = @{}
 $script:Disconnected = @{}
 $script:Renamed = @{}
 $script:Notes = New-Object System.Collections.ArrayList
+$script:LargeDone = New-Object System.Collections.ArrayList
 $script:Scale = [Math]::Max(0.2, $TimeoutScale)
 # Split here too: through powershell -File (the runner, Bash) the list
 # arrives as one text, '11,12,9', and nothing matched it (10 Dec).
@@ -153,7 +160,7 @@ $script:TestAccountRecord = Read-TestAccountRecord $TestAccounts
 $script:AllowedMethods = @(
     'status', 'drive.list', 'settings.get', 'activity', 'ops', 'attention', 'trash.list', 'conflicts.list',
     'sync', 'drive.pause', 'drive.resume', 'drive.remove', 'drive.connect', 'trash.restore', 'trash.empty',
-    'conflicts.resolve', 'cloud.calls', 'drive.remove_preview', 'drive.remove_for_good', 'drive.emptied_ok'
+    'conflicts.resolve', 'cloud.calls', 'drive.remove_preview', 'drive.remove_for_good', 'drive.emptied_ok', 'transfers'
 )
 
 function Say([string]$text) {
@@ -1381,17 +1388,6 @@ function Start-Check6 {
                 $c.Bytes = New-Bytes (5 * 1024 * 1024 + 91) 16
                 Write-RunFile $d 'c6/picture.bin' $c.Bytes
             }
-            if ($LargeFileMB -gt 0) {
-                $p = Get-LocalPath $d 'c6/large.bin'
-                New-RunFolder $d 'c6'
-                $fs = [IO.File]::Create($p)
-                try {
-                    $rng = New-Object System.Random(17)
-                    $block = New-Object byte[] (1024 * 1024)
-                    for ($i = 0; $i -lt $LargeFileMB; $i++) { $rng.NextBytes($block); $fs.Write($block, 0, $block.Length) }
-                } finally { $fs.Dispose() }
-                $c.LargeAt = Get-Now
-            }
         } catch { $c.Fail = "$($_.Exception.Message)" }
     }
     foreach ($d in $script:AllDrives) {
@@ -1451,27 +1447,181 @@ function Complete-Check6 {
             Add-Result '6b' $d.Name 'SKIP' 0 $titleB 'not looked at: 6a failed'
         }
     }
-    if ($LargeFileMB -le 0) { return }
-    $title = "A file of $LargeFileMB MB: uploaded, timed, not read back"
-    foreach ($d in $script:AllDrives) {
-        $c = $d.Store.C6
-        if ($d.Broken) { Add-Result '6b' $d.Name 'SKIP' 0 $title "not run: $($d.Broken)"; continue }
-        try {
-            if ($c.Fail) { throw $c.Fail }
-            $size = [int64]$LargeFileMB * 1024 * 1024
-            Wait-Uploaded $d 'c6/large.bin' $size $c.Mark ([Math]::Max(600, $LargeFileMB * 20))
-            $up = @(Get-Act $d 'c6/large.bin' 'upload' $c.Mark)[0]
-            $took = [Math]::Max(0.1, ([DateTimeOffset]::FromUnixTimeMilliseconds([int64]$up.at).LocalDateTime - $c.LargeAt).TotalSeconds)
-            Wait-Quiet (Get-Now) 20
-            Invoke-Refresh $d
-            $dl = @(Get-Act $d 'c6/large.bin' 'download' $c.Mark)
-            Assert ($dl.Count -eq 0) 'it was downloaded again after its upload'
-            $compared = @(Get-LogLines $c.LogFrom @("$(Get-DrivePath 'c6')/large.bin") 0 | Where-Object { $_ -like '*its content was compared with what was synced*' })
-            Assert ($compared.Count -eq 0) "its content was read back and compared: $($compared[0])"
-            Add-Result '6b' $d.Name 'PASS' $took $title ("{0:0} s from saved to uploaded, {1:0.0} MB/s (includes the usual short wait before an upload starts); not read back" -f $took, ($LargeFileMB / $took))
-        } catch {
-            Add-Result '6b' $d.Name 'FAIL' ((Get-Now) - $c.T0).TotalSeconds $title "$($_.Exception.Message)" (Get-FailureContext $d $c.Mark $c.LogFrom 'c6')
+}
+
+# 12. A large file there and back (D-062): free space looked at first;
+# written here with its SHA-256; uploaded (timed, with the percentages
+# Synclone's service reports); freed up; copied back by File Explorer's
+# own copy (the copy dialog's remaining-size figure read through UI
+# Automation; not in -Local, which never opens windows); the hash
+# compared. Sizes per service, and why: Drime and Google Drive 4097 MB,
+# past 4 GiB, where 32-bit byte counts wrap (the owner's 3.9 GB audiobook
+# is just under it; both accounts have 10 GB or more free); OneDrive
+# 1024 MB, as the account has 5 GB in all, both modes run, and deleted
+# files count against it until its recycle bin is emptied; -Local 64 MB.
+# -LargeFileMB sets one size for all. Off unless -LargeFile is given.
+function Get-LargeFileMB($D) {
+    if ($LargeFileMB -gt 0) { return $LargeFileMB }
+    if ($script:LocalMode) { return 64 }
+    switch ($D.Type) { 'onedrive' { return 1024 } default { return 4097 } }
+}
+
+# Free bytes in the drive's cloud, or $null where the service does not say.
+function Get-CloudFree($D) {
+    $r = Invoke-Rclone @('about', '--json', "$($D.Remote):") 120
+    if ($r.Code -ne 0) { return $null }
+    try { $j = $r.Out | ConvertFrom-Json; if ($null -ne $j.free) { return [int64]$j.free } } catch { }
+    return $null
+}
+
+# The figures in File Explorer's copy dialog: every text of its window.
+function Get-CopyDialogTexts {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $root = [Windows.Automation.AutomationElement]::RootElement
+    $cond = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ClassNameProperty, 'OperationStatusWindow')
+    $out = @()
+    foreach ($w in @($root.FindAll([Windows.Automation.TreeScope]::Children, $cond))) {
+        foreach ($e in @($w.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition))) {
+            $n = "$($e.Current.Name)".Trim()
+            if ($n) { $out += $n }
         }
+    }
+    return $out
+}
+
+# The percentages Synclone's service reports for a file now.
+function Get-TransferPercent($D, [string]$Name, [string]$Direction) {
+    try {
+        foreach ($t in @(Invoke-Rpc 'transfers')) {
+            if ($t -and "$($t.name)" -eq $Name -and "$($t.direction)" -eq $Direction -and [int64]$t.drive_id -eq $D.Id) { return [int]$t.percent }
+        }
+    } catch { }
+    return $null
+}
+
+function Invoke-Check12 {
+    if (-not $LargeFile -and $LargeFileMB -le 0) { return }
+    if (-not (Test-Wanted '12')) { return }
+    foreach ($d in $script:AllDrives) {
+        $mb = Get-LargeFileMB $d
+        $size = [int64]$mb * 1024 * 1024
+        $title = "A file of $mb MB there and back: upload, free up space, copy back; progress and hash"
+        if ($d.Broken) { Add-Result '12' $d.Name 'SKIP' 0 $title "not run: $($d.Broken)"; continue }
+        $t0 = Get-Date
+        $mark = Get-ActivityMark
+        $logFrom = Get-LogLength
+        $rel = 'c12/large.bin'
+        $back = Join-Path $script:OutDir "large copied back $($d.Id).bin"
+        try {
+            # Free space first: here, the file, its copy back and room to spare.
+            $vol = New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($d.Folder))
+            $needHere = 2 * $size + 2GB
+            if ($vol.AvailableFreeSpace -lt $needHere) {
+                Add-Result '12' $d.Name 'N/A' 0 $title ("this PC has {0:0.0} GB free; the check needs {1:0.0} GB" -f ($vol.AvailableFreeSpace / 1GB), ($needHere / 1GB)); continue
+            }
+            $free = if ($script:LocalMode) { $null } else { Get-CloudFree $d }
+            if ($null -ne $free -and $free -lt ($size + 512MB)) {
+                Add-Result '12' $d.Name 'N/A' 0 $title ("the cloud has {0:0.0} GB free; the check needs {1:0.0} GB" -f ($free / 1GB), (($size + 512MB) / 1GB)); continue
+            }
+            $freeText = if ($null -eq $free) { 'the service does not say its free space' } else { "{0:0.0} GB free in the cloud" -f ($free / 1GB) }
+            # Written here, hashed as it is written.
+            New-RunFolder $d 'c12'
+            $p = Get-LocalPath $d $rel
+            $sha = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+            $fs = [IO.File]::Create($p)
+            try {
+                $rng = New-Object System.Random(12)
+                $block = New-Object byte[] (1024 * 1024)
+                for ($i = 0; $i -lt $mb; $i++) { $rng.NextBytes($block); $fs.Write($block, 0, $block.Length); $sha.AppendData($block) }
+            } finally { $fs.Dispose() }
+            $want = ([BitConverter]::ToString($sha.GetHashAndReset())).Replace('-', '')
+            $savedAt = Get-Date
+            # Uploaded: timed, with what the service says on the way.
+            $upSeen = New-Object System.Collections.ArrayList
+            $until = (Get-Date).AddSeconds([Math]::Max(900, $mb * 3) * $script:Scale)
+            while (@(Get-Act $d $rel 'upload' $mark).Count -lt 1) {
+                if ((Get-Date) -gt $until) { throw "no ""Uploaded"" entry for $rel after $([int]((Get-Date) - $savedAt).TotalSeconds) s" }
+                $pc = Get-TransferPercent $d 'large.bin' 'upload'
+                if ($null -ne $pc -and ($upSeen.Count -eq 0 -or $upSeen[$upSeen.Count - 1] -ne $pc)) { [void]$upSeen.Add($pc) }
+                Start-Sleep -Seconds 2
+            }
+            $up = @(Get-Act $d $rel 'upload' $mark)[0]
+            $upSecs = [Math]::Max(0.1, ([DateTimeOffset]::FromUnixTimeMilliseconds([int64]$up.at).LocalDateTime - $savedAt).TotalSeconds)
+            Wait-Until { (Get-CloudFiles $d 'c12')['large.bin'] -eq $size } -TimeoutSec 120 -What "$rel in the cloud with $size bytes" -Detail { Show-Cloud $d 'c12' } -EveryMs 2000
+            for ($i = 1; $i -lt $upSeen.Count; $i++) { Assert ($upSeen[$i] -ge $upSeen[$i - 1]) "the upload's progress went backwards: $($upSeen -join ', ')" }
+            Assert (@($upSeen | Where-Object { $_ -gt 100 }).Count -eq 0) "the upload's progress passed 100: $($upSeen -join ', ')"
+            # Freed up, then copied back.
+            Wait-Icon $d $rel @(2, 3) 'after its upload'
+            Set-FreeUpSpace $d $rel
+            Wait-Until { Test-CloudOnly $d $rel } -TimeoutSec 120 -What 'the file to be cloud-only after Free up space'
+            Remove-Item -LiteralPath $back -Force -ErrorAction SilentlyContinue
+            $downSeen = New-Object System.Collections.ArrayList
+            $dialog = New-Object System.Collections.ArrayList
+            $copyAt = Get-Date
+            if ($script:LocalMode) {
+                # No windows in -Local: the same download, by a plain read.
+                $job = Start-Job -ScriptBlock { param($a, $b) [IO.File]::Copy($a, $b) } -ArgumentList $p, $back
+            } else {
+                # File Explorer's own copy, with its dialog.
+                $back = Join-Path (Join-Path $script:OutDir 'c12 copy') 'large.bin'
+                [void](New-Item -ItemType Directory -Path (Split-Path $back -Parent) -Force)
+                Remove-Item -LiteralPath $back -Force -ErrorAction SilentlyContinue
+                $job = Start-Job -ScriptBlock {
+                    param($a, $dir)
+                    $sh = New-Object -ComObject Shell.Application
+                    $sh.NameSpace($dir).CopyHere($a, 0)
+                    $leaf = Split-Path $a -Leaf
+                    $until = (Get-Date).AddHours(3)
+                    while ((Get-Date) -lt $until) {
+                        Start-Sleep -Seconds 1
+                        $f = Join-Path $dir $leaf
+                        if ((Test-Path -LiteralPath $f) -and (Get-Item -LiteralPath $f).Length -eq (Get-Item -LiteralPath $a).Length) {
+                            try { $s = [IO.File]::Open($f, 'Open', 'Read', 'None'); $s.Dispose(); break } catch { }
+                        }
+                    }
+                } -ArgumentList $p, (Split-Path $back -Parent)
+            }
+            $until = (Get-Date).AddSeconds([Math]::Max(900, $mb * 3) * $script:Scale)
+            while ($job.State -eq 'Running') {
+                if ((Get-Date) -gt $until) { Stop-Job $job; throw "the copy back did not finish in $([int]((Get-Date) - $copyAt).TotalSeconds) s" }
+                $pc = Get-TransferPercent $d 'large.bin' 'download'
+                if ($null -ne $pc -and ($downSeen.Count -eq 0 -or $downSeen[$downSeen.Count - 1] -ne $pc)) { [void]$downSeen.Add($pc) }
+                if (-not $script:LocalMode) {
+                    foreach ($x in @(Get-CopyDialogTexts)) { if ($x -match '\d' -and -not $dialog.Contains($x)) { [void]$dialog.Add($x) } }
+                }
+                Start-Sleep -Milliseconds 1500
+            }
+            Receive-Job $job -ErrorAction Stop | Out-Null
+            Remove-Job $job
+            $downSecs = [Math]::Max(0.1, ((Get-Date) - $copyAt).TotalSeconds)
+            for ($i = 1; $i -lt $downSeen.Count; $i++) { Assert ($downSeen[$i] -ge $downSeen[$i - 1]) "the download's progress went backwards: $($downSeen -join ', ')" }
+            $got = (Get-FileHash -LiteralPath $back -Algorithm SHA256).Hash
+            Assert ($got -eq $want) "the copy back differs: SHA-256 $got, written $want"
+            $remaining = @($dialog | Where-Object { $_ -match '\(\s*[\d.,]+\s*[KMGT]?B\s*\)' -or $_ -match 'remaining' })
+            $explorer = if ($script:LocalMode) { 'Explorer''s dialog not looked at in -Local' } elseif ($remaining.Count) { "Explorer's dialog: $($remaining[0])" } else { "Explorer's dialog: no remaining-size figure read (texts: $((@($dialog | Select-Object -First 6)) -join ' | '))" }
+            $note = ("{0}; up {1:0} s, {2:0.0} MB/s, service said {3}%; back {4:0} s, {5:0.0} MB/s, service said {6}%; {7}; SHA-256 matches" -f $freeText, $upSecs, ($mb / $upSecs), ($(if ($upSeen.Count) { $upSeen -join ', ' } else { 'nothing (too quick)' })), $downSecs, ($mb / $downSecs), ($(if ($downSeen.Count) { $downSeen -join ', ' } else { 'nothing (too quick)' })), $explorer)
+            Add-Result '12' $d.Name 'PASS' ((Get-Date) - $t0).TotalSeconds $title $note
+            [void]$script:LargeDone.Add($d)
+        } catch {
+            Add-Result '12' $d.Name 'FAIL' ((Get-Date) - $t0).TotalSeconds $title "$($_.Exception.Message)" (Get-FailureContext $d $mark $logFrom 'c12')
+        } finally {
+            Remove-Item -LiteralPath $back -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# After the cleanup: the large files also leave each service's own trash,
+# only in accounts marked as made for testing (the mark at the top of the
+# cloud), where everything may be deleted. Elsewhere it is left, and said.
+function Clear-LargeFromServiceTrash {
+    foreach ($d in @($script:LargeDone)) {
+        if ($script:LocalMode) { continue }
+        $m = Invoke-Rclone @('lsf', '--files-only', '--max-depth', '1', '--include', "/$($script:ThrowawayMark)", "$($d.Remote):") 120
+        $marked = $m.Code -eq 0 -and @($m.Out -split "`r?`n" | Where-Object { $_.Trim() -eq $script:ThrowawayMark }).Count -eq 1
+        if (-not $marked) { [void]$script:Notes.Add("$($d.Name): the large file is in the service's own trash; the account is not marked as made for testing, so the kit did not empty it"); continue }
+        $r = Invoke-Rclone @('cleanup', "$($d.Remote):") 600
+        if ($r.Code -eq 0) { [void]$script:Notes.Add("$($d.Name): the service's own trash emptied after the large file (a test account)") }
+        else { [void]$script:Notes.Add("$($d.Name): could not empty the service's own trash: $(Get-LastLine $r.Err)") }
     }
 }
 
@@ -2134,7 +2284,7 @@ function Write-Report {
     [void]$out.Add($(if ($script:LocalMode) { 'Mode: LOCAL TEST DRIVES (rclone''s local backend, a developer build; no cloud account)' } else { 'Mode: the installed Synclone and its connected test drives' }))
     foreach ($l in $script:BuildLines) { [void]$out.Add($l) }
     $opts = @()
-    if ($LargeFileMB -gt 0) { $opts += "large file $LargeFileMB MB" }
+    if ($LargeFileMB -gt 0) { $opts += "large file $LargeFileMB MB" } elseif ($LargeFile) { $opts += 'large file (sizes per service)' }
     if ($KeepRunFolder) { $opts += 'run folder kept' }
     if ($script:Only) { $opts += "only checks $($script:Only -join ', ')" }
     if ($opts.Count) { [void]$out.Add("Options: $($opts -join '; ')") }
@@ -2177,6 +2327,7 @@ if ($PrepareManual -or $RemoveManual) {
             $exit = [int]((Invoke-PrepareManual) -gt 0)
         } else {
             Invoke-Cleanup
+            Clear-LargeFromServiceTrash
             $exit = [int](@($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count -gt 0)
         }
     } catch {
@@ -2204,6 +2355,7 @@ try {
     Invoke-Check7
     Invoke-Check8
     Invoke-Check10
+    Invoke-Check12
     Invoke-Check11
     Complete-Check6
 } catch {

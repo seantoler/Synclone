@@ -127,6 +127,9 @@ pub struct LocalEntry {
 }
 
 pub trait Provider: Send + Sync {
+    /// Where to record the progress of downloads the provider serves
+    /// itself (Windows: a file opened from a cloud-only placeholder).
+    fn attach_transfers(&self, _transfers: std::sync::Arc<crate::engine::progress::Transfers>) {}
     /// Create the drive's top-level folder.
     fn register_drive(&self, drive: &Drive) -> ProviderResult<()>;
     /// Remove the drive's local folder. Never touches remote data.

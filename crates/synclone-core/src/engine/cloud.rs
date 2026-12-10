@@ -370,7 +370,26 @@ impl Cloud<'_> {
         self.not_paused()?;
         let p = self.path(rel)?;
         self.gate()?;
-        self.seen(self.api.copyfile(dir, name, &self.d.fs(), &p).await)
+        let size = std::fs::metadata(std::path::Path::new(dir).join(name))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let t = self.eng.transfers.start(
+            self.d.id,
+            &self.d.display_name,
+            rel,
+            super::progress::Direction::Upload,
+            size,
+            None,
+        );
+        let r = self.seen(
+            self.api
+                .copyfile_watched(dir, name, &self.d.fs(), &p, &|done, total| t.update(done, total))
+                .await,
+        );
+        if r.is_ok() {
+            t.finished();
+        }
+        r
     }
 
     /// Download `rel` to the local file `dir/name`.
@@ -378,7 +397,31 @@ impl Cloud<'_> {
         self.not_paused()?;
         let p = self.path(rel)?;
         self.gate()?;
-        self.seen(self.api.copyfile(&self.d.fs(), &p, dir, name).await)
+        let size = self
+            .db
+            .item(self.d.id, rel)
+            .ok()
+            .flatten()
+            .and_then(|i| i.remote)
+            .map(|r| r.size.max(0) as u64)
+            .unwrap_or(0);
+        let t = self.eng.transfers.start(
+            self.d.id,
+            &self.d.display_name,
+            rel,
+            super::progress::Direction::Download,
+            size,
+            None,
+        );
+        let r = self.seen(
+            self.api
+                .copyfile_watched(&self.d.fs(), &p, dir, name, &|done, total| t.update(done, total))
+                .await,
+        );
+        if r.is_ok() {
+            t.finished();
+        }
+        r
     }
 
     /// Copy `rel` of this drive to `to` of drive `dst`, cloud to cloud

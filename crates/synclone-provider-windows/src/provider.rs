@@ -104,6 +104,11 @@ pub(crate) struct Inner {
     /// Background downloads refused lately (path key → when), so Recent
     /// activity says so once, not for every retry of a search indexer.
     pub refused: Mutex<HashMap<String, std::time::Instant>>,
+    /// Where downloads served here are recorded with their bytes (D-062).
+    pub transfers: std::sync::OnceLock<Arc<synclone_core::engine::progress::Transfers>>,
+    /// Progress reports handed to Windows (CfReportProviderProgress), for
+    /// the layer 3 test of Explorer's progress.
+    pub progress_reports: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for Inner {
@@ -530,6 +535,8 @@ impl WindowsProvider {
             pins: Default::default(),
             list_wait: cfg.list_wait,
             refused: Default::default(),
+            transfers: Default::default(),
+            progress_reports: Default::default(),
         });
         let conn = Session::new()
             .connect(&root, Filter { inner: inner.clone() })
@@ -684,7 +691,18 @@ impl Drop for WindowsProvider {
     }
 }
 
+impl WindowsProvider {
+    /// Progress reports handed to Windows so far.
+    pub fn progress_reports(&self) -> u64 {
+        self.inner.progress_reports.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 impl Provider for WindowsProvider {
+    fn attach_transfers(&self, transfers: Arc<synclone_core::engine::progress::Transfers>) {
+        let _ = self.inner.transfers.set(transfers);
+    }
+
     fn disconnect(&self) {
         self.conn.lock().unwrap().take();
     }

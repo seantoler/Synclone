@@ -39,6 +39,7 @@ impl Filter {
         ticket: &ticket::FetchData,
         size: u64,
         cancel: &AtomicBool,
+        recorded: Option<&synclone_core::engine::progress::TransferHandle>,
         mut next: impl FnMut() -> Result<Option<Vec<u8>>>,
     ) -> Result<()> {
         let mut buf: Vec<u8> = Vec::with_capacity(CHUNK * 2);
@@ -63,7 +64,12 @@ impl Filter {
                 done += n as u64;
                 buf.drain(..n);
                 // Explorer's progress bar; also keeps the request alive.
-                let _ = ticket.report_progress(size, done);
+                if ticket.report_progress(size, done).is_ok() {
+                    self.inner.progress_reports.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(t) = recorded {
+                    t.update(done, size);
+                }
             }
         }
         if done != size {
@@ -75,7 +81,7 @@ impl Filter {
     fn serve_staged(&self, ticket: &ticket::FetchData, staged: &Path, size: u64, cancel: &AtomicBool) -> Result<()> {
         let mut f = std::fs::File::open(staged)?;
         let mut chunk = vec![0u8; CHUNK];
-        self.transfer(ticket, size, cancel, move || {
+        self.transfer(ticket, size, cancel, None, move || {
             let n = f.read(&mut chunk)?;
             Ok((n > 0).then(|| chunk[..n].to_vec()))
         })
@@ -88,6 +94,7 @@ impl Filter {
         rel: &RelPath,
         size: u64,
         cancel: &AtomicBool,
+        by: Option<String>,
     ) -> Result<()> {
         let inner = &self.inner;
         let path = d.remote_path(rel);
@@ -109,11 +116,27 @@ impl Filter {
             );
         }
         let rt = inner.rt.clone();
-        self.transfer(ticket, size, cancel, move || {
+        // Recorded for the tray and Recent activity (D-062); Synclone's own
+        // downloads (staged) are recorded where the engine makes them.
+        let recorded = inner.transfers.get().map(|t| {
+            t.start(
+                d.id,
+                &d.display_name,
+                rel,
+                synclone_core::engine::progress::Direction::Download,
+                size,
+                by.clone(),
+            )
+        });
+        let r = self.transfer(ticket, size, cancel, recorded.as_ref(), move || {
             rt.block_on(reader.chunk())
                 .map(|c| c.map(|b| b.to_vec()))
                 .map_err(|e| anyhow!("{e}"))
-        })
+        });
+        if let (Ok(()), Some(t)) = (&r, recorded) {
+            t.finished();
+        }
+        r
     }
 
     /// After Windows filled a placeholder by itself, tell the engine once
@@ -262,7 +285,7 @@ impl SyncFilter for Filter {
         let located = self.inner.locate(&path);
         let r = match (&staged, &located) {
             (Some(s), _) => self.serve_staged(&ticket, s, size, &cancel),
-            (None, Some((d, rel))) => self.serve_remote(&ticket, d, rel, size, &cancel),
+            (None, Some((d, rel))) => self.serve_remote(&ticket, d, rel, size, &cancel, by.clone()),
             (None, None) => Err(anyhow!("{} is not in a connected cloud drive", path.display())),
         };
         self.inner.cancels.lock().unwrap().remove(&req.file_id());

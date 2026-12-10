@@ -231,6 +231,27 @@ fn print(cmd: &str, v: &Value, raw: bool) {
                 human_size(v["trash"]["total_size"].as_i64().unwrap_or(0))
             );
             println!("  conflicts: {}", v["conflicts"]);
+            for t in v["transfers"].as_array().cloned().unwrap_or_default() {
+                let total = t["total"].as_u64().unwrap_or(0);
+                println!(
+                    "  {} {} in {}: {} of {} ({}%, {})",
+                    if t["direction"] == "upload" {
+                        "uploading"
+                    } else {
+                        "downloading"
+                    },
+                    t["path"].as_str().unwrap_or(""),
+                    t["drive"].as_str().unwrap_or(""),
+                    human_size(t["done"].as_i64().unwrap_or(0)),
+                    if total > 0 {
+                        human_size(total as i64)
+                    } else {
+                        "?".into()
+                    },
+                    t["percent"],
+                    t["state"].as_str().unwrap_or("")
+                );
+            }
         }
         "drive.list" => {
             let a = v.as_array().cloned().unwrap_or_default();

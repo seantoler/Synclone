@@ -366,6 +366,20 @@ pub struct Stats {
     pub last_error: Option<String>,
     #[serde(default)]
     pub transfers: i64,
+    /// Files moving now (absent with `short`).
+    #[serde(default)]
+    pub transferring: Vec<Transferring>,
+}
+
+/// One entry of `core/stats`' `transferring`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Transferring {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub bytes: i64,
+    #[serde(default)]
+    pub size: i64,
 }
 
 /// `config/paths`.

@@ -81,6 +81,18 @@ pub trait RcloneApi: Send + Sync {
     // ---- writing (counted by the mock; see REMOTE_WRITE_CALLS) ----
     /// Copy one file. Either side may be local (an absolute directory as `fs`).
     async fn copyfile(&self, src_fs: &str, src_remote: &str, dst_fs: &str, dst_remote: &str) -> Result<()>;
+    /// [`copyfile`](Self::copyfile), telling `progress` (bytes done, total
+    /// bytes; total 0 while not known) as it goes, at most twice a second.
+    async fn copyfile_watched(
+        &self,
+        src_fs: &str,
+        src_remote: &str,
+        dst_fs: &str,
+        dst_remote: &str,
+        _progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<()> {
+        self.copyfile(src_fs, src_remote, dst_fs, dst_remote).await
+    }
     async fn movefile(&self, src_fs: &str, src_remote: &str, dst_fs: &str, dst_remote: &str) -> Result<()>;
     async fn deletefile(&self, fs: &str, remote: &str) -> Result<()>;
     async fn mkdir(&self, fs: &str, remote: &str) -> Result<()>;
