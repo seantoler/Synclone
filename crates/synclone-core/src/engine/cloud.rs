@@ -18,6 +18,9 @@ use super::Engine;
 use crate::scope;
 use crate::types::{Drive, RelPath};
 
+/// The waits before making a folder is asked again; see [`Cloud::mkdir`].
+const MKDIR_WAITS_MS: [u64; 2] = [500, 1500];
+
 pub struct Cloud<'a> {
     api: &'a dyn RcloneApi,
     db: &'a crate::db::Db,
@@ -96,10 +99,43 @@ impl Cloud<'_> {
         Ok(self.api.fsinfo(&self.d.fs()).await?)
     }
 
+    /// Make the folder `rel`, with the folders above it.
+    ///
+    /// "Not found" in answer to making something can only be about the
+    /// folder it goes in, and rclone makes that one first: so the service
+    /// does not know yet what it was just given. OneDrive answered so on
+    /// 10 Dec ("itemNotFound: Item not found", a folder inside a folder
+    /// made a moment before; D-055), the answer was read as final like any
+    /// "not found", and the folder stood in "What needs attention" until
+    /// the next look made it. Asked again here after a short wait, twice;
+    /// an answer that still stands is passed on as one to try again later,
+    /// never as final.
     pub async fn mkdir(&self, rel: &RelPath) -> Result<(), CloudError> {
         self.not_paused()?;
         let p = self.path(rel)?;
-        Ok(self.api.mkdir(&self.d.fs(), &p).await?)
+        let mut waits = MKDIR_WAITS_MS.iter();
+        loop {
+            match self.api.mkdir(&self.d.fs(), &p).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.is_not_found() => match waits.next() {
+                    Some(ms) => {
+                        tracing::info!(
+                            "{}: the cloud does not know the folder {} goes in yet ({e}); asking again in {ms} ms",
+                            self.d.display_name,
+                            rel.as_str()
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
+                        self.not_paused()?;
+                    }
+                    None => {
+                        let mut e = e;
+                        e.kind = synclone_rclone::ErrorKind::Other;
+                        return Err(e.into());
+                    }
+                },
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     /// Upload the local file `dir/name` to `rel`.

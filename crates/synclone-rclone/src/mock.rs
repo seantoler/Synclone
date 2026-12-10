@@ -560,6 +560,18 @@ impl MockRclone {
         });
     }
 
+    /// Make the next `times` calls to `method` fail with what rclone
+    /// passed on from a service, word for word: HTTP `status` from rc and
+    /// `message`, sorted into a kind the way a real answer is
+    /// ([`RcloneError::from_response`]).
+    pub fn answer_next(&self, method: &str, status: u16, message: &str, times: usize) {
+        let mut g = self.inner.lock().unwrap();
+        let q = g.faults.entry(method.to_string()).or_default();
+        for _ in 0..times {
+            q.push_back(RcloneError::from_response(method, status, message));
+        }
+    }
+
     /// Make every stat and transfer take `ms`, so concurrent operations
     /// really interleave (as they do against a real cloud).
     pub fn set_latency(&self, ms: u64) {
