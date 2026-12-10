@@ -44,6 +44,20 @@ Known failures and findings of those rounds, **not fixed** (not part of this wor
 4. Windows Terminal shows the window of the runner's scheduled task although it is asked to be hidden. Harmless so far.
 5. Left in the throwaway accounts: `_retest-manual` at the top of Google's and Drime's clouds, from a clean-up that stopped when OneDrive refused (the clean-up now goes drive by drive).
 
+### The follow-up to the first three-cloud round, branch `passing-cloud-errors` (D-055)
+
+- [x] **2a on OneDrive:** OneDrive answered `itemNotFound: Item not found` to making a folder inside a folder made a moment before; Synclone read "not found" as final. A new folder is now asked for again and never given up at that answer. Five engine tests, all failed before.
+- [x] **A service that refuses an account for a time** (Microsoft, some hours on 9 and 10 Dec): the drive waits, says so in plain words ("Waiting for OneDrive" in the tray, a sentence in the drive's Details, one line in Recent activity), asks once a minute and later once in five, fails nothing for good, and carries on at the first answer. Three engine tests (two failed before) and two for the headline.
+- [x] **The kit:** the cloud icon after 45 s was the kit not opening a file an earlier run had left in the cloud; a drive that is not ready no longer stops the others; D3's progress box; D6 read while the list was replaced, and its two files always removed.
+- [x] **Counting and pacing:** requests per cloud in every report and in the runner's summary, with whether a service asked for a slower pace; the kit's own questions two seconds apart, three seconds between checks.
+- Local: clippy clean; `cargo test --workspace --no-fail-fast`: 60 test binaries, 378 passed, 0 failed; the kit with `-Local`: 46 passed, 2 skipped.
+
+**The round on that build, `20261209-211610`** (local build b8513f5, three clouds, both modes). Installer check 4 of 4. Desktop checks: every one passed on every drive in both modes (Google 6, Drime 8, OneDrive 5 and 1 skipped, machine 2). Kit, whole clouds: Google 21 passed, 1 skipped; Drime 21 passed, 1 inconclusive (6a), **8a failed**; OneDrive 21 passed, 1 skipped. Kit, one folder: Google 21 passed, 1 skipped; Drime 21 passed, 1 inconclusive (6a); OneDrive 20 passed, 1 skipped, **2d failed**. No service asked for a slower pace or refused. Requests to rclone per cloud over the whole round (Synclone's plus the kit's): Google Drive about 2,190, Drime about 2,040, OneDrive about 2,420.
+
+**Open after that round, not fixed:**
+1. **8a on Drime, three times in six rounds** (finding 1 below): two files with the same content swapped between two drives at once are read in the Drime drive as a rename.
+2. **New: 2d on OneDrive, once.** After three quick renames of a synced file (`synced 0.txt` to `1`, `2`, `3`) the cloud held `synced 1.txt` and `synced 3.txt`. The log: the first rename was made in the cloud, and two thousandths of a second later the second rename found no record of `synced 1.txt` ("not in the cloud yet; uploading synced 2.txt"), so the last name was uploaded as a new file and `synced 1.txt` stayed. Not an answer of OneDrive: Synclone's own record of the file was missing between two renames of a chain. The same check passed on OneDrive in the rounds before and on the other two clouds in this one. It is the kind of fault of finding 8 of the 4 Dec retest; not looked into further.
+
 ## Earlier: what the 8 Dec retest found (D-051), merged as pull request #24
 
 Build #56 (91c3f6a) was retested on 8 Dec in a Hyper-V machine, the kit's first run against real clouds: 41 passed, 4 failed, 1 skipped; all passed on Drime; the installer check 6 of 6; the manual page passed on both drives. Evidence in `target\retest-vm-2026-12-08` (not in the repository). Causes, fixes and what is not known are in D-051.

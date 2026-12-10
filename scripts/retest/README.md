@@ -23,6 +23,8 @@ powershell -ExecutionPolicy Bypass -File C:\Users\Public\synclone-retest-kit\ret
 
 Options: `-Drives <name>,<name>` (default: every connected drive on a `_synclone-test` folder), `-LargeFileMB <n>` (a timed upload, off by default), `-KeepRunFolder`, `-DrimeWaitMinutes <n>` (default 4), `-TimeoutScale 2` on a slow connection.
 
+**Pace and count (D-055).** Against real clouds the kit waits three seconds before each check (`-PauseBetweenChecksSec`) and leaves at least two seconds between two of its own questions to one cloud (`-CloudQuestionEveryMs`), so that a round does not look like an attack to the service. The report ends with the requests made to each cloud during the run: Synclone's (counted by the service, one request to rclone, which may be several to the cloud), the kit's own rclone commands, and how many were answered by "slow down" or by refusing. Everything the kit does on the cloud side goes through rclone; it never works the OneDrive or Google Drive websites. The one website worked by a script is Drime's editor (`desktop-checks.ps1`, D9), because nothing else saves the way it does.
+
 Output: `C:\Users\Public\synclone-retest-<time>\report.txt` (paste it into the chat) and `logs.zip` (logs and database copies, taken before any cleanup). Exit code 0 only if no check failed.
 
 Each check ends as one of:
