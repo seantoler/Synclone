@@ -142,7 +142,7 @@ $script:LocalService = $null
 $script:AllowedMethods = @(
     'status', 'drive.list', 'settings.get', 'activity', 'ops', 'attention', 'trash.list', 'conflicts.list',
     'sync', 'drive.pause', 'drive.resume', 'drive.remove', 'drive.connect', 'trash.restore', 'trash.empty',
-    'conflicts.resolve', 'cloud.calls', 'drive.remove_preview', 'drive.remove_for_good'
+    'conflicts.resolve', 'cloud.calls', 'drive.remove_preview', 'drive.remove_for_good', 'drive.emptied_ok'
 )
 
 function Say([string]$text) {
@@ -1609,6 +1609,10 @@ function Invoke-Check11 {
             $now = Get-DriveNow $D
             $S.Account = "$($now.account)"
             if (-not $script:LocalMode) { Assert ($S.Account -ne '') "no account is shown for $($D.Name)" }
+            # The kit removes only a drive on a folder named _synclone-test
+            # (Invoke-Rpc's guard): a whole-cloud drive is checked in the
+            # one-folder round.
+            if (-not $script:LocalMode -and -not (@($D.CloudFolder -split '/') -contains '_synclone-test')) { $S.NotApplicable = 'a whole-cloud drive: the kit removes only a drive on a folder named _synclone-test (checked in the one-folder round)'; return }
             $p = Invoke-Rpc 'drive.remove_preview' @{ drive_id = $D.Id }
             if ($p.deletes_sign_in) { $S.NotApplicable = 'Remove would delete the sign-in Synclone made, and the kit cannot sign in again (covered by remove_drive.rs against a stand-in)'; return }
             Assert (@($p.unsynced).Count -eq 0) "files not uploaded: $(@($p.unsynced) -join ', ')"
@@ -1631,9 +1635,11 @@ function Invoke-Check11 {
             Invoke-Refresh $D
             Wait-Until { Test-RunFile $D $S.Rel } -TimeoutSec 180 -What 'the file to show again after adding the drive back' -Detail { Show-Stuck $D '' }
             Assert ((Get-Sha (Read-RunFile $D $S.Rel)) -eq (Get-Sha $S.Body)) 'the file does not have its content after adding the drive back'
-            $acc = ''
-            Wait-Until { $acc = "$((Get-DriveNow $D).account)"; $script:LocalMode -or $acc -ne '' } -TimeoutSec 60 -What 'the account to be shown again'
-            Assert ($acc -eq $S.Account) "the account shown changed: '$($S.Account)' before, '$acc' after"
+            # Kept in $S: a variable set inside Wait-Until's block is gone
+            # after it (the 10 Dec round read '' here, the account was shown).
+            $S.AccountAfter = ''
+            Wait-Until { $S.AccountAfter = "$((Get-DriveNow $D).account)"; $script:LocalMode -or $S.AccountAfter -ne '' } -TimeoutSec 60 -What 'the account to be shown again'
+            Assert ($S.AccountAfter -eq $S.Account) "the account shown changed: '$($S.Account)' before, '$($S.AccountAfter)' after"
             $shown = if ($S.Account) { "signed in as $($S.Account)" } else { 'no account (rclone''s own disk)' }
             $S.Note = "$($S.Recycled) downloaded file(s) to the Recycle Bin; cloud unchanged; back as '$($D.Name)', $shown"
         }
@@ -1926,12 +1932,23 @@ function Invoke-Cleanup {
             # because it changed): the run's own cloud folder is removed
             # with rclone, and Synclone is told to look.
             $probe = Invoke-Rclone @('lsjson', '--max-depth', '1', (Get-CloudPath $d '')) 120
+            $purged = $false
             if ($probe.Code -eq 0) {
+                $was = @(try { @($probe.Out | ConvertFrom-Json) | ForEach-Object { $_.Name } } catch { })
+                [void]$script:Notes.Add("$($d.Name): after Synclone's Trash was emptied, the run's cloud folder still held $(if ($was.Count) { $was -join ', ' } else { 'nothing listed' }); the kit removed it with rclone.")
                 $r = Invoke-Rclone @('purge', (Get-CloudPath $d '')) 300
                 if ($r.Code -ne 0 -and $r.Code -ne 3) { $left += "the cloud folder $($script:RunName) could not be removed: $(Get-LastLine $r.Err)" }
+                else { $purged = $true }
                 Invoke-Refresh $d
             }
             Wait-Until { @(Get-RunOps $d '').Count -eq 0 } -TimeoutSec 120 -What 'the drive to be idle after cleaning up' -Detail { Show-Stuck $d '' }
+            # Removing it outside Synclone can leave a one-folder drive's
+            # cloud folder empty: Synclone then says the drive shows nothing
+            # (D-061), rightly, since files it knew went from the cloud
+            # without it. The kit emptied it on purpose and answers as a
+            # person would, with "I emptied it".
+            # (Answered in Invoke-FinalStatus, which waits for it.)
+            if ($purged) { $script:KitEmptied[$d.Id] = $d.Name }
         } catch { $left += "$($_.Exception.Message)" }
         # Looked at whatever happened above (in the 8 Dec run a step before
         # this failed, the folder stayed on both sides and the report did
@@ -1956,11 +1973,29 @@ function Invoke-Cleanup {
     if ($gone.Count) { [void]$script:Notes.Add("WARNING: $($gone.Count) Trash entries from before the run are no longer listed.") }
 }
 
+# A drive whose cloud folder the kit emptied with rclone (Invoke-Cleanup):
+# Synclone's "shows nothing in the cloud" for it is answered with "I emptied
+# it", once, and said in the report's notes.
+$script:KitEmptied = @{}
+function Confirm-KitEmptied {
+    if (-not $script:KitEmptied.Count) { return }
+    foreach ($it in @(@((Invoke-Rpc 'attention').items) | Where-Object { $_.kind -eq 'empty' })) {
+        $id = [int64]$it.drive_id
+        if (-not $script:KitEmptied.ContainsKey($id)) { continue }
+        [void](Invoke-Rpc 'drive.emptied_ok' @{ drive_id = $id })
+        [void]$script:Notes.Add("$($script:KitEmptied[$id]): Synclone said ""$($it.title)"" after the kit removed the run's folder outside it; the kit answered ""I emptied it"".")
+        $script:KitEmptied.Remove($id)
+    }
+}
+
 function Invoke-FinalStatus {
     $t = Get-Now
     $title = 'At the end: "Up to date", nothing needing attention'
     try {
-        Wait-Until { "$((Get-Status).state)" -eq 'Up to date' } -TimeoutSec 120 -What 'the status to be "Up to date"' -Detail {
+        Wait-Until {
+            Confirm-KitEmptied
+            "$((Get-Status).state)" -eq 'Up to date'
+        } -TimeoutSec 120 -What 'the status to be "Up to date"' -Detail {
             $s = Get-Status
             $a = @((Invoke-Rpc 'attention').items | ForEach-Object { "$($_.title)" })
             @("it says ""$($s.state)"" (waiting: $($s.pending), failed: $($s.failed), conflicts: $($s.conflicts), not synced: $($s.unsyncable))") + $a
