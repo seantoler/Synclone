@@ -1623,12 +1623,34 @@ function Invoke-Check12 {
 # After the cleanup: the large files also leave each service's own trash,
 # only in accounts marked as made for testing (the mark at the top of the
 # cloud), where everything may be deleted. Elsewhere it is left, and said.
+# rclone cannot empty Drime's trash ("doesn't support cleanup"; the 10 Dec
+# rounds left 16 GB there). Drime's own API can: only the entries named as
+# this run's folder are deleted for good, with the token of the drive's
+# sign-in, which is never printed.
+function Clear-DrimeTrash($D) {
+    try {
+        $cfg = Invoke-Rclone @('config', 'dump') 60
+        $tok = (($cfg.Out | Out-String) | ConvertFrom-Json).($D.Remote).access_token
+        if (-not $tok) { [void]$script:Notes.Add("$($D.Name): no Drime token found; the large file is still in Drime's trash"); return }
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $h = @{ Authorization = "Bearer $tok"; Accept = 'application/json' }
+        $api = 'https://app.drime.cloud/api/v1'
+        $list = Invoke-RestMethod -Headers $h -Method Get -Uri "$api/drive/file-entries?deletedOnly=true&perPage=200" -TimeoutSec 60
+        $ids = @(@($list.data) | Where-Object { "$($_.name)" -eq $script:RunName } | ForEach-Object { [int64]$_.id })
+        if (-not $ids.Count) { [void]$script:Notes.Add("$($D.Name): nothing of this run in Drime's trash"); return }
+        $body = @{ entryIds = $ids; deleteForever = $true } | ConvertTo-Json
+        $x = Invoke-RestMethod -Headers $h -Method Post -Uri "$api/file-entries/delete" -ContentType 'application/json' -Body $body -TimeoutSec 120
+        [void]$script:Notes.Add("$($D.Name): this run's folder deleted for good from Drime's trash ($($x.status); a test account)")
+    } catch { [void]$script:Notes.Add("$($D.Name): could not empty this run's folder from Drime's trash: $($_.Exception.Message)") }
+}
+
 function Clear-LargeFromServiceTrash {
     foreach ($d in @($script:LargeDone)) {
         if ($script:LocalMode) { continue }
         $m = Invoke-Rclone @('lsf', '--files-only', '--max-depth', '1', '--include', "/$($script:ThrowawayMark)", "$($d.Remote):") 120
         $marked = $m.Code -eq 0 -and @($m.Out -split "`r?`n" | Where-Object { $_.Trim() -eq $script:ThrowawayMark }).Count -eq 1
         if (-not $marked) { [void]$script:Notes.Add("$($d.Name): the large file is in the service's own trash; the account is not marked as made for testing, so the kit did not empty it"); continue }
+        if ($d.Type -eq 'drime') { Clear-DrimeTrash $d; continue }
         $r = Invoke-Rclone @('cleanup', "$($d.Remote):") 600
         if ($r.Code -eq 0) { [void]$script:Notes.Add("$($d.Name): the service's own trash emptied after the large file (a test account)") }
         else { [void]$script:Notes.Add("$($d.Name): could not empty the service's own trash: $(Get-LastLine $r.Err)") }
