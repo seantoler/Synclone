@@ -250,6 +250,18 @@ try {
         do { Start-Sleep -Seconds 5; $off = [int]((Invoke-Command -Session $script:Session -ScriptBlock { [DateTime]::UtcNow }) - [DateTime]::UtcNow).TotalSeconds } while ([Math]::Abs($off) -gt 120 -and (Get-Date) -lt $until)
         if ([Math]::Abs($off) -gt 120) { throw "the machine's clock stays $off s off this PC's; is Time Synchronization on for the machine (Hyper-V settings, Integration Services)?" }
     }
+    # After a restore the machine's clock has jumped back to the snapshot's
+    # time and forward again, every two minutes, for six minutes (round of
+    # 10 Dec, D-063). Nothing starts until it has kept within 60 s of this
+    # PC's for 150 s running (at most 10 minutes).
+    $steadySince = Get-Date; $jumps = 0; $giveUp = (Get-Date).AddMinutes(10)
+    while (((Get-Date) - $steadySince).TotalSeconds -lt 150 -and (Get-Date) -lt $giveUp) {
+        Start-Sleep -Seconds 5
+        $off = [int]((Invoke-Command -Session $script:Session -ScriptBlock { [DateTime]::UtcNow }) - [DateTime]::UtcNow).TotalSeconds
+        if ([Math]::Abs($off) -gt 60) { $jumps++; $steadySince = Get-Date }
+    }
+    if ($jumps) { Say "The machine's clock was off by more than a minute $jumps time(s) after the restore; it has kept time for $([int]((Get-Date) - $steadySince).TotalSeconds) s now." }
+    else { Say "The machine's clock kept time for 150 s." }
 
     # The kit: this folder, as the release workflow packs it.
     $commit = ''

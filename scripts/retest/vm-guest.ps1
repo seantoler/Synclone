@@ -23,6 +23,16 @@ param(
     [ValidateSet('Folder', 'WholeCloud')][string]$Mode = 'Folder'
 )
 $ErrorActionPreference = 'Stop'
+# Time for deadlines and durations: a start time plus a stopwatch, which a
+# change of the machine's clock cannot move (after a snapshot was restored
+# the test machine's clock jumped between two times 21 hours apart, and a
+# wait computed from Get-Date slept for the difference; round of 10 Dec,
+# D-063). Times written for people stay on the clock.
+if (-not (Get-Command Get-Now -ErrorAction SilentlyContinue)) {
+    $script:NowBase = [DateTime]::Now
+    $script:NowClock = [Diagnostics.Stopwatch]::StartNew()
+    function Get-Now { return $script:NowBase + $script:NowClock.Elapsed }
+}
 $script:TestFolder = '_synclone-test'
 $script:ThrowawayMark = 'synclone-throwaway-account.txt'
 
@@ -55,10 +65,10 @@ function Get-ProgramFolder {
 }
 
 function Wait-Service([int]$Seconds = 150) {
-    $until = (Get-Date).AddSeconds($Seconds)
+    $until = (Get-Now).AddSeconds($Seconds)
     while ($true) {
         try { return (Ask 'status' @{} 20) } catch {
-            if ((Get-Date) -gt $until) { throw "Synclone did not answer in $Seconds s: $($_.Exception.Message)" }
+            if ((Get-Now) -gt $until) { throw "Synclone did not answer in $Seconds s: $($_.Exception.Message)" }
             Start-Sleep -Seconds 2
         }
     }
