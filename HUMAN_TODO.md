@@ -231,3 +231,10 @@ The item "Sign in to OneDrive again" and its button are tested against the stand
 1. Open What needs attention: one item, "Sign in to ... again".
 2. Press "Sign in again", sign in to the same account in the browser. The item goes, the tray returns to "Up to date", files made meanwhile upload.
 3. Once more with another account: the window says it is a different account and nothing changes.
+
+## 15. Post-release batch 1 (10 and 11 Dec): what is left for you
+
+1. **Merges.** Nothing is merged. Say "yes, merge #N" for each: #32 first, then #33 and #34 in either order. The second of those two conflicts in `DECISIONS.md`, `engine/mod.rs`, the daemon's `lib.rs`, `retest.ps1` (the list of allowed requests, and checks 12 then 11) and the kit's README; both sides are kept in each (as on the agent's local branch `integration-batch1`, not pushed).
+2. **The two-account uninstall in the test machine** is still not run: it needs a second local account in the machine, and its password is yours to choose. To have it run: create a standard local account in the machine (any name), sign in to it once, sign out, take a snapshot, and tell the agent the account's name and where its credential file is (exported like tester's, with `Export-Clixml`, on this PC).
+3. **The removable-drive check** (the Synclone folder on a USB drive) stays manual: the machine has no removable drive the agent can plug in.
+4. **Decide on the Drime stall** (PROGRESS, "Open after batch 1"): once in four 4 GB runs on Drime, Synclone's service did not take a connection for 5 s. A likely cause is found but not proven; say whether it comes before the next release.
