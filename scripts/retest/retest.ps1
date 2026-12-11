@@ -132,7 +132,10 @@ $script:Disconnected = @{}
 $script:Renamed = @{}
 $script:Notes = New-Object System.Collections.ArrayList
 $script:Scale = [Math]::Max(0.2, $TimeoutScale)
-$script:Only = $Only
+# Split here too: through powershell -File (the runner, Bash) the list
+# arrives as one text, '11,12,9', and nothing matched it (10 Dec).
+$script:Only = @(@($Only) | ForEach-Object { "$_" -split '[,\s]+' } | Where-Object { $_ })
+if (-not $script:Only.Count) { $script:Only = $null }
 $script:LocalMode = [bool]$Local
 $script:RcloneConfigArgs = @()
 $script:LocalService = $null
