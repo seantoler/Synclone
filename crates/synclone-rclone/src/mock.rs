@@ -1458,6 +1458,40 @@ impl RcloneApi for MockRclone {
         Ok(Some(md5_hex(&data)))
     }
 
+    async fn copyfile_watched(
+        &self,
+        src_fs: &str,
+        src_remote: &str,
+        dst_fs: &str,
+        dst_remote: &str,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<()> {
+        // Before the copy, as rclone's stats do while it runs: a quarter,
+        // then three quarters (the last bytes are never reported before
+        // the copy ends). The size is read without counting a call.
+        let size = if is_local(src_fs) {
+            std::fs::metadata(Path::new(src_fs).join(src_remote))
+                .map(|m| m.len())
+                .ok()
+        } else {
+            let g = self.inner.lock().unwrap();
+            g.stores
+                .get(src_fs)
+                .and_then(|s| s.files.get(src_remote.trim_matches('/')))
+                .map(|o| o.data.len() as u64)
+        };
+        if let Some(n) = size {
+            // Spread over the mock's latency, as a real copy's are.
+            let ms = self.inner.lock().unwrap().latency_ms;
+            progress(n / 4, n);
+            if ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms / 2)).await;
+            }
+            progress(n * 3 / 4, n);
+        }
+        self.copyfile(src_fs, src_remote, dst_fs, dst_remote).await
+    }
+
     async fn copyfile(&self, src_fs: &str, src_remote: &str, dst_fs: &str, dst_remote: &str) -> Result<()> {
         self.note("operations/copyfile", src_fs, src_remote);
         self.note("operations/copyfile", dst_fs, dst_remote);

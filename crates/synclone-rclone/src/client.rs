@@ -151,13 +151,26 @@ impl RcClient {
     }
 
     /// Start `path` as an async job and wait for it to finish.
-    pub async fn call_async(&self, path: &str, mut params: Value) -> Result<Value> {
+    pub async fn call_async(&self, path: &str, params: Value) -> Result<Value> {
+        self.call_async_watched(path, params, None).await
+    }
+
+    /// [`call_async`](Self::call_async), reading the job's bytes from
+    /// `core/stats` (its own stats group) at most twice a second for
+    /// `watch`. Local calls to rclone only: nothing more reaches the cloud.
+    pub async fn call_async_watched(
+        &self,
+        path: &str,
+        mut params: Value,
+        watch: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    ) -> Result<Value> {
         let group = format!("synclone/{}", self.group_seq.fetch_add(1, Ordering::Relaxed));
         let remotes = Self::remotes_of(&params);
         if let Value::Object(m) = &mut params {
             m.insert("_async".into(), Value::Bool(true));
-            m.insert("_group".into(), Value::String(group));
+            m.insert("_group".into(), Value::String(group.clone()));
         }
+        let mut looked = std::time::Instant::now();
         let started = self.call(path, params).await?;
         let jobid = started
             .get("jobid")
@@ -175,6 +188,22 @@ impl RcClient {
                 err.status = None;
                 self.count_answer(&remotes, &err);
                 return Err(err);
+            }
+            if let Some(w) = watch {
+                if looked.elapsed() >= Duration::from_millis(500) {
+                    looked = std::time::Instant::now();
+                    if let Ok(v) = self.call("core/stats", json!({ "group": group })).await {
+                        if let Ok(s) = serde_json::from_value::<crate::types::Stats>(v) {
+                            let (done, total) = s
+                                .transferring
+                                .iter()
+                                .fold((0i64, 0i64), |(b, t), x| (b + x.bytes.max(0), t + x.size.max(0)));
+                            if done > 0 || total > 0 {
+                                w(done as u64, total as u64);
+                            }
+                        }
+                    }
+                }
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_millis(500));
@@ -486,6 +515,24 @@ impl RcloneApi for RcClient {
             "_config": { "IgnoreTimes": true },
         });
         self.call_async("operations/copyfile", p).await.map(|_| ())
+    }
+
+    async fn copyfile_watched(
+        &self,
+        src_fs: &str,
+        src_remote: &str,
+        dst_fs: &str,
+        dst_remote: &str,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<()> {
+        // As `copyfile`, watched.
+        let p = json!({
+            "srcFs": src_fs, "srcRemote": src_remote, "dstFs": dst_fs, "dstRemote": dst_remote,
+            "_config": { "IgnoreTimes": true },
+        });
+        self.call_async_watched("operations/copyfile", p, Some(progress))
+            .await
+            .map(|_| ())
     }
 
     async fn movefile(&self, src_fs: &str, src_remote: &str, dst_fs: &str, dst_remote: &str) -> Result<()> {

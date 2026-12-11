@@ -17,16 +17,24 @@
 <script>
 async function load() {
   let list = [];
+  let moving = [];
   try {
     list = await rpc('activity', { limit: 200 });
+    // Files moving now, with how far each is (D-062).
+    moving = await rpc('transfers');
   } catch (e) {
     $('error').textContent = errorText(e);
     show('error', true);
     return;
   }
+  const now = moving.map((t) => {
+    const verb = t.state === 'done' ? (t.direction === 'upload' ? 'Uploaded' : 'Downloaded') : (t.direction === 'upload' ? 'Uploading' : 'Downloading');
+    const how = t.total ? ` — ${t.percent}% of ${size(t.total)}` : '';
+    return el('div', { class: 'row', 'data-key': `t${t.id}`, text: `Now — ${t.drive}: ${verb} ${t.path}${how}` });
+  });
   replaceKeepingOpen(
     $('list'),
-    list.map((a) => {
+    now.concat(list.map((a) => {
       // `line` names the cloud drive (N7); `message` is the bare text.
       const line = `${when(a.at)} — ${a.line || a.message}`;
       if (a.is_error) {
@@ -38,9 +46,9 @@ async function load() {
         return el('details', { 'data-key': a.id }, el('summary', { text: line }), el('pre', { class: 'muted', text: a.details }));
       }
       return el('div', { class: 'row', text: line });
-    })
+    }))
   );
-  show('empty', list.length === 0);
+  show('empty', list.length === 0 && now.length === 0);
 }
 load();
 setInterval(load, 5000);

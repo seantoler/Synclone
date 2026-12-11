@@ -705,11 +705,19 @@ impl Daemon {
                     .iter()
                     .filter(|d| e.shows_nothing(d).ok().flatten().is_some())
                     .count();
+                // A download Windows asked for has no step waiting, and is
+                // still work going on (D-062).
+                let moving = e
+                    .transfers
+                    .list()
+                    .iter()
+                    .filter(|t| t.state == synclone_core::engine::progress::TransferState::Running)
+                    .count();
                 let state = headline_state(
                     failed > 0 || conflicts > 0 || unsyncable > 0 || held > 0 || sign_in > 0 || empty > 0,
                     all_paused,
                     &waiting,
-                    pending,
+                    pending + moving,
                 );
                 json!({
                     "app": APP_NAME,
@@ -727,6 +735,9 @@ impl Daemon {
                     "unsyncable": unsyncable,
                     "drives_needing_attention": held + sign_in + empty,
                     "waiting_for": waiting,
+                    // Files moving now, and one line for the tray (D-062).
+                    "transfers": e.transfers.list(),
+                    "transfer_line": e.transfers.summary(),
                     "rclone": format!("{:?}", self.rclone.state()),
                     "sync_root": self.config.sync_root,
                 })
@@ -1156,6 +1167,7 @@ impl Daemon {
             // Requests to each cloud sign-in since the service started,
             // for the test kit's account of a round (D-055).
             "cloud.calls" => serde_json::to_value(e.api.calls_by_remote())?,
+            "transfers" => serde_json::to_value(e.transfers.list())?,
             "activity" => {
                 let n = p.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
                 // Each line names its cloud drive: two drives can both have

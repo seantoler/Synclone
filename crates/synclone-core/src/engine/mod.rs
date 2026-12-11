@@ -13,6 +13,7 @@ pub mod hot;
 pub mod index;
 pub mod moves;
 pub mod ops;
+pub mod progress;
 pub mod remove;
 pub mod sync;
 pub mod trash;
@@ -163,6 +164,8 @@ pub struct Engine {
     /// and when. Not listed again while that holds, for a day at most
     /// (D-066).
     pub(crate) closed: std::sync::Mutex<ClosedFolders>,
+    /// Files being uploaded or downloaded now, with their bytes (D-062).
+    pub transfers: Arc<progress::Transfers>,
 }
 
 impl Engine {
@@ -177,6 +180,8 @@ impl Engine {
         let ignore = IgnoreList::new(&settings.extra_ignore);
         let staging_dir = state_dir.join("staging");
         let _ = std::fs::create_dir_all(&staging_dir);
+        let transfers = progress::Transfers::new(clock.clone());
+        provider.attach_transfers(transfers.clone());
         Arc::new(Self {
             db,
             api,
@@ -193,6 +198,7 @@ impl Engine {
             refused: Default::default(),
             came_in: Default::default(),
             closed: Default::default(),
+            transfers,
         })
     }
 

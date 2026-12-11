@@ -1,15 +1,18 @@
 # Progress
 
-_Last updated: 2026-12-11 (post-release batch 1: three pull requests open, the round run; nothing merged)._
+_Last updated: 2026-12-11 (batch 1: #32, #35, #36, #37 merged; #38 and #34 open; the alpha.2 round next)._
 
-## Current work: post-release batch 1 (asked 10 Dec, after alpha.1)
+## Current work: post-release batch 1, then the alpha.2 round (asked 10 and 11 Dec)
 
-Three pull requests, merged only at the owner's word (HUMAN_TODO 15). No tag, publish or release.
+Pull requests are merged only at the owner's word. No tag, publish or release.
 
-- **#32 `fix-31-rename-onto-trashed`:** issue #31 (D-059), version 0.1.0-alpha.2 (D-058), the kit's weak spots (D-060), and the kit's waits timed by a stopwatch (D-063).
-- **#33 `remove-drive`:** Remove a drive, the account per drive, "shows nothing" in What needs attention (D-061). Kit check 11; the runner fixes below.
-- **#34 `progress`:** per-file progress in the engine, the service, `synclonectl status`, the tray, Recent activity and Explorer; the "8.00 GB" measured (D-062). Kit check 12 (`-LargeFile`).
-- Merge order: #32, then #33 and #34 in either order (the second conflicts in DECISIONS.md, `engine/mod.rs`, the daemon's `lib.rs`, `retest.ps1` and the kit's README; keep both sides, as the local branch `integration-batch1` does).
+- **Merged into main:** #32 (issue #31, D-059; version 0.1.0-alpha.2; the kit's waits by a stopwatch, D-063). #35 (#33's work: Remove a drive, the account per drive, D-061; #33 itself was merged into #32's branch by mistake, so #35 brought it to main). #36 (the kit empties a service's own trash only for the recorded test accounts, on a recorded snapshot, D-064).
+- **Merged: #37 `drime-stall`** (rebased on main after #36, merged at the owner's word once its CI passed): whole files read off the service's async workers, so it answers during a 4 GB upload (D-065); an upload never goes ahead with the size and time of a file still being written (found in the first of five Drime runs: 4 GB sent twice); a folder the cloud will not list, such as OneDrive's Personal Vault, asked again only when it changes, and an empty one not shown (D-066). Five Drime runs of check 12 on build f573e08: all passed (11 Dec).
+- **#38 `installer-test-flake`:** the CI installer test removed the uninstaller's folder with a question a console-less shell cannot show (PowerShell 7: "Object reference not set"); fixed without loosening.
+- **#34 `progress`** (rebased on main; not to be merged until the owner says): per-file progress (D-062), kit check 12. Added on the rebase: check 12 timed by the stopwatch again (the dropped merge commit had done that); the trash emptying asks #36's guard; check 12 fails unless Explorer's remaining size is read at least three times, falling, during the copy (`kit_check12_explorer.rs`); D6 makes `what?.txt` and `star*.txt` where the cloud refuses `nul.txt` and `aux.txt` (OneDrive; tried in the test OneDrive: stored as look-alike characters, listed back with `?` and `*`).
+- **Next:** once #34 is in main, the full round on main's head: all three clouds, both modes, check 12 on each, the upgrade over alpha.1; then release notes for 0.1.0-alpha.2 drafted in the repository for the owner's review.
+
+### Batch 1's first round (10 and 11 Dec)
 
 **The round** (installer built from the combined code at 9651198 on the local branch `integration-batch1`, not pushed; from the snapshot "Agent - three clouds, one-folder drives, build fe5196b (10 Dec, OneDrive back)"; new snapshot "Agent - batch 1 round, build 9651198 (10 Dec)"). Runs `20261210-210322` (full), then `20261210-233406` and `20261211-001123` (checks 11, 12 and 9 again after the kit's fixes).
 - Upgrade over the snapshot's build, the installer check with uninstall and reinstall: 6 of 6. Desktop checks, both modes: all passed (Google 6, Drime 8, OneDrive 5 and 1 skipped, machine 2).
@@ -23,8 +26,8 @@ Three pull requests, merged only at the owner's word (HUMAN_TODO 15). No tag, pu
 ### Open after batch 1
 
 - **Drime, 6a, one-folder mode, once:** no download and nothing compared after the rename, but the file's Modified time became Drime's time for the move (1 s after it). It passed in whole-cloud mode the same round. Not fixed.
-- **Drime, check 12, once in five 4 GB runs:** the service did not take the kit's connection within 5 s, about 48 s into the check. A likely cause: on Drime, Synclone reads the whole file for its SHA-256 after an upload (`sum_to_keep`, `file_sum`) on one of the service's async threads, which with the machine's few cores can hold up the request loop. Not proven, not fixed; the next step would be a test that the service answers while a large file is summed, then moving the reading to a blocking thread.
-- **OneDrive's Personal Vault** listing error recurs in rclone's log every few minutes on whole-cloud drives, although the service says it skips it from then on.
+- **Drime, check 12, once in five 4 GB runs:** the service did not answer for 5 s. Cause proven and fixed in #37 (D-065).
+- **OneDrive's Personal Vault** listing error recurred in rclone's log. Fixed in #37 (D-066).
 - Not run: the two-account uninstall in the machine (needs a second local account, HUMAN_TODO 15); the removable-drive check stays manual.
 
 ## Earlier: two pieces asked for on 10 Dec, each its own pull request
