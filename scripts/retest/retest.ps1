@@ -1499,6 +1499,30 @@ function Get-CopyDialogTexts {
     return $out
 }
 
+# Explorer's "Items remaining" line ("1 (8.00 GB)", in the dialog's
+# More details): the count, the size left in bytes, and the text; $null for
+# any other text.
+function ConvertFrom-ItemsRemaining([string]$Text) {
+    if ($Text -notmatch '^\s*(\d+)\s*\(\s*([\d.,]+)\s*([KMGT]?B)\s*\)\s*$') { return $null }
+    $n = [double]::Parse(($Matches[2] -replace ',', '.'), [Globalization.CultureInfo]::InvariantCulture)
+    $unit = @{ 'B' = 1; 'KB' = 1KB; 'MB' = 1MB; 'GB' = 1GB; 'TB' = 1TB }[$Matches[3].ToUpper()]
+    return [pscustomobject]@{ Items = [int]$Matches[1]; Bytes = [int64]($n * $unit); Text = "$($Matches[1]) ($($Matches[2]) $($Matches[3]))" }
+}
+
+# Check 12's demand on Explorer's dialog: its progress moved during the
+# copy. At least three readings of the size left, each smaller than the
+# one before (one reading, or a figure that never changes, is a dialog
+# that did not move, or a kit that did not look).
+function Assert-ExplorerMoved($Readings, $Texts) {
+    $r = @($Readings)
+    $shown = ($r | ForEach-Object { $_.Text }) -join ', '
+    if ($r.Count -eq 0) { throw "Explorer's dialog: no remaining size read during the copy (texts: $((@($Texts | Select-Object -First 6)) -join ' | '))" }
+    if ($r.Count -lt 3) { throw "Explorer's dialog showed its remaining size only $($r.Count) time(s) during the copy ($shown); at least 3 readings, falling, are needed" }
+    for ($i = 1; $i -lt $r.Count; $i++) {
+        if ($r[$i].Bytes -ge $r[$i - 1].Bytes) { throw "Explorer's remaining size did not fall: $shown" }
+    }
+}
+
 # The percentages Synclone's service reports for a file now.
 function Get-TransferPercent($D, [string]$Name, [string]$Direction) {
     try {
@@ -1567,6 +1591,11 @@ function Invoke-Check12 {
             Remove-Item -LiteralPath $back -Force -ErrorAction SilentlyContinue
             $downSeen = New-Object System.Collections.ArrayList
             $dialog = New-Object System.Collections.ArrayList
+            # Explorer's "Items remaining" line, e.g. "1 (8.00 GB)": the
+            # number of items, then the size still to copy. Each reading
+            # that differs from the one before, with the seconds since
+            # the copy began.
+            $readings = New-Object System.Collections.ArrayList
             $copyAt = Get-Now
             if ($script:LocalMode) {
                 # No windows in -Local: the same download, by a plain read.
@@ -1598,7 +1627,14 @@ function Invoke-Check12 {
                 $pc = Get-TransferPercent $d 'large.bin' 'download'
                 if ($null -ne $pc -and ($downSeen.Count -eq 0 -or $downSeen[$downSeen.Count - 1] -ne $pc)) { [void]$downSeen.Add($pc) }
                 if (-not $script:LocalMode) {
-                    foreach ($x in @(Get-CopyDialogTexts)) { if ($x -match '\d' -and -not $dialog.Contains($x)) { [void]$dialog.Add($x) } }
+                    foreach ($x in @(Get-CopyDialogTexts)) {
+                        if ($x -match '\d' -and -not $dialog.Contains($x)) { [void]$dialog.Add($x) }
+                        $r = ConvertFrom-ItemsRemaining $x
+                        if ($r -and ($readings.Count -eq 0 -or $readings[$readings.Count - 1].Text -ne $r.Text)) {
+                            $r | Add-Member At ((Get-Now) - $copyAt).TotalSeconds
+                            [void]$readings.Add($r)
+                        }
+                    }
                 }
                 Start-Sleep -Milliseconds 1500
             }
@@ -1608,8 +1644,16 @@ function Invoke-Check12 {
             for ($i = 1; $i -lt $downSeen.Count; $i++) { Assert ($downSeen[$i] -ge $downSeen[$i - 1]) "the download's progress went backwards: $($downSeen -join ', ')" }
             $got = (Get-FileHash -LiteralPath $back -Algorithm SHA256).Hash
             Assert ($got -eq $want) "the copy back differs: SHA-256 $got, written $want"
-            $remaining = @($dialog | Where-Object { $_ -match '\(\s*[\d.,]+\s*[KMGT]?B\s*\)' -or $_ -match 'remaining' })
-            $explorer = if ($script:LocalMode) { 'Explorer''s dialog not looked at in -Local' } elseif ($remaining.Count) { "Explorer's dialog: $((@($remaining | Select-Object -Unique -First 4)) -join ' | ')" } else { "Explorer's dialog: no remaining-size figure read (texts: $((@($dialog | Select-Object -First 6)) -join ' | '))" }
+            if ($script:LocalMode) {
+                $explorer = 'Explorer''s dialog not looked at in -Local'
+            } else {
+                # Explorer's progress must move during the copy: at least
+                # three different remaining sizes read before the end, each
+                # smaller than the one before (Assert-ExplorerMoved).
+                $shown = ($readings | ForEach-Object { '{0} at {1:0} s' -f $_.Text, $_.At }) -join ', '
+                Assert-ExplorerMoved $readings $dialog
+                $explorer = "Explorer's dialog, items remaining (size left): $shown"
+            }
             $note = ("{0}; up {1:0} s, {2:0.0} MB/s, service said {3}%; back {4:0} s, {5:0.0} MB/s, service said {6}%; {7}; SHA-256 matches" -f $freeText, $upSecs, ($mb / $upSecs), ($(if ($upSeen.Count) { $upSeen -join ', ' } else { 'nothing (too quick)' })), $downSecs, ($mb / $downSecs), ($(if ($downSeen.Count) { $downSeen -join ', ' } else { 'nothing (too quick)' })), $explorer)
             Add-Result '12' $d.Name 'PASS' ((Get-Now) - $t0).TotalSeconds $title $note
             [void]$script:LargeDone.Add($d)
