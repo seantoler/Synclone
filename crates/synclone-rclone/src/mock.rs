@@ -70,6 +70,9 @@ struct Inner {
     /// Folders (`fs`, path) whose listing always fails, like OneDrive's
     /// locked Personal Vault.
     unlistable: HashSet<(String, String)>,
+    /// Folders whose size the cloud reports, by path (OneDrive reports the
+    /// total size of a folder's content; others report none, -1).
+    folder_sizes: HashMap<String, i64>,
     /// Every cloud call fails as a network error (no network).
     offline: bool,
     /// What every call about files is answered with while the service
@@ -613,6 +616,37 @@ impl MockRclone {
 
     /// Listing folder `path` of `fs` always fails, as OneDrive's locked
     /// Personal Vault does ("ObjectHandle is Invalid").
+    /// The size the cloud reports for the folder at `path`, as OneDrive
+    /// does (the total of its content); unset: -1, as most clouds.
+    pub fn set_folder_size(&self, path: &str, size: i64) {
+        self.inner
+            .lock()
+            .unwrap()
+            .folder_sizes
+            .insert(path.trim_matches('/').to_string(), size);
+    }
+
+    /// The folder at `path` can be listed again (the vault was unlocked).
+    pub fn set_listable(&self, fs: &str, path: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .unlistable
+            .remove(&(fs.to_string(), path.trim_matches('/').to_string()));
+    }
+
+    /// How many times the folder at `path` was asked to be listed.
+    pub fn listings_of(&self, path: &str) -> usize {
+        let p = path.trim_matches('/');
+        self.inner
+            .lock()
+            .unwrap()
+            .addressed
+            .iter()
+            .filter(|a| a.method == "operations/list" && a.path == p)
+            .count()
+    }
+
     pub fn set_unlistable(&self, fs: &str, path: &str) {
         self.inner
             .lock()
@@ -871,7 +905,14 @@ impl MockRclone {
             None => RemoteEntry {
                 path: path.to_string(),
                 name,
-                size: -1,
+                size: self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .folder_sizes
+                    .get(path.trim_matches('/'))
+                    .copied()
+                    .unwrap_or(-1),
                 mod_time: None,
                 is_dir: true,
                 id: if self.with_ids {
