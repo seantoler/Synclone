@@ -88,8 +88,24 @@ function Uninstall([string]$dir, [string[]]$extra) {
     # delete itself; that is done below).
     $p = Start-Process $u -ArgumentList (@('/S') + $extra + "_?=$dir") -Wait -PassThru
     Check ($p.ExitCode -eq 0) "the uninstaller exits with 0 (got $($p.ExitCode))"
-    Remove-Item -Force -ErrorAction SilentlyContinue $u
-    Remove-Item -Force -ErrorAction SilentlyContinue $dir
+    # Windows can hold the uninstaller's file for a moment after it exits.
+    # Deleted then, silently, it stayed, and Remove-Item of a folder that
+    # still holds something asks for confirmation, which a shell without a
+    # console cannot show: PowerShell 7 threw "Object reference not set to
+    # an instance of an object" (CI, 11 Dec). So: the uninstaller is
+    # deleted once Windows lets go of it, nothing else may be left, and the
+    # empty folder goes without any question.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (Test-Path -LiteralPath $u) {
+        try { Remove-Item -LiteralPath $u -Force -ErrorAction Stop }
+        catch {
+            if ($clock.Elapsed.TotalSeconds -gt 30) { throw "FAILED: the uninstaller in $dir could still not be deleted 30 s after it exited: $($_.Exception.Message)" }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    $left = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    Check ($left.Count -eq 0) "nothing else is left in $dir (found: $($left -join ', '))"
+    if (Test-Path -LiteralPath $dir) { [IO.Directory]::Delete($dir) }
 }
 
 # Synclone's data as an install in use leaves it.
