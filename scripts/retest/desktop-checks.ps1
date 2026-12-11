@@ -535,13 +535,19 @@ function Invoke-DriveChecks($D) {
         $tmp = Join-Path ([IO.Path]::GetTempPath()) "synclone-attn-$($script:Stamp).txt"
         [IO.File]::WriteAllText($tmp, 'a name Windows cannot hold')
         $base = "$($D.remote):$(if ("$($D.cloud_folder)".Trim('/')) { "$("$($D.cloud_folder)".Trim('/'))/" })$($script:Folder)"
-        $made = 0
-        foreach ($n in @('nul.txt', 'aux.txt')) {
-            if ((Invoke-Cloud @('copyto', $tmp, "$base/$n")) -eq 0) { $made++ }
+        # Names Windows reserves first. OneDrive refuses those (the 10 Dec
+        # round skipped D6 there); it takes names with ? and *, which rclone
+        # stores as look-alike characters and gives back as ? and *, the
+        # names Synclone sees and Windows cannot hold.
+        $names = $null
+        foreach ($pair in @(@('nul.txt', 'aux.txt'), @('what?.txt', 'star*.txt'))) {
+            $made = 0
+            foreach ($n in $pair) { if ((Invoke-Cloud @('copyto', $tmp, "$base/$n")) -eq 0) { $made++ } }
+            if ($made -eq 2) { $names = $pair; break }
+            foreach ($n in $pair) { [void](Invoke-Cloud @('deletefile', "$base/$n")) }
         }
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-        if ($made -lt 2) { foreach ($n in @('nul.txt', 'aux.txt')) { [void](Invoke-Cloud @('deletefile', "$base/$n")) } }
-        if ($made -lt 2) { throw "SKIP: this cloud does not take files named nul.txt and aux.txt, so the kit has nothing here that needs attention" }
+        if (-not $names) { throw "SKIP: this cloud takes neither nul.txt and aux.txt nor what?.txt and star*.txt, so the kit has nothing here that needs attention" }
         # Whatever happens next, the two files go again: left behind, they
         # are two items needing attention in every later check (Drime's D6
         # failed for Google Drive's leftovers, 10 Dec).
@@ -620,12 +626,12 @@ if ($close) {
         Assert (-not $seen.offscreen -and ($b[3] - $b[1]) -gt 0 -and $b[1] -ge $w[1] -and $b[3] -le $w[3] -and $b[0] -ge $w[0] -and $b[2] -le $w[2]) "the Close button is not inside the window (button $($b -join ','); window $($w -join ','))"
         $shown = @($seen.texts)
         $listed = @((Ask 'attention' @{}).items).Count
-        Assert (@($shown | Where-Object { $_ -like '*nul.txt*' -or $_ -like '*aux.txt*' }).Count -ge 2) "the window does not name both files while the service lists $listed item(s). At first sight it showed: $((@($seen.texts_at_first) | Select-Object -First 8) -join ' | '); seven seconds later: $(($shown | Select-Object -First 8) -join ' | ')"
+        Assert (@($shown | Where-Object { $t = "$_"; @($names | Where-Object { $t.Contains($_) }).Count -gt 0 }).Count -ge 2) "the window does not name both files while the service lists $listed item(s). At first sight it showed: $((@($seen.texts_at_first) | Select-Object -First 8) -join ' | '); seven seconds later: $(($shown | Select-Object -First 8) -join ' | ')"
         } finally {
             foreach ($w in @(Get-Process Synclone -ErrorAction SilentlyContinue | Where-Object { "$($_.MainWindowTitle)" -like 'What needs attention*' })) { try { [void]$w.CloseMainWindow() } catch { } }
             Start-Sleep -Seconds 1
             # Away again, so the drive ends with nothing needing attention.
-            foreach ($n in @('nul.txt', 'aux.txt')) { [void](Invoke-Cloud @('deletefile', "$base/$n")) }
+            foreach ($n in $names) { [void](Invoke-Cloud @('deletefile', "$base/$n")) }
             try { [void](Ask 'sync' @{ drive_id = $D.id } 300) } catch { }
         }
         [void](Wait-For { @((Ask 'attention' @{}).items).Count -eq 0 } 120 'What needs attention to be empty again')
