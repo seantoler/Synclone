@@ -330,7 +330,9 @@ impl Engine {
             }
             let display = self.unique_display_name(&r)?;
             let d = self.new_drive(&r, &kind, display, true);
-            added.push(self.insert_and_register(d).await?);
+            let d = self.insert_and_register(d).await?;
+            let _ = self.refresh_account(&d).await;
+            added.push(d);
         }
         Ok(added)
     }
@@ -408,6 +410,7 @@ impl Engine {
             anyhow::anyhow!("{}{DETAILS_MARK}{technical}", plain_sign_in_failure(kind, &technical))
         })?;
         self.keep_from_import(&remote)?;
+        self.note_created_remote(&remote)?;
         Ok(remote)
     }
 
@@ -444,6 +447,7 @@ impl Engine {
                 Ok(false) => same = false,
                 Err(e) => {
                     let _ = self.api.config_delete(&new).await;
+                    let _ = self.forget_created_remote(&new);
                     return Err(e.context(format!(
                         "could not check the new sign-in to {service}; nothing was changed"
                     )));
@@ -452,6 +456,7 @@ impl Engine {
         }
         if !same {
             let _ = self.api.config_delete(&new).await;
+            let _ = self.forget_created_remote(&new);
             bail!(
                 "That sign-in is to a different {service} account than the one {} belongs to. Nothing was changed.                  Sign in again with the account this folder was connected with.",
                 d.display_name
@@ -475,7 +480,10 @@ impl Engine {
         if let Err(e) = self.api.config_delete(&old).await {
             tracing::warn!("could not remove the old sign-in {old}: {e}");
         }
-        self.drive(id)
+        let _ = self.forget_created_remote(&old);
+        let d = self.drive(id)?;
+        let _ = self.refresh_account(&d).await;
+        Ok(d)
     }
 
     /// Whether the sign-in `remote` reaches the account `d` belongs to:
@@ -519,7 +527,7 @@ impl Engine {
         self.settings.google_client.is_some() || !self.settings.google_needs_own_client
     }
 
-    fn keep_from_import(&self, remote: &str) -> Result<()> {
+    pub(crate) fn keep_from_import(&self, remote: &str) -> Result<()> {
         let mut hidden: Vec<String> = self
             .db
             .setting("hidden_remotes")?
@@ -564,6 +572,7 @@ impl Engine {
         if d.is_folder_drive() {
             tracing::info!("{} shows {}", d.display_name, d.location());
         }
+        let _ = self.refresh_account(&d).await;
         Ok(d)
     }
 

@@ -77,6 +77,8 @@ struct Inner {
     refusing: Option<String>,
     /// Whether the service answers [`RcloneApi::content_tag`].
     content_tags: bool,
+    /// What `account` answers per sign-in name.
+    accounts: std::collections::HashMap<String, crate::account::AccountName>,
     /// Content tags handed out, by ID: the tag and the digest of the
     /// content it names.
     tags: HashMap<String, (String, String)>,
@@ -343,6 +345,17 @@ impl MockRclone {
     }
 
     /// Turn the answers of [`RcloneApi::content_tag`] on or off.
+    /// The account the sign-in `remote` is for, as the service would name it.
+    pub fn set_account(&self, remote: &str, email: &str) {
+        self.inner.lock().unwrap().accounts.insert(
+            remote.to_string(),
+            crate::account::AccountName {
+                name: email.to_string(),
+                kind: if email.contains('@') { "email" } else { "name" },
+            },
+        );
+    }
+
     pub fn set_content_tags(&self, on: bool) {
         self.inner.lock().unwrap().content_tags = on;
     }
@@ -1350,6 +1363,11 @@ impl RcloneApi for MockRclone {
             free: Some((1 << 40) - used),
             trashed: None,
         })
+    }
+
+    async fn account(&self, remote: &str) -> Result<Option<crate::account::AccountName>> {
+        self.enter("account")?;
+        Ok(self.inner.lock().unwrap().accounts.get(remote).cloned())
     }
 
     async fn content_tag(&self, fs: &str, id: &str) -> Result<Option<ContentTag>> {

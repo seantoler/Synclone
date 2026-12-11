@@ -70,6 +70,12 @@ pub trait RcloneApi: Send + Sync {
     async fn content_tag(&self, _fs: &str, _id: &str) -> Result<Option<ContentTag>> {
         Ok(None)
     }
+    /// Which account the sign-in `remote` (a name, no colon) is for, as
+    /// the service names it, where Synclone knows how to ask (see
+    /// [`crate::account`]). `None` when it cannot be asked. Read-only.
+    async fn account(&self, _remote: &str) -> Result<Option<crate::account::AccountName>> {
+        Ok(None)
+    }
     async fn hashsum_file(&self, fs: &str, remote: &str, hash_type: &str) -> Result<Option<String>>;
 
     // ---- writing (counted by the mock; see REMOTE_WRITE_CALLS) ----

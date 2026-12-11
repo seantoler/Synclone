@@ -184,7 +184,8 @@ fn open_page_now(app: &AppHandle, page: &str, query: Option<&str>) {
         "settings" => ("Settings", 620.0, 600.0),
         "attention" => ("What needs attention", 640.0, 520.0),
         "disconnect" => ("Disconnect", 520.0, 360.0),
-        "drive" => ("Cloud drive", 560.0, 420.0),
+        "remove" => ("Remove", 560.0, 440.0),
+        "drive" => ("Cloud drive", 560.0, 470.0),
         "quit" => ("Quit", 460.0, 220.0),
         _ => return,
     };
@@ -272,6 +273,10 @@ async fn drive_action(app: &AppHandle, st: &AppState, id: &str) -> anyhow::Resul
         "connect" => synclone_app::tray::connect_again(&st.client, drive_id).await,
         "disconnect" => {
             open_page(app, "disconnect", Some(&format!("id={drive_id}")));
+            Ok(Value::Null)
+        }
+        "remove" => {
+            open_page(app, "remove", Some(&format!("id={drive_id}")));
             Ok(Value::Null)
         }
         "details" => {
@@ -379,6 +384,17 @@ fn build_menu(
             _ => name.to_string(),
         };
         let mut sub = SubmenuBuilder::new(app, label);
+        // The account the drive is signed in to, as plain text (D-061).
+        if let Some(account) = d["account"].as_str() {
+            sub = sub.item(&MenuItem::with_id(
+                app,
+                format!("drive:{id}:account"),
+                format!("Signed in as {account}"),
+                false,
+                None::<&str>,
+            )?);
+            sub = sub.separator();
+        }
         if connected {
             sub = sub
                 .text(format!("drive:{id}:open"), "Open folder")
@@ -391,9 +407,12 @@ fn build_menu(
             sub = sub
                 .separator()
                 .text(format!("drive:{id}:details"), "Details…")
-                .text(format!("drive:{id}:disconnect"), "Disconnect…");
+                .text(format!("drive:{id}:disconnect"), "Disconnect…")
+                .text(format!("drive:{id}:remove"), "Remove…");
         } else {
-            sub = sub.text(format!("drive:{id}:connect"), "Connect again");
+            sub = sub
+                .text(format!("drive:{id}:connect"), "Connect again")
+                .text(format!("drive:{id}:remove"), "Remove…");
         }
         m = m.item(&sub.build()?);
     }
@@ -614,8 +633,10 @@ async fn wait_service(state: State<'_, Arc<AppState>>, path: String) -> Result<(
 
 // Async, so neither runs on the main thread inside WebView2's callback.
 #[tauri::command]
-async fn open_window(app: AppHandle, page: String) {
-    open_page(&app, &page, None);
+async fn open_window(app: AppHandle, page: String, drive_id: Option<i64>) {
+    // A window about one drive (Remove from What needs attention).
+    let query = drive_id.map(|id| format!("id={id}"));
+    open_page(&app, &page, query.as_deref());
 }
 
 #[tauri::command]

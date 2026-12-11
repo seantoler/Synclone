@@ -13,6 +13,8 @@
     <h2>Attention needed</h2>
     <p id="attention-text"></p>
   </div>
+  <label>Signed in as</label>
+  <div id="account" class="muted"></div>
   <label>On this computer</label>
   <div id="folder" class="muted"></div>
   <label>State</label>
@@ -24,6 +26,7 @@
     <button id="close" class="left">Close</button>
     <button id="open">Open folder</button>
     <button id="disconnect">Disconnect…</button>
+    <button id="remove">Remove…</button>
   </div>
   <div class="note rclone-terms" id="details"></div>
 </main>
@@ -36,7 +39,7 @@ async function load() {
   drive = drives.find((d) => d.id === id);
   if (!drive) {
     $('what').textContent = 'This cloud drive is not connected.';
-    for (const b of ['open', 'disconnect']) $(b).disabled = true;
+    for (const b of ['open', 'disconnect', 'remove']) $(b).disabled = true;
     return;
   }
   $('title').textContent = drive.name;
@@ -45,6 +48,7 @@ async function load() {
     : `${drive.service}: the whole cloud.`;
   show('attention', !!drive.attention);
   $('attention-text').textContent = drive.attention || '';
+  $('account').textContent = drive.account || `Not known: ${drive.service} did not say which account this is.`;
   $('folder').textContent = drive.folder;
   $('state').textContent =
     drive.state !== 'connected' ? 'Disconnected' : drive.attention ? 'Not syncing (attention needed)' : drive.paused ? 'Paused' : drive.waiting ? drive.waiting : 'Syncing';
@@ -54,6 +58,7 @@ async function load() {
 $('close').onclick = () => invoke('close_self');
 $('open').onclick = () => drive && invoke('open_path', { path: drive.folder });
 $('disconnect').onclick = () => { location.href = `disconnect.html?id=${id}`; };
+$('remove').onclick = () => { location.href = `remove.html?id=${id}`; };
 load().catch((e) => { $('error').textContent = errorText(e); show('error', true); });
 setInterval(() => load().catch(() => {}), 5000);
 </script>

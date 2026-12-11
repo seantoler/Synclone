@@ -128,17 +128,31 @@ function Wait-Desktop($Session, [int]$Seconds = 300) {
     # screen can be taken. Windows' own tscon puts the session on the
     # machine's screen, unlocked. No password is involved; it needs the
     # administrator's rights tester has in a session opened from the host.
+    # Looked at again for up to 90 s if it could not be put there.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
     $how = Invoke-Command -Session $Session -ScriptBlock {
         $line = @(quser 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -match "^\s*>?$([regex]::Escape($env:USERNAME))\s" }) | Select-Object -First 1
         if ("$line" -notmatch '\s(\d+)\s+(Active|Disc)') { return "could not read tester's session from: $line" }
         $id = $Matches[1]
-        if ("$line" -match '\sconsole\s' -and $Matches[2] -eq 'Active' -and -not (Get-Process LogonUI -ErrorAction SilentlyContinue)) { return 'on the screen already' }
+        $state = $Matches[2]
+        # (Read before the next -match, which replaces $Matches: until 10 Dec
+        # this test never held, which went unseen while every snapshot woke
+        # with the session cut off.)
+        $onScreen = "$line" -match '\sconsole\s'
+        if ($onScreen -and $state -eq 'Active' -and -not (Get-Process LogonUI -ErrorAction SilentlyContinue)) { return 'on the screen already' }
+        # tscon refuses a session that is on the screen already (7045):
+        # cut it off first, then put it back.
+        if ($onScreen) { [void](& tsdiscon.exe $id 2>&1 | Out-String); Start-Sleep -Seconds 3 }
         $o = & tscon.exe $id /dest:console 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { return "tscon failed ($LASTEXITCODE): $($o.Trim())" }
         Start-Sleep -Seconds 5
         return 'moved to the screen'
     }
-    if ($how -notlike 'on the screen*' -and $how -notlike 'moved*') { throw "tester's desktop could not be put on the machine's screen: $how" }
+    if ($how -like 'on the screen*' -or $how -like 'moved*') { break }
+    if ($clock.Elapsed.TotalSeconds -gt 90) { throw "tester's desktop could not be put on the machine's screen: $how" }
+    Start-Sleep -Seconds 5
+    }
     return $how
 }
 
