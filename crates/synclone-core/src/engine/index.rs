@@ -164,6 +164,28 @@ impl Engine {
         Ok(report)
     }
 
+    /// Whether the folder at `p` is one the cloud would not list, still as
+    /// the cloud reported it then and for less than a day: then it is not
+    /// listed again. Asks the cloud about the folder itself (one stat,
+    /// which the cloud answers for a locked vault).
+    async fn still_closed(&self, drive: &Drive, p: &RelPath) -> bool {
+        const DAY_MS: i64 = 24 * 3600 * 1000;
+        let key = (drive.id, p.as_str().to_string());
+        let Some((sign, at)) = self.closed.lock().unwrap().get(&key).copied() else {
+            return false;
+        };
+        let now = match self.cloud(drive).stat(p, &ListOpts::default()).await {
+            Ok(Some(e)) => Some(closed_sign(&e)),
+            _ => None,
+        };
+        if now == Some(sign) && self.now() - at < DAY_MS {
+            tracing::debug!("{}: {p} is still closed to Synclone; not listed", drive.display_name);
+            return true;
+        }
+        self.closed.lock().unwrap().remove(&key);
+        false
+    }
+
     /// List `task.path`, diff it against the DB, write the changes, and
     /// return its subfolders (with inherited pin state). Items missing from
     /// the listing are appended to `missing` (applied at the end).
@@ -174,6 +196,9 @@ impl Engine {
         report: &mut PollReport,
         missing: &mut Vec<Item>,
     ) -> Result<Vec<(RelPath, bool)>> {
+        if !task.path.is_root() && self.still_closed(drive, &task.path).await {
+            return Ok(Vec::new());
+        }
         let entries = match self.cloud(drive).list(&task.path, &self.list_opts(drive)).await {
             Ok(e) => e,
             // The folder vanished since its parent was listed: the parent's
@@ -200,25 +225,45 @@ impl Engine {
                 // (an error, where others say "not there"; D-051): asked
                 // about directly, it is plainly not there. That is the
                 // case above, not a folder the cloud keeps closed.
-                if matches!(self.stat_remote(drive, &task.path).await, Ok(None)) {
+                let st = self.cloud(drive).stat(&task.path, &ListOpts::default()).await;
+                let gone = match &st {
+                    Ok(None) => true,
+                    Ok(Some(_)) => false,
+                    Err(se) => self.folder_is_gone(drive, &task.path, se).await,
+                };
+                if gone {
                     tracing::debug!("{}: {} is gone in the cloud: {e:#}", drive.display_name, task.path);
                     return Ok(Vec::new());
                 }
+                // Not asked again while the cloud reports the folder as it
+                // is now: each listing put two errors in rclone's log, at
+                // every check (42 in one round's log, 10 Dec; D-066).
+                let seen = st.as_ref().ok().and_then(|o| o.as_ref()).map(closed_sign);
+                if let Some(sign) = seen {
+                    self.closed
+                        .lock()
+                        .unwrap()
+                        .insert((drive.id, task.path.as_str().to_string()), (sign, self.now()));
+                }
+                // OneDrive reports a folder's total size: an empty vault
+                // hides nothing, and nothing is said of it. Where the size
+                // is not known (-1), it may hide files.
+                let hides = !matches!(seen, Some((0, _)));
                 let key = format!("unlistable:{}:{}", drive.id, task.path);
-                let first = self.db.setting(&key)?.is_none();
-                // Said once; a locked Personal Vault answers like this at
-                // every check, several times a minute while it is open in
-                // Explorer (seen on the real OneDrive, 10 Dec).
-                if first {
+                let said = self.db.setting(&key)?;
+                if said.is_none() {
                     tracing::warn!(
-                        "{}: could not list {}, skipped at every check from now on: {e:#}",
+                        "{}: could not list {}, passed over until it changes: {e:#}",
                         drive.display_name,
                         task.path
                     );
                 } else {
                     tracing::debug!("{}: could not list {}, skipped: {e:#}", drive.display_name, task.path);
                 }
-                if first {
+                if said.is_none() && !hides {
+                    self.db.set_setting(&key, "0")?;
+                }
+                if hides && said.as_deref() != Some("1") {
                     self.db.set_setting(&key, "1")?;
                     self.db.log_activity(
                         Some(drive.id),
@@ -491,4 +536,10 @@ pub fn is_rate_limited(e: &anyhow::Error) -> bool {
         .find_map(|c| c.downcast_ref::<RcloneError>())
         .map(|r| r.kind == ErrorKind::RateLimited)
         .unwrap_or(false)
+}
+
+/// What the cloud reports of a folder it will not list: its size (the
+/// total of its content on OneDrive, -1 where unknown) and its time.
+fn closed_sign(e: &RemoteEntry) -> (i64, Option<i64>) {
+    (e.size, e.mod_time.map(|t| t.timestamp_millis()))
 }

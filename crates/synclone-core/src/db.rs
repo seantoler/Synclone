@@ -724,6 +724,36 @@ impl Db {
         Ok(())
     }
 
+    /// Keep the digest of a synced file that was read after its record was
+    /// written: only while the record still holds that synced version and
+    /// that local copy, and no digest yet. Returns whether it was kept.
+    pub fn keep_synced_sum(
+        &self,
+        drive: DriveId,
+        path: &RelPath,
+        synced: &RemoteMeta,
+        local: LocalFingerprint,
+        sum: &str,
+    ) -> DbResult<bool> {
+        let n = self.lock().execute(
+            "UPDATE items SET synced_sum = ?1
+             WHERE drive_id = ?2 AND path = ?3 AND synced_sum IS NULL
+               AND synced_size IS ?4 AND synced_mtime IS ?5 AND synced_id IS ?6
+               AND local_size IS ?7 AND local_mtime IS ?8",
+            params![
+                sum,
+                drive,
+                path.as_str(),
+                synced.size,
+                synced.mtime_ns,
+                synced.id,
+                local.size,
+                local.mtime_ns
+            ],
+        )?;
+        Ok(n == 1)
+    }
+
     pub fn delete_item(&self, drive: DriveId, path: &RelPath) -> DbResult<()> {
         self.lock().execute(
             "DELETE FROM items WHERE drive_id = ?1 AND path = ?2",

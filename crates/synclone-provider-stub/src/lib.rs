@@ -5,7 +5,7 @@
 //! Layout: `<root>/<drive display name>/<path>`. Files removed "to the OS
 //! trash" go to `<recycle>/<n>-<name>` so tests can check nothing is lost.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -17,11 +17,17 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 pub const STUB_EXT: &str = ".sclstub";
 
+/// Run once when Synclone next asks whether a file is open (tests).
+type OpenCheckHook = Box<dyn FnOnce() + Send>;
+
 pub struct StubProvider {
     root: PathBuf,
     recycle: PathBuf,
     rules: NameRules,
     open: Mutex<HashSet<(DriveId, String)>>,
+    /// Run once, the next time Synclone asks whether this file is open
+    /// (tests: the program writing it finishes just then).
+    on_open_check: Mutex<HashMap<(DriveId, String), OpenCheckHook>>,
     tx: UnboundedSender<ProviderEvent>,
     rx: Mutex<Option<UnboundedReceiver<ProviderEvent>>>,
     seq: AtomicU64,
@@ -58,6 +64,7 @@ impl StubProvider {
             recycle,
             rules: NameRules::POSIX,
             open: Mutex::new(HashSet::new()),
+            on_open_check: Mutex::new(HashMap::new()),
             tx,
             rx: Mutex::new(Some(rx)),
             seq: AtomicU64::new(0),
@@ -107,6 +114,15 @@ impl StubProvider {
         } else {
             g.remove(&(d, p.as_str().to_string()));
         }
+    }
+
+    /// Run `f` once, the next time Synclone asks whether the file at `p`
+    /// is open (tests).
+    pub fn when_asked_if_open(&self, d: DriveId, p: &RelPath, f: impl FnOnce() + Send + 'static) {
+        self.on_open_check
+            .lock()
+            .unwrap()
+            .insert((d, p.as_str().to_string()), Box::new(f));
     }
 
     /// Send an OS event, as Explorer / Finder would.
@@ -301,6 +317,14 @@ impl Provider for StubProvider {
     }
 
     fn is_open(&self, drive: &Drive, path: &RelPath) -> Result<bool> {
+        let hook = self
+            .on_open_check
+            .lock()
+            .unwrap()
+            .remove(&(drive.id, path.as_str().to_string()));
+        if let Some(f) = hook {
+            f();
+        }
         Ok(self
             .open
             .lock()

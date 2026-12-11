@@ -3,7 +3,7 @@
 //! PLAN.md §5. Every decision is re-derived from current state, so a
 //! reconcile is idempotent and safe to repeat after a crash.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, Context, Result};
@@ -84,7 +84,7 @@ impl Engine {
     /// a plain "not there" for one of them makes `p` gone. Errors that say
     /// nothing about the file (no network, slow down, signed out) are
     /// never read this way.
-    async fn folder_is_gone(&self, d: &Drive, p: &RelPath, e: &super::cloud::CloudError) -> bool {
+    pub(crate) async fn folder_is_gone(&self, d: &Drive, p: &RelPath, e: &super::cloud::CloudError) -> bool {
         if e.kind() != Some(synclone_rclone::ErrorKind::Other) {
             return false;
         }
@@ -466,13 +466,18 @@ impl Engine {
         self.db.clear_freed(drive, p)?;
         it.synced = it.remote.clone();
         // What Windows was just given is the cloud's content of this moment.
-        it.synced_sum = self.sum_to_keep(&d, p, served);
+        // Its digest is read apart, after the record is written: this runs
+        // as the event comes in, and a whole file must not be read here.
+        it.synced_sum = None;
         it.synced_tag = None;
         let ask_for_tag = self.tags_work(&d);
         it.local_base = Some(served);
         it.local_state = LocalState::Downloaded;
         it.dirty = false;
         self.db.upsert_item(&it)?;
+        if let Some(synced) = it.synced.clone() {
+            self.keep_sum_apart(&d, p, served, synced);
+        }
         // Downloads stay: keep it from being freed automatically.
         self.provider.set_state(&d, p, LocalState::Downloaded)?;
         // A "hydrate" op queued for the same open is now done.
@@ -732,7 +737,7 @@ impl Engine {
                 Some(r) => {
                     // Rule 9: created on both sides.
                     if self.same_content(d, p, fp, &r).await? {
-                        self.adopt(d, p, fp, r)
+                        self.adopt(d, p, fp, r).await
                     } else if self
                         .db
                         .conflicts(true)?
@@ -891,7 +896,7 @@ impl Engine {
                 let Some(base) = it.synced.clone() else {
                     // Local file never synced, remote file exists: rule 9.
                     if self.same_content(d, p, fp, &r).await? {
-                        return self.adopt(d, p, fp, r);
+                        return self.adopt(d, p, fp, r).await;
                     }
                     return self.keep_both(d, p, Some(it), fp, r).await;
                 };
@@ -1030,7 +1035,7 @@ impl Engine {
                     // Rule 4.
                     (true, true) => {
                         if self.same_content(d, p, fp, &r).await? {
-                            return self.adopt(d, p, fp, r);
+                            return self.adopt(d, p, fp, r).await;
                         }
                         self.keep_both(d, p, Some(it), fp, r).await
                     }
@@ -1354,7 +1359,7 @@ impl Engine {
     }
 
     /// Record a local file and remote object as already in sync.
-    fn adopt(&self, d: &Drive, p: &RelPath, fp: LocalFingerprint, r: RemoteMeta) -> Result<Outcome> {
+    async fn adopt(&self, d: &Drive, p: &RelPath, fp: LocalFingerprint, r: RemoteMeta) -> Result<Outcome> {
         let mut it = self
             .db
             .item(d.id, p)?
@@ -1362,7 +1367,7 @@ impl Engine {
         it.remote = Some(r.clone());
         it.synced = Some(r);
         // The local file was just found to hold the cloud's content.
-        it.synced_sum = self.sum_to_keep(d, p, fp);
+        it.synced_sum = self.sum_to_keep(d, p, fp).await;
         it.synced_tag = None;
         if self.tags_work(d) {
             // Its content's name is asked for by a look at the file.
@@ -1441,12 +1446,40 @@ impl Engine {
     /// being recorded as synced: only on a service that reports nothing
     /// about content itself, and only if the file is still `fp` after it
     /// was read.
-    fn sum_to_keep(&self, d: &Drive, p: &RelPath, fp: LocalFingerprint) -> Option<String> {
+    async fn sum_to_keep(&self, d: &Drive, p: &RelPath, fp: LocalFingerprint) -> Option<String> {
         if !self.rules(d).content_decides {
             return None;
         }
-        let sum = file_sum(&self.provider.content_path(d, p)).ok()?;
+        let sum = file_sum_apart(self.provider.content_path(d, p)).await.ok()?;
         (self.provider.local_status(d, p).ok()? == LocalStatus::File(fp)).then_some(sum)
+    }
+
+    /// [`Self::sum_to_keep`] for a record already written with `synced`
+    /// and `fp` and no digest, from code that may not wait: the file is
+    /// read on a thread of its own, and the digest is kept only if the
+    /// record and the file are still the same then.
+    fn keep_sum_apart(&self, d: &Drive, p: &RelPath, fp: LocalFingerprint, synced: RemoteMeta) {
+        if !self.rules(d).content_decides {
+            return;
+        }
+        let (db, provider, d, p) = (self.db.clone(), self.provider.clone(), d.clone(), p.clone());
+        let work = move || {
+            let Ok(sum) = file_sum(&provider.content_path(&d, &p)) else {
+                return;
+            };
+            if provider.local_status(&d, &p).ok() != Some(LocalStatus::File(fp)) {
+                return;
+            }
+            if let Err(e) = db.keep_synced_sum(d.id, &p, &synced, fp, &sum) {
+                tracing::warn!("{p} in {}: its digest was not kept: {e}", d.display_name);
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn_blocking(work);
+            }
+            Err(_) => work(),
+        }
     }
 
     /// The cloud reports a new time for `p` with the ID and size of the
@@ -1498,7 +1531,7 @@ impl Engine {
                 // Changed again while it was read: the next look decides.
                 return Ok::<_, anyhow::Error>(None);
             }
-            Ok(Some(file_sum(&staged)?))
+            Ok(Some(file_sum_apart(staged.clone()).await?))
         }
         .await;
         let _ = std::fs::remove_file(&staged);
@@ -1507,7 +1540,7 @@ impl Engine {
         };
         let known = match (&it.synced_sum, clean) {
             (Some(s), _) => Some(s.clone()),
-            (None, Some(fp)) => self.sum_to_keep(d, p, fp),
+            (None, Some(fp)) => self.sum_to_keep(d, p, fp).await,
             (None, None) => None,
         };
         let same = known.as_deref() == Some(cloud_sum.as_str());
@@ -1600,7 +1633,13 @@ impl Engine {
             if r.size >= 0 && std::fs::metadata(&staged)?.len() as i64 != r.size {
                 return Ok(false);
             }
-            Ok(files_equal_streaming(&self.provider.content_path(d, p), &staged))
+            let local = self.provider.content_path(d, p);
+            let other = staged.clone();
+            Ok(
+                tokio::task::spawn_blocking(move || files_equal_streaming(&local, &other))
+                    .await
+                    .unwrap_or(false),
+            )
         }
         .await;
         let _ = std::fs::remove_file(&staged);
@@ -1619,6 +1658,13 @@ impl Engine {
         }
         if self.provider.is_open(d, p)? {
             return Ok(self.defer("open"));
+        }
+        // The size and time this step took may be of a file still being
+        // written, whose writer closed it just before the look above: sent
+        // with those, it reads as changed afterwards and is sent again
+        // (4 GB twice on Drime, 11 Dec). Look again once it holds still.
+        if self.provider.local_status(d, p)? != LocalStatus::File(fp) {
+            return Ok(self.defer("changed while it was looked at"));
         }
         // Re-stat right before writing: if the remote moved on since the
         // decision, start over rather than overwrite (§4.4).
@@ -1649,7 +1695,7 @@ impl Engine {
         let (dir, name) = split_local(&path)?;
         // What is about to be sent, for telling later whether the cloud
         // still has it (only where the service reports nothing of the kind).
-        let sum = self.sum_to_keep(d, p, fp);
+        let sum = self.sum_to_keep(d, p, fp).await;
         self.cloud(d)
             .upload(&dir, &name, p)
             .await
@@ -1754,8 +1800,22 @@ impl Engine {
                     }
                 }
             }
-            let sum = self.rules(d).content_decides.then(|| file_sum(&staged).ok()).flatten();
-            let fp = match self.provider.commit_download(d, p, &staged, &it.meta(), expected) {
+            let sum = if self.rules(d).content_decides {
+                file_sum_apart(staged.clone()).await.ok()
+            } else {
+                None
+            };
+            // Handing the file to the system (on Windows, filling the
+            // placeholder from the staged copy) reads all of it: on a
+            // thread of its own, not on the service's async workers (D-065).
+            let handed = {
+                let (provider, dd, pp, st, meta) =
+                    (self.provider.clone(), d.clone(), p.clone(), staged.clone(), it.meta());
+                tokio::task::spawn_blocking(move || provider.commit_download(&dd, &pp, &st, &meta, expected))
+                    .await
+                    .map_err(|e| anyhow!("writing the downloaded {p}: {e}"))?
+            };
+            let fp = match handed {
                 Ok(fp) => fp,
                 Err(e) => {
                     // Changed meanwhile, or a program holds it (Explorer reads
@@ -2403,6 +2463,15 @@ fn files_equal_streaming(a: &Path, b: &Path) -> bool {
         }
         Ok(got)
     }
+}
+
+/// [`file_sum`] on a thread of its own, never on the service's async
+/// workers: a 4 GB file read there kept the service from answering for
+/// seconds (round of 10 Dec, check 12 on Drime; D-065).
+pub(crate) async fn file_sum_apart(path: PathBuf) -> std::io::Result<String> {
+    tokio::task::spawn_blocking(move || file_sum(&path))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// SHA-256 of a file's content, in hex, read in chunks.
