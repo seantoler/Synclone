@@ -54,6 +54,10 @@
 .PARAMETER Only
   Passed to retest.ps1: run only these checks.
 
+.PARAMETER Drives
+  Passed to retest.ps1: run only on these drives (names as the kit lists
+  them, for example Drime_synclone-test).
+
 .PARAMETER SaveSnapshot
   After the run, take a snapshot with this name.
 
@@ -77,6 +81,7 @@ param(
     [ValidateSet('Folder', 'WholeCloud', 'Both')][string]$Mode = 'Folder',
     [switch]$MarkThrowawayAccounts,
     [string[]]$Only,
+    [string[]]$Drives,
     [switch]$AlsoUninstall,
     [switch]$SkipInstallerCheck,
     [switch]$SkipRetest,
@@ -363,6 +368,7 @@ try {
             if ($m -eq 'WholeCloud') { $a += ' -WholeCloud' }
             if ($guestRecord) { $a += " -TestAccounts '$guestRecord'" }
             if ($guestRecord -and $Snapshot) { $a += " -Snapshot '$($Snapshot -replace "'", "''")'" }
+            if ($Drives) { $a += " -Drives $(($Drives | ForEach-Object { "'$($_ -replace "'", "''")'" }) -join ',')" }
             if ($Only) { $a += " -Only $(($Only | ForEach-Object { "'$_'" }) -join ',')" }
             [void](Invoke-Step "Retest kit ($what)" "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$guestKit\retest.ps1' $a; exit `$LASTEXITCODE" 14400 "retest-$m")
         }
