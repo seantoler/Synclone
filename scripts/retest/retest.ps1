@@ -1517,7 +1517,7 @@ function Invoke-Check12 {
         $size = [int64]$mb * 1024 * 1024
         $title = "A file of $mb MB there and back: upload, free up space, copy back; progress and hash"
         if ($d.Broken) { Add-Result '12' $d.Name 'SKIP' 0 $title "not run: $($d.Broken)"; continue }
-        $t0 = Get-Date
+        $t0 = Get-Now
         $mark = Get-ActivityMark
         $logFrom = Get-LogLength
         $rel = 'c12/large.bin'
@@ -1545,12 +1545,12 @@ function Invoke-Check12 {
                 for ($i = 0; $i -lt $mb; $i++) { $rng.NextBytes($block); $fs.Write($block, 0, $block.Length); $sha.AppendData($block) }
             } finally { $fs.Dispose() }
             $want = ([BitConverter]::ToString($sha.GetHashAndReset())).Replace('-', '')
-            $savedAt = Get-Date
+            $savedAt = Get-Now
             # Uploaded: timed, with what the service says on the way.
             $upSeen = New-Object System.Collections.ArrayList
-            $until = (Get-Date).AddSeconds([Math]::Max(900, $mb * 3) * $script:Scale)
+            $until = (Get-Now).AddSeconds([Math]::Max(900, $mb * 3) * $script:Scale)
             while (@(Get-Act $d $rel 'upload' $mark).Count -lt 1) {
-                if ((Get-Date) -gt $until) { throw "no ""Uploaded"" entry for $rel after $([int]((Get-Date) - $savedAt).TotalSeconds) s" }
+                if ((Get-Now) -gt $until) { throw "no ""Uploaded"" entry for $rel after $([int]((Get-Now) - $savedAt).TotalSeconds) s" }
                 $pc = Get-TransferPercent $d 'large.bin' 'upload'
                 if ($null -ne $pc -and ($upSeen.Count -eq 0 -or $upSeen[$upSeen.Count - 1] -ne $pc)) { [void]$upSeen.Add($pc) }
                 Start-Sleep -Seconds 2
@@ -1567,7 +1567,7 @@ function Invoke-Check12 {
             Remove-Item -LiteralPath $back -Force -ErrorAction SilentlyContinue
             $downSeen = New-Object System.Collections.ArrayList
             $dialog = New-Object System.Collections.ArrayList
-            $copyAt = Get-Date
+            $copyAt = Get-Now
             if ($script:LocalMode) {
                 # No windows in -Local: the same download, by a plain read.
                 $job = Start-Job -ScriptBlock { param($a, $b) [IO.File]::Copy($a, $b) } -ArgumentList $p, $back
@@ -1581,8 +1581,9 @@ function Invoke-Check12 {
                     $sh = New-Object -ComObject Shell.Application
                     $sh.NameSpace($dir).CopyHere($a, 0)
                     $leaf = Split-Path $a -Leaf
-                    $until = (Get-Date).AddHours(3)
-                    while ((Get-Date) -lt $until) {
+                    # A job has none of the kit's functions: its own stopwatch.
+                    $clock = [Diagnostics.Stopwatch]::StartNew()
+                    while ($clock.Elapsed.TotalHours -lt 3) {
                         Start-Sleep -Seconds 1
                         $f = Join-Path $dir $leaf
                         if ((Test-Path -LiteralPath $f) -and (Get-Item -LiteralPath $f).Length -eq (Get-Item -LiteralPath $a).Length) {
@@ -1591,9 +1592,9 @@ function Invoke-Check12 {
                     }
                 } -ArgumentList $p, (Split-Path $back -Parent)
             }
-            $until = (Get-Date).AddSeconds([Math]::Max(900, $mb * 3) * $script:Scale)
+            $until = (Get-Now).AddSeconds([Math]::Max(900, $mb * 3) * $script:Scale)
             while ($job.State -eq 'Running') {
-                if ((Get-Date) -gt $until) { Stop-Job $job; throw "the copy back did not finish in $([int]((Get-Date) - $copyAt).TotalSeconds) s" }
+                if ((Get-Now) -gt $until) { Stop-Job $job; throw "the copy back did not finish in $([int]((Get-Now) - $copyAt).TotalSeconds) s" }
                 $pc = Get-TransferPercent $d 'large.bin' 'download'
                 if ($null -ne $pc -and ($downSeen.Count -eq 0 -or $downSeen[$downSeen.Count - 1] -ne $pc)) { [void]$downSeen.Add($pc) }
                 if (-not $script:LocalMode) {
@@ -1603,17 +1604,17 @@ function Invoke-Check12 {
             }
             Receive-Job $job -ErrorAction Stop | Out-Null
             Remove-Job $job
-            $downSecs = [Math]::Max(0.1, ((Get-Date) - $copyAt).TotalSeconds)
+            $downSecs = [Math]::Max(0.1, ((Get-Now) - $copyAt).TotalSeconds)
             for ($i = 1; $i -lt $downSeen.Count; $i++) { Assert ($downSeen[$i] -ge $downSeen[$i - 1]) "the download's progress went backwards: $($downSeen -join ', ')" }
             $got = (Get-FileHash -LiteralPath $back -Algorithm SHA256).Hash
             Assert ($got -eq $want) "the copy back differs: SHA-256 $got, written $want"
             $remaining = @($dialog | Where-Object { $_ -match '\(\s*[\d.,]+\s*[KMGT]?B\s*\)' -or $_ -match 'remaining' })
             $explorer = if ($script:LocalMode) { 'Explorer''s dialog not looked at in -Local' } elseif ($remaining.Count) { "Explorer's dialog: $((@($remaining | Select-Object -Unique -First 4)) -join ' | ')" } else { "Explorer's dialog: no remaining-size figure read (texts: $((@($dialog | Select-Object -First 6)) -join ' | '))" }
             $note = ("{0}; up {1:0} s, {2:0.0} MB/s, service said {3}%; back {4:0} s, {5:0.0} MB/s, service said {6}%; {7}; SHA-256 matches" -f $freeText, $upSecs, ($mb / $upSecs), ($(if ($upSeen.Count) { $upSeen -join ', ' } else { 'nothing (too quick)' })), $downSecs, ($mb / $downSecs), ($(if ($downSeen.Count) { $downSeen -join ', ' } else { 'nothing (too quick)' })), $explorer)
-            Add-Result '12' $d.Name 'PASS' ((Get-Date) - $t0).TotalSeconds $title $note
+            Add-Result '12' $d.Name 'PASS' ((Get-Now) - $t0).TotalSeconds $title $note
             [void]$script:LargeDone.Add($d)
         } catch {
-            Add-Result '12' $d.Name 'FAIL' ((Get-Date) - $t0).TotalSeconds $title "$($_.Exception.Message)" (Get-FailureContext $d $mark $logFrom 'c12')
+            Add-Result '12' $d.Name 'FAIL' ((Get-Now) - $t0).TotalSeconds $title "$($_.Exception.Message)" (Get-FailureContext $d $mark $logFrom 'c12')
         } finally {
             Remove-Item -LiteralPath $back -Force -ErrorAction SilentlyContinue
         }
