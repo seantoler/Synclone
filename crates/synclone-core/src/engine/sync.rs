@@ -1659,6 +1659,13 @@ impl Engine {
         if self.provider.is_open(d, p)? {
             return Ok(self.defer("open"));
         }
+        // The size and time this step took may be of a file still being
+        // written, whose writer closed it just before the look above: sent
+        // with those, it reads as changed afterwards and is sent again
+        // (4 GB twice on Drime, 11 Dec). Look again once it holds still.
+        if self.provider.local_status(d, p)? != LocalStatus::File(fp) {
+            return Ok(self.defer("changed while it was looked at"));
+        }
         // Re-stat right before writing: if the remote moved on since the
         // decision, start over rather than overwrite (§4.4).
         let now_remote = self.stat_remote(d, p).await?;
