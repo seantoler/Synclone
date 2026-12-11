@@ -2029,7 +2029,7 @@ impl Engine {
     }
 
     /// Whether the name, or a folder above it, is one that is never synced.
-    fn is_ignored_path(&self, p: &RelPath) -> bool {
+    pub(crate) fn is_ignored_path(&self, p: &RelPath) -> bool {
         !p.is_root()
             && (self.ignore.is_ignored(p.name())
                 || p.ancestors()

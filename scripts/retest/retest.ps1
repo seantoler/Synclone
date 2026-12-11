@@ -132,7 +132,10 @@ $script:Disconnected = @{}
 $script:Renamed = @{}
 $script:Notes = New-Object System.Collections.ArrayList
 $script:Scale = [Math]::Max(0.2, $TimeoutScale)
-$script:Only = $Only
+# Split here too: through powershell -File (the runner, Bash) the list
+# arrives as one text, '11,12,9', and nothing matched it (10 Dec).
+$script:Only = @(@($Only) | ForEach-Object { "$_" -split '[,\s]+' } | Where-Object { $_ })
+if (-not $script:Only.Count) { $script:Only = $null }
 $script:LocalMode = [bool]$Local
 $script:RcloneConfigArgs = @()
 $script:LocalService = $null
@@ -142,7 +145,7 @@ $script:LocalService = $null
 $script:AllowedMethods = @(
     'status', 'drive.list', 'settings.get', 'activity', 'ops', 'attention', 'trash.list', 'conflicts.list',
     'sync', 'drive.pause', 'drive.resume', 'drive.remove', 'drive.connect', 'trash.restore', 'trash.empty',
-    'conflicts.resolve', 'cloud.calls'
+    'conflicts.resolve', 'cloud.calls', 'drive.remove_preview', 'drive.remove_for_good', 'drive.emptied_ok'
 )
 
 function Say([string]$text) {
@@ -163,7 +166,19 @@ function Invoke-Rpc {
             $own = @(Get-OwnTrash | ForEach-Object { [int64]$_.id })
             foreach ($i in $ids) { if ($own -notcontains [int64]$i) { throw "Trash entry $i is not this run's" } }
         }
-        if ($Method -eq 'drive.connect' -and -not $Params.ContainsKey('drive_id')) { throw 'the kit only connects a drive again' }
+        if ($Method -eq 'drive.connect' -and -not $Params.ContainsKey('drive_id')) {
+            # Or adds back a drive check 11 removed, exactly as it was.
+            $back = @($script:Removed | Where-Object { $_.Remote -eq $Params['remote'] -and $_.Root -eq $Params['root_path'] -and $_.Name -eq $Params['name'] })
+            if (-not $back.Count) { throw 'the kit only connects a drive again' }
+        }
+        if ($Method -eq 'drive.remove_for_good') {
+            # Only a drive of this run on a folder named _synclone-test, and
+            # never one with files not uploaded.
+            $d = @($script:AllDrives | Where-Object { $_.Id -eq $Params['drive_id'] })
+            if (-not $d.Count) { throw 'the kit removes only a drive of this run' }
+            if (-not $script:LocalMode -and -not (@($d[0].CloudFolder -split '/') -contains '_synclone-test')) { throw 'the kit removes only a drive on a folder named _synclone-test' }
+            if ($Params['keep_unsynced']) { throw 'the kit never removes a drive with files not uploaded' }
+        }
         if ($Method -eq 'drive.remove' -and ($Params['forget'] -or $Params['sign_out'])) { throw 'the kit never forgets a drive or signs out' }
     }
     $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $script:PipeName, [System.IO.Pipes.PipeDirection]::InOut)
@@ -765,6 +780,8 @@ function Invoke-Check {
         elseif ($u.Fail) { Add-Result $rid $u.D.Name 'FAIL' $secs $name $u.Fail (Get-FailureContext $u.D $u.Mark $logFrom $(if ($u.S.Rel) { $u.S.Rel } else { $u.S.Folder })) }
         # The check ran and nothing went wrong, but what it is about did
         # not happen in this run: that proves nothing, and is not a PASS.
+        # Cannot be done on this drive, for a reason of its own (N/A).
+        elseif ($u.S.NotApplicable) { Add-Result $rid $u.D.Name 'N/A' $secs $name $u.S.NotApplicable }
         elseif ($u.S.Inconclusive) { Add-Result $rid $u.D.Name 'INCONCLUSIVE' $secs $name $u.S.Inconclusive }
         else { Add-Result $rid $u.D.Name 'PASS' $secs $name $u.S.Note }
     }
@@ -1576,6 +1593,62 @@ function Invoke-Check10 {
 }
 
 # 8. Between drives; pause; disconnect and connect again.
+# 11. Remove a drive and add it again with the same name (D-061). Last,
+# as the drive comes back with a new number. Nothing in the cloud may
+# change; its folder goes; the same name comes back, with the same account.
+$script:Removed = New-Object System.Collections.ArrayList
+function Invoke-Check11 {
+    Invoke-Check -Id '11' -Title 'Remove the drive and add it again: nothing in the cloud changes, the same name and account come back' -Stages @(
+        {
+            param($D, $S, $V)
+            $S.Rel = 'c11/kept in the cloud.txt'
+            $S.Body = Text "kept in the cloud when the drive is removed`r`n"
+            Write-RunFile $D $S.Rel $S.Body
+        },
+        {
+            param($D, $S, $V)
+            Wait-Uploaded $D $S.Rel $S.Body.Length $S.Mark
+            Wait-Until { @(Get-RunOps $D '').Count -eq 0 } -TimeoutSec 180 -What 'the drive to be idle before removing it' -Detail { Show-Stuck $D '' }
+            $now = Get-DriveNow $D
+            $S.Account = "$($now.account)"
+            if (-not $script:LocalMode) { Assert ($S.Account -ne '') "no account is shown for $($D.Name)" }
+            # The kit removes only a drive on a folder named _synclone-test
+            # (Invoke-Rpc's guard): a whole-cloud drive is checked in the
+            # one-folder round.
+            if (-not $script:LocalMode -and -not (@($D.CloudFolder -split '/') -contains '_synclone-test')) { $S.NotApplicable = 'a whole-cloud drive: the kit removes only a drive on a folder named _synclone-test (checked in the one-folder round)'; return }
+            $p = Invoke-Rpc 'drive.remove_preview' @{ drive_id = $D.Id }
+            if ($p.deletes_sign_in) { $S.NotApplicable = 'Remove would delete the sign-in Synclone made, and the kit cannot sign in again (covered by remove_drive.rs against a stand-in)'; return }
+            Assert (@($p.unsynced).Count -eq 0) "files not uploaded: $(@($p.unsynced) -join ', ')"
+            $S.Cloud = Get-CloudFiles $D ''
+            [void]$script:Removed.Add(@{ Remote = $D.Remote; Root = $D.CloudFolder; Name = $D.Name })
+            $r = Invoke-Rpc 'drive.remove_for_good' @{ drive_id = $D.Id; keep_unsynced = $false } 600
+            $S.Recycled = [int]$r.recycled
+            Assert (-not [IO.Directory]::Exists($D.Folder)) "the drive's folder is still there: $($D.Folder)"
+            Assert (@(@(Invoke-Rpc 'drive.list') | Where-Object { $_.id -eq $D.Id -or $_.name -eq $D.Name }).Count -eq 0) 'the drive is still in the list'
+            $after = Get-CloudFiles $D ''
+            $diff = @(Compare-Object @($S.Cloud.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) @($after.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }))
+            Assert ($diff.Count -eq 0) "the cloud changed: $(@($diff | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join '; ')"
+            $back = Invoke-Rpc 'drive.connect' @{ remote = $D.Remote; root_path = $D.CloudFolder; name = $D.Name } 300
+            Assert ("$($back.name)" -eq $D.Name) "added again as '$($back.name)', not '$($D.Name)'"
+            $D.Id = [int64]$back.id
+        },
+        {
+            param($D, $S, $V)
+            if ($S.NotApplicable) { return }
+            Invoke-Refresh $D
+            Wait-Until { Test-RunFile $D $S.Rel } -TimeoutSec 180 -What 'the file to show again after adding the drive back' -Detail { Show-Stuck $D '' }
+            Assert ((Get-Sha (Read-RunFile $D $S.Rel)) -eq (Get-Sha $S.Body)) 'the file does not have its content after adding the drive back'
+            # Kept in $S: a variable set inside Wait-Until's block is gone
+            # after it (the 10 Dec round read '' here, the account was shown).
+            $S.AccountAfter = ''
+            Wait-Until { $S.AccountAfter = "$((Get-DriveNow $D).account)"; $script:LocalMode -or $S.AccountAfter -ne '' } -TimeoutSec 60 -What 'the account to be shown again'
+            Assert ($S.AccountAfter -eq $S.Account) "the account shown changed: '$($S.Account)' before, '$($S.AccountAfter)' after"
+            $shown = if ($S.Account) { "signed in as $($S.Account)" } else { 'no account (rclone''s own disk)' }
+            $S.Note = "$($S.Recycled) downloaded file(s) to the Recycle Bin; cloud unchanged; back as '$($D.Name)', $shown"
+        }
+    )
+}
+
 function Invoke-Check8 {
     if ((Test-Wanted '8a')) {
         $ok = @($script:AllDrives | Where-Object { -not $_.Broken })
@@ -1862,12 +1935,23 @@ function Invoke-Cleanup {
             # because it changed): the run's own cloud folder is removed
             # with rclone, and Synclone is told to look.
             $probe = Invoke-Rclone @('lsjson', '--max-depth', '1', (Get-CloudPath $d '')) 120
+            $purged = $false
             if ($probe.Code -eq 0) {
+                $was = @(try { @($probe.Out | ConvertFrom-Json) | ForEach-Object { $_.Name } } catch { })
+                [void]$script:Notes.Add("$($d.Name): after Synclone's Trash was emptied, the run's cloud folder still held $(if ($was.Count) { $was -join ', ' } else { 'nothing listed' }); the kit removed it with rclone.")
                 $r = Invoke-Rclone @('purge', (Get-CloudPath $d '')) 300
                 if ($r.Code -ne 0 -and $r.Code -ne 3) { $left += "the cloud folder $($script:RunName) could not be removed: $(Get-LastLine $r.Err)" }
+                else { $purged = $true }
                 Invoke-Refresh $d
             }
             Wait-Until { @(Get-RunOps $d '').Count -eq 0 } -TimeoutSec 120 -What 'the drive to be idle after cleaning up' -Detail { Show-Stuck $d '' }
+            # Removing it outside Synclone can leave a one-folder drive's
+            # cloud folder empty: Synclone then says the drive shows nothing
+            # (D-061), rightly, since files it knew went from the cloud
+            # without it. The kit emptied it on purpose and answers as a
+            # person would, with "I emptied it".
+            # (Answered in Invoke-FinalStatus, which waits for it.)
+            if ($purged) { $script:KitEmptied[$d.Id] = $d.Name }
         } catch { $left += "$($_.Exception.Message)" }
         # Looked at whatever happened above (in the 8 Dec run a step before
         # this failed, the folder stayed on both sides and the report did
@@ -1892,11 +1976,29 @@ function Invoke-Cleanup {
     if ($gone.Count) { [void]$script:Notes.Add("WARNING: $($gone.Count) Trash entries from before the run are no longer listed.") }
 }
 
+# A drive whose cloud folder the kit emptied with rclone (Invoke-Cleanup):
+# Synclone's "shows nothing in the cloud" for it is answered with "I emptied
+# it", once, and said in the report's notes.
+$script:KitEmptied = @{}
+function Confirm-KitEmptied {
+    if (-not $script:KitEmptied.Count) { return }
+    foreach ($it in @(@((Invoke-Rpc 'attention').items) | Where-Object { $_.kind -eq 'empty' })) {
+        $id = [int64]$it.drive_id
+        if (-not $script:KitEmptied.ContainsKey($id)) { continue }
+        [void](Invoke-Rpc 'drive.emptied_ok' @{ drive_id = $id })
+        [void]$script:Notes.Add("$($script:KitEmptied[$id]): Synclone said ""$($it.title)"" after the kit removed the run's folder outside it; the kit answered ""I emptied it"".")
+        $script:KitEmptied.Remove($id)
+    }
+}
+
 function Invoke-FinalStatus {
     $t = Get-Now
     $title = 'At the end: "Up to date", nothing needing attention'
     try {
-        Wait-Until { "$((Get-Status).state)" -eq 'Up to date' } -TimeoutSec 120 -What 'the status to be "Up to date"' -Detail {
+        Wait-Until {
+            Confirm-KitEmptied
+            "$((Get-Status).state)" -eq 'Up to date'
+        } -TimeoutSec 120 -What 'the status to be "Up to date"' -Detail {
             $s = Get-Status
             $a = @((Invoke-Rpc 'attention').items | ForEach-Object { "$($_.title)" })
             @("it says ""$($s.state)"" (waiting: $($s.pending), failed: $($s.failed), conflicts: $($s.conflicts), not synced: $($s.unsyncable))") + $a
@@ -2080,6 +2182,7 @@ try {
     Invoke-Check7
     Invoke-Check8
     Invoke-Check10
+    Invoke-Check11
     Complete-Check6
 } catch {
     Add-Result '-' '(the kit)' 'FAIL' 0 'The run stopped early' (Get-ErrorText $_)

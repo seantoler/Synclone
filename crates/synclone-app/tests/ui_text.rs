@@ -171,6 +171,7 @@ fn every_window_page_exists() {
         "activity",
         "settings",
         "disconnect",
+        "remove",
         "drive",
         "attention",
         "quit",
@@ -217,4 +218,27 @@ fn the_wizard_puts_technical_text_under_details() {
         "wizard.js does not split at {mark:?}"
     );
     assert!(js.contains("el('summary', { text: 'Details' })"));
+}
+
+/// Every request a window makes is one the app lets windows make: the
+/// Remove window's two were missing from the list when it was written,
+/// and it would have been refused (found while building D-061).
+#[test]
+fn every_request_a_window_makes_is_allowed() {
+    let mut missing = Vec::new();
+    for e in std::fs::read_dir(ui_dir()).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !(name.ends_with(".html") || name.ends_with(".js")) {
+            continue;
+        }
+        let src = std::fs::read_to_string(e.path()).unwrap();
+        for (i, _) in src.match_indices("rpc('") {
+            let rest = &src[i + 5..];
+            let method = &rest[..rest.find('\'').unwrap()];
+            if !synclone_app::UI_METHODS.contains(&method) {
+                missing.push(format!("{name}: {method}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "not in UI_METHODS: {missing:?}");
 }

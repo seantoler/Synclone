@@ -132,7 +132,18 @@ impl Engine {
                 queue.push_back(DirTask { path: p, pinned });
             }
         }
+        // Files the records held in the cloud that are gone now, those in
+        // gone folders included (D-061).
+        let mut held = 0u64;
+        for m in missing.iter().filter(|m| m.remote.is_some()) {
+            held += if m.is_dir {
+                self.db.count_files_in_cloud_under(drive.id, &m.path)?.max(0) as u64
+            } else {
+                1
+            };
+        }
         self.apply_missing(&drive, missing, &mut report).await?;
+        self.note_cloud_contents(&drive, held)?;
         self.db.set_last_poll(drive.id, self.now())?;
         if report.changes() > 0 {
             self.db.log_activity(

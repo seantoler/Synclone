@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Remove</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1 id="title">Remove</h1>
+  <p id="text" class="lead"></p>
+  <div id="waiting" class="confirm hidden">
+    <p id="waiting-text"></p>
+    <ul id="waiting-list" class="muted"></ul>
+  </div>
+  <p id="busy" class="hidden" role="status"><span class="spinner"></span> Removing…</p>
+  <div id="error" class="error hidden"></div>
+  <div class="actions">
+    <button id="cancel" class="left">Cancel</button>
+    <button id="keep" class="hidden">Keep them and remove</button>
+    <button id="go" class="danger">Remove</button>
+  </div>
+  <div class="note rclone-terms" id="details"></div>
+</main>
+<script src="common.js"></script>
+<script>
+const id = Number(query('id'));
+let drive = null;
+let done = false;
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+async function load() {
+  if (done) return;
+  const drives = await rpc('drive.list');
+  drive = drives.find((d) => d.id === id);
+  if (!drive) {
+    $('text').textContent = 'This cloud drive is not in Synclone any more.';
+    $('go').disabled = true;
+    return;
+  }
+  const p = await rpc('drive.remove_preview', { drive_id: id });
+  $('title').textContent = `Remove ${drive.name}?`;
+  // Plain, like Disconnect's: the folder, the downloaded files, the
+  // Trash, and that nothing is deleted in the cloud (D-061).
+  const parts = [
+    `The ${drive.name} folder is removed from this computer.`,
+    p.folder_files
+      ? `The ${plural(p.folder_files, 'file', 'files')} downloaded to it go to the Windows Recycle Bin.`
+      : 'It holds no downloaded files.',
+  ];
+  if (p.trash) {
+    parts.push(`${plural(p.trash, 'item', 'items')} waiting in Synclone's Trash for ${drive.name} ${p.trash === 1 ? 'is' : 'are'} dropped from the Trash and ${p.trash === 1 ? 'stays' : 'stay'} in ${p.service}.`);
+  }
+  parts.push(`Nothing is deleted from ${p.service}.`);
+  parts.push(p.deletes_sign_in
+    ? `Synclone also forgets its sign-in to ${p.service}; you can add ${p.service} again later.`
+    : `The sign-in to ${p.service} stays, and you can add ${drive.name} again later.`);
+  $('text').textContent = parts.join(' ');
+  const n = p.unsynced.length;
+  show('waiting', n > 0);
+  show('keep', n > 0);
+  $('go').disabled = n > 0;
+  if (n > 0) {
+    $('waiting-text').textContent =
+      `${plural(n, 'file has', 'files have')} changes that are not uploaded yet. ` +
+      `Wait until ${n === 1 ? 'it is' : 'they are'} uploaded (this window updates by itself), ` +
+      `or keep ${n === 1 ? 'it' : 'them'} in a Recovered folder on this computer and remove ${drive.name} now.`;
+    const ul = $('waiting-list');
+    ul.replaceChildren(...p.unsynced.slice(0, 8).map((f) => el('li', { text: f })));
+    if (n > 8) ul.append(el('li', { text: `and ${n - 8} more` }));
+  }
+  // Shown in the details note, where rclone terms are allowed (PLAN.md §6.4).
+  $('details').textContent = p.deletes_sign_in
+    ? `Details: rclone remote "${drive.remote}" (${drive.type}) is deleted from your rclone configuration.` /* rclone-terms */
+    : `Details: rclone remote "${drive.remote}" (${drive.type}) stays in your rclone configuration.`; /* rclone-terms */
+}
+function busy(on) {
+  show('busy', on);
+  for (const b of ['go', 'keep', 'cancel']) $(b).disabled = on;
+}
+async function remove(keep) {
+  show('error', false);
+  busy(true);
+  try {
+    const r = await rpc('drive.remove_for_good', { drive_id: id, keep_unsynced: keep });
+    done = true;
+    busy(false);
+    let t = `${r.name} is removed. Nothing was deleted from ${drive.service}.`;
+    if (r.recycled) t += ` ${plural(r.recycled, 'downloaded file is', 'downloaded files are')} in the Windows Recycle Bin.`;
+    if (r.recovered) t += ` ${plural(r.kept_in_recovered, 'file', 'files')} with changes not uploaded ${r.kept_in_recovered === 1 ? 'is' : 'are'} kept in ${r.recovered}.`;
+    $('text').textContent = t;
+    for (const b of ['go', 'keep', 'waiting']) show(b, false);
+    $('cancel').textContent = 'Close';
+  } catch (e) {
+    busy(false);
+    $('error').textContent = errorText(e);
+    show('error', true);
+    load().catch(() => {});
+  }
+}
+$('go').onclick = () => remove(false);
+$('keep').onclick = () => remove(true);
+$('cancel').onclick = () => invoke('close_self');
+load().catch((e) => { $('error').textContent = errorText(e); show('error', true); });
+setInterval(() => load().catch(() => {}), 5000);
+</script>
+</body>
+</html>

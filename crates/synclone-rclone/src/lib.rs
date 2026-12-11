@@ -4,6 +4,7 @@
 //! [`RcClient`] is the real HTTP client; [`MockRclone`] is an in-memory
 //! implementation for tests.
 
+pub mod account;
 pub mod api;
 pub mod client;
 pub mod config_flow;
@@ -15,6 +16,7 @@ pub mod mock;
 pub mod test_root;
 pub mod types;
 
+pub use account::AccountName;
 pub use api::{join_remote, split_remote, RcloneApi, REMOTE_WRITE_CALLS};
 pub use client::{Endpoint, RcClient};
 pub use daemon::{DaemonConfig, DaemonState, RcloneDaemon};
