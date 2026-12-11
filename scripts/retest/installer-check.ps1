@@ -65,6 +65,16 @@ param(
     [switch]$AllowUnsigned
 )
 $ErrorActionPreference = 'Stop'
+# Time for deadlines and durations: a start time plus a stopwatch, which a
+# change of the machine's clock cannot move (after a snapshot was restored
+# the test machine's clock jumped between two times 21 hours apart, and a
+# wait computed from Get-Date slept for the difference; round of 10 Dec,
+# D-063). Times written for people stay on the clock.
+if (-not (Get-Command Get-Now -ErrorAction SilentlyContinue)) {
+    $script:NowBase = [DateTime]::Now
+    $script:NowClock = [Diagnostics.Stopwatch]::StartNew()
+    function Get-Now { return $script:NowBase + $script:NowClock.Elapsed }
+}
 
 # No -Setup: look where the installer is usually put, or say what is needed
 # and stop. (Never a prompt: run with no arguments, the script used to stop
@@ -104,7 +114,7 @@ if (-not (Test-Path -LiteralPath $gui)) { throw 'installer-gui.ps1 was not found
 $script:Results = New-Object System.Collections.ArrayList
 $script:Notes = New-Object System.Collections.ArrayList
 $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
-$started = Get-Date
+$started = Get-Now
 if (-not $OutRoot) { $OutRoot = $env:PUBLIC }
 $outDir = Join-Path $OutRoot "synclone-installer-check-$stamp"
 [void](New-Item -ItemType Directory -Path $outDir -Force)
@@ -126,13 +136,13 @@ function Add-Result([string]$id, [string]$status, [double]$seconds, [string]$tit
 # One check: the body returns a line for the report, or throws why it failed.
 # Returns whether it passed.
 function Invoke-Step([string]$id, [string]$title, [scriptblock]$body) {
-    $t = Get-Date
+    $t = Get-Now
     try {
         $detail = & $body
-        Add-Result $id 'PASS' ((Get-Date) - $t).TotalSeconds $title "$detail"
+        Add-Result $id 'PASS' ((Get-Now) - $t).TotalSeconds $title "$detail"
         return $true
     } catch {
-        Add-Result $id 'FAIL' ((Get-Date) - $t).TotalSeconds $title "$($_.Exception.Message)"
+        Add-Result $id 'FAIL' ((Get-Now) - $t).TotalSeconds $title "$($_.Exception.Message)"
         return $false
     }
 }
@@ -151,10 +161,10 @@ function Invoke-Rpc([string]$method) {
         $pipe.Write($bytes, 0, $bytes.Length)
         $pipe.Flush()
         $reader = New-Object System.IO.StreamReader($pipe, (New-Object System.Text.UTF8Encoding($false)))
-        $until = (Get-Date).AddSeconds(60)
+        $until = (Get-Now).AddSeconds(60)
         while ($true) {
             $task = $reader.ReadLineAsync()
-            $left = [int][Math]::Max(1, ($until - (Get-Date)).TotalMilliseconds)
+            $left = [int][Math]::Max(1, ($until - (Get-Now)).TotalMilliseconds)
             if (-not $task.Wait($left)) { throw "Synclone's service did not answer '$method' in 60 s" }
             $line = $task.Result
             if ($null -eq $line) { throw "Synclone's service closed the connection during '$method'" }
@@ -184,9 +194,9 @@ function Get-Setup {
 }
 
 function Wait-Service([int]$seconds, [string]$when) {
-    $until = (Get-Date).AddSeconds($seconds)
+    $until = (Get-Now).AddSeconds($seconds)
     $last = ''
-    while ((Get-Date) -lt $until) {
+    while ((Get-Now) -lt $until) {
         try { return (Get-Setup) } catch { $last = "$($_.Exception.Message)" }
         Start-Sleep -Milliseconds 500
     }
@@ -225,9 +235,9 @@ function Install-ThroughItsWindows {
     $pages = @()
     $script:shortcutBox = $false
     $script:whoAsked = $null
-    $until = (Get-Date).AddMinutes(10)
+    $until = (Get-Now).AddMinutes(10)
     while (-not $p.HasExited) {
-        if ((Get-Date) -gt $until) { $p | Stop-Process -Force; throw "the installer did not finish. Pages: $($pages -join ' // ')" }
+        if ((Get-Now) -gt $until) { $p | Stop-Process -Force; throw "the installer did not finish. Pages: $($pages -join ' // ')" }
         $box = Get-OtherWindowText $p.Id $w
         if ($box) { throw "the installer showed a message and waits for an answer (answer it yourself; this script presses nothing there): $box" }
         $b = [SyncloneGui.Win]::GetDlgItem($w, 1)
@@ -246,8 +256,8 @@ function Install-ThroughItsWindows {
             if ($script:whoAsked -ne 'Just for me') { $p | Stop-Process -Force; throw 'the installer did not have "Just for me" selected; stopped it there' }
         }
         [void](Push-Button $w 1)
-        $t = (Get-Date).AddSeconds(20)
-        while (-not $p.HasExited -and (Get-Date) -lt $t -and ((Get-PageText $w) -join ' | ') -eq $page) { Start-Sleep -Milliseconds 200 }
+        $t = (Get-Now).AddSeconds(20)
+        while (-not $p.HasExited -and (Get-Now) -lt $t -and ((Get-PageText $w) -join ' | ') -eq $page) { Start-Sleep -Milliseconds 200 }
     }
     Need ($p.ExitCode -eq 0) "the installer exited with $($p.ExitCode)"
     , $pages
@@ -261,7 +271,7 @@ function Write-Report {
     $vf = Join-Path $PSScriptRoot 'VERSION.txt'
     if (Test-Path -LiteralPath $vf) { $kit = (Get-Content -LiteralPath $vf -TotalCount 1).Trim() }
     [void]$out.Add("Synclone installer check (kit $kit)")
-    [void]$out.Add("Started $($started.ToString('yyyy-MM-dd HH:mm:ss')), took $([int]((Get-Date) - $started).TotalSeconds) s; account $env:USERNAME; Windows $([Environment]::OSVersion.Version); PowerShell $($PSVersionTable.PSVersion)")
+    [void]$out.Add("Started $($started.ToString('yyyy-MM-dd HH:mm:ss')), took $([int]((Get-Now) - $started).TotalSeconds) s; account $env:USERNAME; Windows $([Environment]::OSVersion.Version); PowerShell $($PSVersionTable.PSVersion)")
     foreach ($n in $script:Head) { [void]$out.Add($n) }
     [void]$out.Add('')
     [void]$out.Add("RESULT: $(if ($failed) { 'FAILED' } else { 'PASSED' }): $passed passed, $failed failed")
@@ -382,10 +392,10 @@ if ($AlsoUninstall -and $go) {
         Need (-not (Test-Checked $box)) 'the box is ticked to begin with'
         $first = Push-Button $w 1
         Need ($first -like '*Uninstall*') "the button says '$first', not Uninstall"
-        $until = (Get-Date).AddMinutes(3)
+        $until = (Get-Now).AddMinutes(3)
         $closed = $false
         while (-not $u.Process.HasExited) {
-            if ((Get-Date) -gt $until) { throw "the uninstaller did not finish: $((Get-PageText $w) -join ' | ')" }
+            if ((Get-Now) -gt $until) { throw "the uninstaller did not finish: $((Get-PageText $w) -join ' | ')" }
             $msg = Get-OtherWindowText $u.Process.Id $w
             if ($msg) { throw "the uninstaller showed a message and waits for an answer (answer it yourself): $msg" }
             $b = [SyncloneGui.Win]::GetDlgItem($w, 1)
