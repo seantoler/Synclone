@@ -2375,7 +2375,7 @@ try {
         if ($script:AllDrives) {
             Restore-Drives
             Save-Evidence
-            try { Invoke-Cleanup; Invoke-FinalStatus } catch { Add-Result '9' '(the kit)' 'FAIL' 0 'Cleanup' (Get-ErrorText $_) }
+            try { Invoke-Cleanup; Clear-LargeFromServiceTrash; Invoke-FinalStatus } catch { Add-Result '9' '(the kit)' 'FAIL' 0 'Cleanup' (Get-ErrorText $_) }
         }
         if ($script:OutDir -and (Test-Path -LiteralPath $script:OutDir)) {
             if (-not $script:BuildLines) { $script:BuildLines = @() }
