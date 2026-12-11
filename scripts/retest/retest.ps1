@@ -1622,8 +1622,9 @@ function Invoke-Check12 {
 }
 
 # After the cleanup: the large files also leave each service's own trash,
-# only in accounts marked as made for testing (the mark at the top of the
-# cloud), where everything may be deleted. Elsewhere it is left, and said.
+# only where the guard allows it (Get-ServiceTrashRefusal: the mark, a
+# snapshot recorded as holding only test accounts, and the signed-in
+# account recorded for that service; D-064). Elsewhere it is left, and said.
 # rclone cannot empty Drime's trash ("doesn't support cleanup"; the 10 Dec
 # rounds left 16 GB there). Drime's own API can: only the entries named as
 # this run's folder are deleted for good, with the token of the drive's
@@ -1648,9 +1649,10 @@ function Clear-DrimeTrash($D) {
 function Clear-LargeFromServiceTrash {
     foreach ($d in @($script:LargeDone)) {
         if ($script:LocalMode) { continue }
-        $m = Invoke-Rclone @('lsf', '--files-only', '--max-depth', '1', '--include', "/$($script:ThrowawayMark)", "$($d.Remote):") 120
-        $marked = $m.Code -eq 0 -and @($m.Out -split "`r?`n" | Where-Object { $_.Trim() -eq $script:ThrowawayMark }).Count -eq 1
-        if (-not $marked) { [void]$script:Notes.Add("$($d.Name): the large file is in the service's own trash; the account is not marked as made for testing, so the kit did not empty it"); continue }
+        # The hard guard (test-accounts.ps1, D-064), asked just before:
+        # the mark, the recorded snapshot, and the signed-in account.
+        $why = Get-ServiceTrashRefusal $d
+        if ($why) { [void]$script:Notes.Add("$($d.Name): the large file is in the service's own trash; the kit did not empty it: $why"); continue }
         if ($d.Type -eq 'drime') { Clear-DrimeTrash $d; continue }
         $r = Invoke-Rclone @('cleanup', "$($d.Remote):") 600
         if ($r.Code -eq 0) { [void]$script:Notes.Add("$($d.Name): the service's own trash emptied after the large file (a test account)") }
