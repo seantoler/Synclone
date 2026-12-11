@@ -5,6 +5,7 @@
 //! triggered them until they return, so they never wait on the engine for
 //! long, and never on anything that could be waiting for them.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -342,17 +343,32 @@ impl SyncFilter for Filter {
                 while (inner.db.listed_at(d.id, &rel).ok().flatten().is_none() || copying()) && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(50));
                 }
+                // Every name the folder shows now: those already there and
+                // those handed to Windows here.
+                let shown: HashSet<String> = inner
+                    .db
+                    .children(d.id, &rel)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| c.path.name().to_string())
+                    .collect();
                 let mut infos = self.children_infos(&d, &rel, &path);
                 if let Err(e) = ticket.pass_with_placeholders(&mut infos) {
                     // Usually a name created meanwhile; the rest went in.
                     tracing::info!("listing {}: {e}", path.display());
                 }
-                // Anything the engine indexed while this ran.
+                // Anything the engine indexed while this ran: only names not
+                // shown above. One shown and deleted since (within these
+                // 300 ms) must not come back (found by the #31 layer 3 test
+                // in CI: the delete never reached Synclone's Trash).
                 let me = Filter { inner: inner.clone() };
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(300));
                     for c in me.inner.db.children(d.id, &rel).unwrap_or_default() {
-                        if c.local_state == LocalState::Trashed || c.unsyncable.is_some() {
+                        if c.local_state == LocalState::Trashed
+                            || c.unsyncable.is_some()
+                            || shown.contains(c.path.name())
+                        {
                             continue;
                         }
                         if let Err(e) = me.inner.create_placeholder(&d, &path, &c.meta()) {

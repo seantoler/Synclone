@@ -209,7 +209,7 @@ function Invoke-Step([string]$Title, [string]$Script, [int]$TimeoutSec, [string]
 function Read-Report([string]$Path) {
     $rows = @(); $last = $null
     foreach ($l in [IO.File]::ReadAllLines($Path)) {
-        if ($l -match '^(PASS|FAIL|INCONCLUSIVE|SKIP)\s+(\S+)\s+(.*?)\s+(\d+\.\d)s\s+(.*)$') {
+        if ($l -match '^(PASS|FAIL|INCONCLUSIVE|SKIP|N/A)\s+(\S+)\s+(.*?)\s+(\d+\.\d)s\s+(.*)$') {
             $last = @{ Status = $Matches[1]; Id = $Matches[2]; Drive = $Matches[3].Trim(); Title = $Matches[5]; Reason = '' }
             $rows += $last
         } elseif ($l -match '^(PASS|FAIL)\s+(.*)$' -and $l -notmatch '^(PASS|FAIL)ED') {
@@ -250,6 +250,18 @@ try {
         do { Start-Sleep -Seconds 5; $off = [int]((Invoke-Command -Session $script:Session -ScriptBlock { [DateTime]::UtcNow }) - [DateTime]::UtcNow).TotalSeconds } while ([Math]::Abs($off) -gt 120 -and (Get-Date) -lt $until)
         if ([Math]::Abs($off) -gt 120) { throw "the machine's clock stays $off s off this PC's; is Time Synchronization on for the machine (Hyper-V settings, Integration Services)?" }
     }
+    # After a restore the machine's clock has jumped back to the snapshot's
+    # time and forward again, every two minutes, for six minutes (round of
+    # 10 Dec, D-063). Nothing starts until it has kept within 60 s of this
+    # PC's for 150 s running (at most 10 minutes).
+    $steadySince = Get-Date; $jumps = 0; $giveUp = (Get-Date).AddMinutes(10)
+    while (((Get-Date) - $steadySince).TotalSeconds -lt 150 -and (Get-Date) -lt $giveUp) {
+        Start-Sleep -Seconds 5
+        $off = [int]((Invoke-Command -Session $script:Session -ScriptBlock { [DateTime]::UtcNow }) - [DateTime]::UtcNow).TotalSeconds
+        if ([Math]::Abs($off) -gt 60) { $jumps++; $steadySince = Get-Date }
+    }
+    if ($jumps) { Say "The machine's clock was off by more than a minute $jumps time(s) after the restore; it has kept time for $([int]((Get-Date) - $steadySince).TotalSeconds) s now." }
+    else { Say "The machine's clock kept time for 150 s." }
 
     # The kit: this folder, as the release workflow packs it.
     $commit = ''
@@ -352,10 +364,10 @@ foreach ($rep in $reports) {
     [void]$sum.Add('')
     [void]$sum.Add("$kind  ($($rep.Directory.Name))$(if ($build) { "  $($build[0])" })")
     foreach ($g in @($rows | Group-Object { $_.Drive } | Sort-Object Name)) {
-        $c = @{ PASS = 0; FAIL = 0; INCONCLUSIVE = 0; SKIP = 0 }
+        $c = @{ PASS = 0; FAIL = 0; INCONCLUSIVE = 0; SKIP = 0; 'N/A' = 0 }
         foreach ($x in $g.Group) { $c[$x.Status]++ }
         $name = if ($g.Name) { $g.Name } else { '(no drive)' }
-        [void]$sum.Add(("  {0,-28} {1,3} passed  {2,3} failed  {3,3} inconclusive  {4,3} skipped" -f $name, $c.PASS, $c.FAIL, $c.INCONCLUSIVE, $c.SKIP))
+        [void]$sum.Add(("  {0,-28} {1,3} passed  {2,3} failed  {3,3} inconclusive  {4,3} skipped  {5,3} not applicable" -f $name, $c.PASS, $c.FAIL, $c.INCONCLUSIVE, $c.SKIP, $c['N/A']))
         foreach ($x in @($g.Group | Where-Object { $_.Status -eq 'FAIL' })) {
             $anyFail = $true
             $t = "$($x.Id) $($x.Title)".Trim()
@@ -363,6 +375,7 @@ foreach ($rep in $reports) {
             if ($x.Reason) { [void]$sum.Add("           $(if ($x.Reason.Length -gt 230) { $x.Reason.Substring(0, 230) + '...' } else { $x.Reason })") }
         }
         foreach ($x in @($g.Group | Where-Object { $_.Status -eq 'INCONCLUSIVE' })) { [void]$sum.Add("      inconclusive: $("$($x.Id) $($x.Title)".Trim())") }
+        foreach ($x in @($g.Group | Where-Object { $_.Status -eq 'N/A' })) { [void]$sum.Add("      not applicable: $("$($x.Id) $($x.Title)".Trim())$(if ($x.Reason) { ': ' + $(if ($x.Reason.Length -gt 200) { $x.Reason.Substring(0, 200) + '...' } else { $x.Reason }) })") }
     }
     # Requests to each cloud during that part of the round (D-055).
     foreach ($l in @([IO.File]::ReadAllLines($rep.FullName) | Where-Object { $_ -match '^CALLS  ' })) {

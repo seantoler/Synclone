@@ -50,6 +50,16 @@ param(
     [switch]$KeepFiles
 )
 $ErrorActionPreference = 'Stop'
+# Time for deadlines and durations: a start time plus a stopwatch, which a
+# change of the machine's clock cannot move (after a snapshot was restored
+# the test machine's clock jumped between two times 21 hours apart, and a
+# wait computed from Get-Date slept for the difference; round of 10 Dec,
+# D-063). Times written for people stay on the clock.
+if (-not (Get-Command Get-Now -ErrorAction SilentlyContinue)) {
+    $script:NowBase = [DateTime]::Now
+    $script:NowClock = [Diagnostics.Stopwatch]::StartNew()
+    function Get-Now { return $script:NowBase + $script:NowClock.Elapsed }
+}
 # powershell -File hands "a,b" over as one word.
 if ($Only) { $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 if ($Drives) { $Drives = @($Drives | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
@@ -75,7 +85,7 @@ $script:OutDir = Join-Path $OutRoot "synclone-desktop-checks-$($script:Stamp)"
 $script:Results = New-Object System.Collections.ArrayList
 $script:Folder = '_retest-manual'
 $script:Shots = 0
-$script:StartedAt = Get-Date
+$script:StartedAt = Get-Now
 $kit = $PSScriptRoot
 
 function Say([string]$t) { Write-Host "$((Get-Date).ToString('HH:mm:ss'))  $t" }
@@ -104,11 +114,11 @@ function Ask([string]$method, $params, [int]$timeoutSec = 120) {
 function Assert([bool]$Ok, [string]$Message) { if (-not $Ok) { throw $Message } }
 
 function Wait-For([scriptblock]$Test, [int]$Seconds, [string]$What) {
-    $until = (Get-Date).AddSeconds($Seconds)
+    $until = (Get-Now).AddSeconds($Seconds)
     while ($true) {
         $v = & $Test
         if ($v) { return $v }
-        if ((Get-Date) -gt $until) { throw "waited $Seconds s for $What" }
+        if ((Get-Now) -gt $until) { throw "waited $Seconds s for $What" }
         Start-Sleep -Milliseconds 500
     }
 }
@@ -159,16 +169,16 @@ function Test-Wanted([string]$Id) { return (-not $Only) -or ($Only -contains $Id
 # A throw whose text starts with one of these is not a failure.
 function Invoke-Check([string]$Id, [string]$Drive, [string]$Title, [scriptblock]$Body) {
     if (-not (Test-Wanted $Id)) { return }
-    $t = Get-Date
+    $t = Get-Now
     try {
         & $Body
-        Add-Result $Id $Drive 'PASS' ((Get-Date) - $t).TotalSeconds $Title ''
+        Add-Result $Id $Drive 'PASS' ((Get-Now) - $t).TotalSeconds $Title ''
     } catch {
         $m = "$($_.Exception.Message)"
         Save-Screen "$Id $Drive stopped"
-        if ($m -like 'SKIP: *') { Add-Result $Id $Drive 'SKIP' ((Get-Date) - $t).TotalSeconds $Title $m.Substring(6) }
-        elseif ($m -like 'INCONCLUSIVE: *') { Add-Result $Id $Drive 'INCONCLUSIVE' ((Get-Date) - $t).TotalSeconds $Title $m.Substring(14) }
-        else { Add-Result $Id $Drive 'FAIL' ((Get-Date) - $t).TotalSeconds $Title $m (Get-LogWarnings $t) }
+        if ($m -like 'SKIP: *') { Add-Result $Id $Drive 'SKIP' ((Get-Now) - $t).TotalSeconds $Title $m.Substring(6) }
+        elseif ($m -like 'INCONCLUSIVE: *') { Add-Result $Id $Drive 'INCONCLUSIVE' ((Get-Now) - $t).TotalSeconds $Title $m.Substring(14) }
+        else { Add-Result $Id $Drive 'FAIL' ((Get-Now) - $t).TotalSeconds $Title $m (Get-LogWarnings $t) }
     } finally { Close-Leftovers }
 }
 
@@ -289,7 +299,7 @@ function Find-Menu([string[]]$Names, [int]$Seconds = 12) {
     # Menu entries only, and by their exact letters: a file named
     # "compress to" in the window is not the menu's "Compress to...".
     $kinds = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)
-    $until = (Get-Date).AddSeconds($Seconds)
+    $until = (Get-Now).AddSeconds($Seconds)
     while ($true) {
         # Menus are windows of their own at the top of the desktop, or
         # live inside the Explorer window (Windows 11's own menu).
@@ -303,7 +313,7 @@ function Find-Menu([string[]]$Names, [int]$Seconds = 12) {
                 }
             } catch { }
         }
-        if ((Get-Date) -gt $until) { return $null }
+        if ((Get-Now) -gt $until) { return $null }
         Start-Sleep -Milliseconds 400
     }
 }
@@ -422,8 +432,8 @@ function Test-Zip([string]$Folder, [string[]]$Files, [string]$Way, [string]$Id, 
     }
     # The zip, or an error box, whichever comes.
     $zip = $null; $box = $null
-    $until = (Get-Date).AddSeconds(90)
-    while (-not $zip -and -not $box -and (Get-Date) -lt $until) {
+    $until = (Get-Now).AddSeconds(90)
+    while (-not $zip -and -not $box -and (Get-Now) -lt $until) {
         Start-Sleep -Seconds 1
         $box = @(Get-ErrorBoxes | Where-Object { $_.Text -or $_.Title }) | Select-Object -First 1
         $new = @(Get-ChildItem -LiteralPath $Folder -Filter *.zip | Where-Object { $before -notcontains $_.Name -and $_.Length -gt 22 })
@@ -509,11 +519,11 @@ function Invoke-DriveChecks($D) {
         $bytes = New-Object byte[] (3MB); (New-Object Random 7).NextBytes($bytes)
         [IO.File]::WriteAllBytes($new, $bytes)
         $seen = @{}
-        $until = (Get-Date).AddSeconds(120)
-        while ((Get-Date) -lt $until) {
+        $until = (Get-Now).AddSeconds(120)
+        while ((Get-Now) -lt $until) {
             $i = Get-Icon $new; $seen[$i] = $true
             if ($i -eq 2 -and $seen.Count -gt 1) { break }
-            if ($i -eq 2 -and ((Get-Date) -gt $until.AddSeconds(-100))) { break }
+            if ($i -eq 2 -and ((Get-Now) -gt $until.AddSeconds(-100))) { break }
             Start-Sleep -Milliseconds 150
         }
         Save-Screen "D5 $name new file"
@@ -551,9 +561,10 @@ function Invoke-DriveChecks($D) {
         [IO.File]::WriteAllText($look, @'
 param([string]$Out)
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$nowBase = [DateTime]::Now; $nowClock = [Diagnostics.Stopwatch]::StartNew(); function Get-Now { $nowBase + $nowClock.Elapsed }
 $A = [System.Windows.Automation.AutomationElement]; $T = [System.Windows.Automation.TreeScope]; $C = [System.Windows.Automation.ControlType]
-$until = (Get-Date).AddSeconds(60); $win = $null; $close = $null
-while ((Get-Date) -lt $until -and -not $close) {
+$until = (Get-Now).AddSeconds(60); $win = $null; $close = $null
+while ((Get-Now) -lt $until -and -not $close) {
     try {
         $win = @($A::RootElement.FindAll($T::Children, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { "$($_.Current.Name)" -like 'What needs attention*' }) | Select-Object -First 1
         if ($win) {

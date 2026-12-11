@@ -14,6 +14,17 @@
   2 = Cancel, 3 = Back); the page is an inner dialog of class #32770.
 #>
 
+# Time for deadlines and durations: a start time plus a stopwatch, which a
+# change of the machine's clock cannot move (after a snapshot was restored
+# the test machine's clock jumped between two times 21 hours apart, and a
+# wait computed from Get-Date slept for the difference; round of 10 Dec,
+# D-063). Times written for people stay on the clock.
+if (-not (Get-Command Get-Now -ErrorAction SilentlyContinue)) {
+    $script:NowBase = [DateTime]::Now
+    $script:NowClock = [Diagnostics.Stopwatch]::StartNew()
+    function Get-Now { return $script:NowBase + $script:NowClock.Elapsed }
+}
+
 if (-not ('SyncloneGui.Win' -as [type])) {
     Add-Type -Namespace SyncloneGui -Name Win -MemberDefinition @'
     public delegate bool EnumProc(System.IntPtr h, System.IntPtr l);
@@ -102,9 +113,9 @@ function Set-Checked([IntPtr]$control, [bool]$on) { [void][SyncloneGui.Win]::Sen
 # Finish, 2 = Cancel) once it is enabled. Returns the button's text.
 function Push-Button([IntPtr]$window, [int]$id, [int]$timeoutSec = 30) {
     $b = [SyncloneGui.Win]::GetDlgItem($window, $id)
-    $until = (Get-Date).AddSeconds($timeoutSec)
+    $until = (Get-Now).AddSeconds($timeoutSec)
     while (-not ([SyncloneGui.Win]::IsWindowEnabled($b) -and [SyncloneGui.Win]::IsWindowVisible($b))) {
-        if ((Get-Date) -gt $until) { throw "button $id of the window stayed disabled for $timeoutSec s" }
+        if ((Get-Now) -gt $until) { throw "button $id of the window stayed disabled for $timeoutSec s" }
         Start-Sleep -Milliseconds 200
     }
     $text = [SyncloneGui.Win]::Text($b)
@@ -115,8 +126,8 @@ function Push-Button([IntPtr]$window, [int]$id, [int]$timeoutSec = 30) {
 # Wait for a process's NSIS window. Throws if the process ends first: that
 # is F11, "the uninstaller does nothing".
 function Wait-SetupWindow($process, [string]$title, [string]$what, [int]$timeoutSec = 60) {
-    $until = (Get-Date).AddSeconds($timeoutSec)
-    while ((Get-Date) -lt $until) {
+    $until = (Get-Now).AddSeconds($timeoutSec)
+    while ((Get-Now) -lt $until) {
         $w = Get-SetupWindow $process.Id $title
         if ($w -ne [IntPtr]::Zero) { return $w }
         if ($process.HasExited) { throw "FAILED: $what ended without showing a window (exit code $($process.ExitCode))" }
@@ -130,14 +141,14 @@ function Wait-SetupWindow($process, [string]$title, [string]$what, [int]$timeout
 # process and the window. $inPlace adds _?=<folder>, for a copy that is not
 # installed (a local check).
 function Start-Uninstaller([string]$uninstaller, [string]$inPlace) {
-    $since = (Get-Date).AddSeconds(-1)
+    $since = (Get-Now).AddSeconds(-1)
     if ($inPlace) {
         $p = Start-Process $uninstaller -ArgumentList "_?=$inPlace" -PassThru
     } else {
         $first = Start-Process $uninstaller -PassThru
         $p = $null
-        $until = (Get-Date).AddSeconds(30)
-        while (-not $p -and (Get-Date) -lt $until) {
+        $until = (Get-Now).AddSeconds(30)
+        while (-not $p -and (Get-Now) -lt $until) {
             $p = Find-UninstallerProcess $since
             if (-not $p) { Start-Sleep -Milliseconds 200 }
         }
@@ -148,8 +159,8 @@ function Start-Uninstaller([string]$uninstaller, [string]$inPlace) {
     }
     $w = Wait-SetupWindow $p '*Uninstall*' 'the uninstaller'
     # The page is drawn a moment after the window.
-    $until = (Get-Date).AddSeconds(15)
-    while (-not (Get-PageText $w) -and (Get-Date) -lt $until) {
+    $until = (Get-Now).AddSeconds(15)
+    while (-not (Get-PageText $w) -and (Get-Now) -lt $until) {
         if ($p.HasExited) { throw "FAILED: the uninstaller ended while drawing its first page (exit code $($p.ExitCode))" }
         Start-Sleep -Milliseconds 200
     }

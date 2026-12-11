@@ -12,3 +12,4 @@ cc 997a938a70fd887983e5791c9b2f3c7e9b1dc14f970dd51eb828c87f2b9532d0
 # Engine fix: a file left behind when a dropped local move cannot follow a cloud rename is queued (macOS CI).
 cc 21b8b6e634cf5dbe67d9de2614e2c6e624027cb1deb40f0d9cc75c80ee28730e
 cc 1555751e6bf7d31fc423742bdb0349ce77a9fbb4b55b537973283fd7bf0048ad # shrinks to [RemoteWrite(3), Open(3), LocalRename(3, 0), LocalDelete(0), LocalWrite(3), RemoteRename(0, 0)]
+cc 5c53999d6258a947aec6d32ff588abfb20ef3240b71ab36e15b28f94c6862d2d # shrinks to [LocalWrite(2), LocalWrite(3), LocalDelete(2), LocalRename(3, 2), LocalRename(2, 0)]
