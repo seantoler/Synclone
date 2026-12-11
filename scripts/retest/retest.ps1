@@ -100,7 +100,13 @@ param(
     # kit's own questions to one cloud: a round should not look like an
     # attack to the service (D-055). Not used with -Local.
     [int]$PauseBetweenChecksSec = 3,
-    [int]$CloudQuestionEveryMs = 2000
+    [int]$CloudQuestionEveryMs = 2000,
+    # The record of the test accounts and the snapshot the test machine
+    # was restored from (vm-run.ps1 passes both). Without them, or when
+    # they do not match the signed-in account, no service's own trash is
+    # ever emptied (test-accounts.ps1, D-064).
+    [string]$TestAccounts,
+    [string]$Snapshot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -139,6 +145,8 @@ if (-not $script:Only.Count) { $script:Only = $null }
 $script:LocalMode = [bool]$Local
 $script:RcloneConfigArgs = @()
 $script:LocalService = $null
+. (Join-Path $PSScriptRoot 'test-accounts.ps1')
+$script:TestAccountRecord = Read-TestAccountRecord $TestAccounts
 
 # The service's calls this kit makes: reading, and what the tray and its
 # windows let a person do. Nothing else is ever sent.
@@ -1465,6 +1473,20 @@ function Complete-Check6 {
             Add-Result '6b' $d.Name 'FAIL' ((Get-Now) - $c.T0).TotalSeconds $title "$($_.Exception.Message)" (Get-FailureContext $d $c.Mark $c.LogFrom 'c6')
         }
     }
+}
+
+# Whether this drive's service trash may be emptied for good: $null, or
+# the reason not (test-accounts.ps1, D-064). Every call to empty a
+# service's trash asks this first, just before it.
+function Get-ServiceTrashRefusal($D) {
+    if ($script:LocalMode) { return 'a run with -Local has no service trash' }
+    try {
+        $m = Invoke-Rclone @('lsf', '--files-only', '--max-depth', '1', '--include', "/$($script:ThrowawayMark)", "$($D.Remote):") 120
+        $marked = $m.Code -eq 0 -and @($m.Out -split "`r?`n" | Where-Object { $_.Trim() -eq $script:ThrowawayMark }).Count -eq 1
+        $email = $null
+        if ($marked -and $script:TestAccountRecord) { $email = Get-SignInEmail $D.Remote $D.Type { param([string[]]$A) Invoke-Rclone $A 120 } }
+        return (Get-TrashRefusal -Record $script:TestAccountRecord -Snapshot $Snapshot -Type $D.Type -Email $email -Marked $marked -Local $false)
+    } catch { return "the account could not be checked: $($_.Exception.Message)" }
 }
 
 # 7. Deletes, there and here, and the Trash's two "selected" buttons.
