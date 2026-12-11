@@ -158,3 +158,30 @@ fn each_services_answer_gives_its_email_and_a_display_name_is_not_enough() {
     ));
     assert_eq!(out[out.len() - 5..], [TEST, TEST, TEST, TEST, "NO EMAIL"], "{out:?}");
 }
+
+/// `vm-run.ps1 -RecordTestAccounts`: the first record is made from
+/// nothing (it was refused once as "not the one already recorded", 11 Dec:
+/// `@($null)` counts one element); a different account is refused.
+#[test]
+fn the_record_is_made_from_nothing_and_never_changed_to_another_account() {
+    let out = ps(&format!(
+        "$t = Get-AccountHash '{TEST}'; $o = Get-AccountHash '{REAL}'; \
+         $lines = @(\"    ACCOUNT drive $t\", 'noise', \"ACCOUNT drime $t\", \"ACCOUNT onedrive $t\"); \
+         $r = Add-TestAccountRecord -Old $null -Lines $lines -Snapshot '{SNAP}'; \
+         $r = ($r | ConvertTo-Json -Depth 4 | ConvertFrom-Json); \
+         \"$(@($r.accounts.drive).Count) $(@($r.accounts.drime).Count) $(@($r.accounts.onedrive).Count) $(@($r.snapshots).Count)\"; \
+         $r2 = Add-TestAccountRecord -Old $r -Lines $lines -Snapshot '{SNAP}'; \
+         $r2 = ($r2 | ConvertTo-Json -Depth 4 | ConvertFrom-Json); \
+         \"$(@($r2.accounts.drive).Count) $(@($r2.snapshots).Count)\"; \
+         $r3 = Add-TestAccountRecord -Old $r -Lines @(\"ACCOUNT drive $t\") -Snapshot 'Agent - another'; \
+         \"$(@($r3.snapshots).Count)\"; \
+         try {{ [void](Add-TestAccountRecord -Old $r -Lines @(\"ACCOUNT drime $o\") -Snapshot '{SNAP}'); 'CHANGED' }} catch {{ 'REFUSED' }}; \
+         try {{ [void](Add-TestAccountRecord -Old $null -Lines @('nothing') -Snapshot '{SNAP}'); 'EMPTY KEPT' }} catch {{ 'REFUSED' }}; \
+         try {{ [void](Add-TestAccountRecord -Old $null -Lines $lines -Snapshot ''); 'NO SNAPSHOT KEPT' }} catch {{ 'REFUSED' }}"
+    ));
+    assert_eq!(
+        out[out.len() - 6..],
+        ["1 1 1 1", "1 1", "2", "REFUSED", "REFUSED", "REFUSED"],
+        "{out:?}"
+    );
+}

@@ -316,20 +316,8 @@ try {
         if (-not $Snapshot) { throw '-RecordTestAccounts needs -Snapshot: the snapshot that holds only the test accounts' }
         $r = Invoke-Step 'Record the test accounts (hashes of their email addresses)' "& '$guest' -Step accounts; exit `$LASTEXITCODE" 300 'accounts'
         if ($r.Exit -ne '0') { throw 'the accounts could not be read; nothing was recorded' }
-        $rec = @{ accounts = @{}; snapshots = @() }
-        if (Test-Path -LiteralPath $TestAccountsPath) {
-            $old = [IO.File]::ReadAllText($TestAccountsPath) | ConvertFrom-Json
-            foreach ($p in @($old.accounts.PSObject.Properties)) { $rec.accounts[$p.Name] = @($p.Value) }
-            $rec.snapshots = @($old.snapshots)
-        }
-        foreach ($l in @($r.Lines)) {
-            if ("$l".Trim() -notmatch '^ACCOUNT (\S+) ([0-9a-f]{64})$') { continue }
-            $kind = $Matches[1]; $hash = $Matches[2]
-            $have = @($rec.accounts[$kind])
-            if ($have.Count -and $have -notcontains $hash) { throw "the $kind account signed in here is not the one already recorded; nothing was recorded" }
-            $rec.accounts[$kind] = @($have + $hash | Where-Object { $_ } | Select-Object -Unique)
-        }
-        if ($rec.snapshots -notcontains $Snapshot) { $rec.snapshots += $Snapshot }
+        . (Join-Path $PSScriptRoot 'test-accounts.ps1')
+        $rec = Add-TestAccountRecord -Old (Read-TestAccountRecord $TestAccountsPath) -Lines @($r.Lines) -Snapshot $Snapshot
         [IO.File]::WriteAllText($TestAccountsPath, ($rec | ConvertTo-Json -Depth 4))
         Say "Recorded: the snapshot '$Snapshot' and the accounts of $((@($rec.accounts.Keys)) -join ', ') in $TestAccountsPath"
     }

@@ -123,3 +123,28 @@ function Get-TrashRefusal {
     if ($want -notcontains (Get-AccountHash $Email)) { return 'the signed-in account is not the test account recorded for this service' }
     return $null
 }
+
+# The record with the accounts the guest named (lines "ACCOUNT <service>
+# <sha256>", from vm-guest.ps1 -Step accounts) and the snapshot added.
+# Throws, and so nothing is written, when a service already has a different
+# account recorded: a record is only ever added to, never changed.
+function Add-TestAccountRecord($Old, [string[]]$Lines, [string]$Snapshot) {
+    if (-not "$Snapshot".Trim()) { throw 'a snapshot is needed: the one that holds only the test accounts' }
+    $rec = @{ accounts = @{}; snapshots = @() }
+    if ($null -ne $Old) {
+        foreach ($p in @($Old.accounts.PSObject.Properties)) { $rec.accounts[$p.Name] = @(@($p.Value) | Where-Object { "$_".Trim() }) }
+        $rec.snapshots = @(@($Old.snapshots) | Where-Object { "$_".Trim() })
+    }
+    $seen = 0
+    foreach ($l in @($Lines)) {
+        if ("$l".Trim() -notmatch '^ACCOUNT (\S+) ([0-9a-f]{64})$') { continue }
+        $kind = $Matches[1]; $hash = $Matches[2]; $seen++
+        # Only real entries count: @($null) has one element.
+        $have = @(@($rec.accounts[$kind]) | Where-Object { "$_".Trim() })
+        if ($have.Count -and $have -notcontains $hash) { throw "the $kind account signed in here is not the one already recorded; nothing was recorded" }
+        $rec.accounts[$kind] = @(@($have) + $hash | Select-Object -Unique)
+    }
+    if (-not $seen) { throw 'no service named an account by an email address; nothing was recorded' }
+    if ($rec.snapshots -notcontains $Snapshot) { $rec.snapshots += $Snapshot }
+    return $rec
+}
