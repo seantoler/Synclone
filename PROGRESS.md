@@ -1,13 +1,13 @@
 # Progress
 
-_Last updated: 2026-12-11 (batch 1: #32, #35, #36 merged; #37, #38 and #34 open; the alpha.2 round next)._
+_Last updated: 2026-12-11 (batch 1: #32, #35, #36, #37 merged; #38 and #34 open; the alpha.2 round next)._
 
 ## Current work: post-release batch 1, then the alpha.2 round (asked 10 and 11 Dec)
 
 Pull requests are merged only at the owner's word. No tag, publish or release.
 
 - **Merged into main:** #32 (issue #31, D-059; version 0.1.0-alpha.2; the kit's waits by a stopwatch, D-063). #35 (#33's work: Remove a drive, the account per drive, D-061; #33 itself was merged into #32's branch by mistake, so #35 brought it to main). #36 (the kit empties a service's own trash only for the recorded test accounts, on a recorded snapshot, D-064).
-- **#37 `drime-stall`** (rebased on main after #36; merge approved once its CI passes): whole files read off the service's async workers, so it answers during a 4 GB upload (D-065); an upload never goes ahead with the size and time of a file still being written (found in the first of five Drime runs: 4 GB sent twice); a folder the cloud will not list, such as OneDrive's Personal Vault, asked again only when it changes, and an empty one not shown (D-066). Five Drime runs of check 12 on build f573e08: all passed (11 Dec).
+- **Merged: #37 `drime-stall`** (rebased on main after #36, merged at the owner's word once its CI passed): whole files read off the service's async workers, so it answers during a 4 GB upload (D-065); an upload never goes ahead with the size and time of a file still being written (found in the first of five Drime runs: 4 GB sent twice); a folder the cloud will not list, such as OneDrive's Personal Vault, asked again only when it changes, and an empty one not shown (D-066). Five Drime runs of check 12 on build f573e08: all passed (11 Dec).
 - **#38 `installer-test-flake`:** the CI installer test removed the uninstaller's folder with a question a console-less shell cannot show (PowerShell 7: "Object reference not set"); fixed without loosening.
 - **#34 `progress`** (rebased on main; not to be merged until the owner says): per-file progress (D-062), kit check 12. Added on the rebase: check 12 timed by the stopwatch again (the dropped merge commit had done that); the trash emptying asks #36's guard; check 12 fails unless Explorer's remaining size is read at least three times, falling, during the copy (`kit_check12_explorer.rs`); D6 makes `what?.txt` and `star*.txt` where the cloud refuses `nul.txt` and `aux.txt` (OneDrive; tried in the test OneDrive: stored as look-alike characters, listed back with `?` and `*`).
 - **Next:** once #34 is in main, the full round on main's head: all three clouds, both modes, check 12 on each, the upgrade over alpha.1; then release notes for 0.1.0-alpha.2 drafted in the repository for the owner's review.
