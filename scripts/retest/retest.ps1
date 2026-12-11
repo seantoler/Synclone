@@ -1481,6 +1481,16 @@ function Get-CopyDialogTexts {
     $cond = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ClassNameProperty, 'OperationStatusWindow')
     $out = @()
     foreach ($w in @($root.FindAll([Windows.Automation.TreeScope]::Children, $cond))) {
+        # The dialog opens in its short view, which shows only a percentage
+        # (the 10 Dec round): "More details" shows the remaining size.
+        foreach ($e in @($w.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition))) {
+            if ("$($e.Current.Name)".Trim() -ne 'More details') { continue }
+            try {
+                $pat = $null
+                if ($e.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pat)) { $pat.Expand() }
+                elseif ($e.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) { $pat.Invoke() }
+            } catch { }
+        }
         foreach ($e in @($w.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition))) {
             $n = "$($e.Current.Name)".Trim()
             if ($n) { $out += $n }
@@ -1598,7 +1608,7 @@ function Invoke-Check12 {
             $got = (Get-FileHash -LiteralPath $back -Algorithm SHA256).Hash
             Assert ($got -eq $want) "the copy back differs: SHA-256 $got, written $want"
             $remaining = @($dialog | Where-Object { $_ -match '\(\s*[\d.,]+\s*[KMGT]?B\s*\)' -or $_ -match 'remaining' })
-            $explorer = if ($script:LocalMode) { 'Explorer''s dialog not looked at in -Local' } elseif ($remaining.Count) { "Explorer's dialog: $($remaining[0])" } else { "Explorer's dialog: no remaining-size figure read (texts: $((@($dialog | Select-Object -First 6)) -join ' | '))" }
+            $explorer = if ($script:LocalMode) { 'Explorer''s dialog not looked at in -Local' } elseif ($remaining.Count) { "Explorer's dialog: $((@($remaining | Select-Object -Unique -First 4)) -join ' | ')" } else { "Explorer's dialog: no remaining-size figure read (texts: $((@($dialog | Select-Object -First 6)) -join ' | '))" }
             $note = ("{0}; up {1:0} s, {2:0.0} MB/s, service said {3}%; back {4:0} s, {5:0.0} MB/s, service said {6}%; {7}; SHA-256 matches" -f $freeText, $upSecs, ($mb / $upSecs), ($(if ($upSeen.Count) { $upSeen -join ', ' } else { 'nothing (too quick)' })), $downSecs, ($mb / $downSecs), ($(if ($downSeen.Count) { $downSeen -join ', ' } else { 'nothing (too quick)' })), $explorer)
             Add-Result '12' $d.Name 'PASS' ((Get-Date) - $t0).TotalSeconds $title $note
             [void]$script:LargeDone.Add($d)
