@@ -12,13 +12,16 @@
     connect   makes the test drives for the mode asked for, with the
               sign-ins the machine already has (no browser)
     state     prints the build and the drives
+    accounts  prints, per signed-in cloud, the SHA-256 of the email address
+              the service names for it (never the address): for
+              vm-run.ps1 -RecordTestAccounts (test-accounts.ps1, D-064)
 
   It talks to Synclone through the service's own interface and to the
   clouds through the rclone Synclone ships. It never reads or prints a
   sign-in.
 #>
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('install', 'mark', 'connect', 'state')][string]$Step,
+    [Parameter(Mandatory = $true)][ValidateSet('install', 'mark', 'connect', 'state', 'accounts')][string]$Step,
     [string]$Setup,
     [ValidateSet('Folder', 'WholeCloud')][string]$Mode = 'Folder'
 )
@@ -116,6 +119,13 @@ function Show-State {
 }
 
 switch ($Step) {
+    'accounts' {
+        . (Join-Path $PSScriptRoot 'test-accounts.ps1')
+        foreach ($r in Get-SignIns) {
+            $e = Get-SignInEmail $r $script:Kinds[$r] { param([string[]]$A) Invoke-Cloud $A 120 }
+            if ($e) { "ACCOUNT $($script:Kinds[$r]) $(Get-AccountHash $e)" } else { "${r}: the service named no email address" }
+        }
+    }
     'install' {
         if (-not (Test-Path -LiteralPath $Setup)) { throw "no installer at $Setup" }
         $sig = Get-AuthenticodeSignature -LiteralPath $Setup

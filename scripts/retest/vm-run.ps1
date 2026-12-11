@@ -56,6 +56,20 @@
 
 .PARAMETER SaveSnapshot
   After the run, take a snapshot with this name.
+
+.PARAMETER TestAccountsPath
+  The record of the test accounts, kept outside the repository beside the
+  tester's credential: per service, the SHA-256 of the test account's
+  email address, and the snapshots that hold only test accounts. Passed
+  to retest.ps1 with -Snapshot; the kit empties a service's own trash
+  only when the snapshot is listed there and the signed-in account is the
+  one recorded (test-accounts.ps1, D-064).
+
+.PARAMETER RecordTestAccounts
+  Only on a snapshot known to hold nothing but the test accounts: adds the
+  snapshot (-Snapshot is needed) and the signed-in accounts' hashes to the
+  record. A service that already has a different account recorded is
+  refused, and nothing is written.
 #>
 param(
     [string]$Snapshot,
@@ -74,6 +88,8 @@ param(
     # default: the owner's rule of 10 Dec, D-057).
     [switch]$LeaveRunning,
     [string]$CredentialPath = (Join-Path $env:USERPROFILE '.synclone-vm-tester.xml'),
+    [string]$TestAccountsPath = (Join-Path $env:USERPROFILE '.synclone-vm-test-accounts.json'),
+    [switch]$RecordTestAccounts,
     [string]$OutRoot
 )
 $ErrorActionPreference = 'Stop'
@@ -296,6 +312,32 @@ try {
         $r = Invoke-Step 'Install' "& '$guest' -Step install -Setup '$guestSetup'; exit `$LASTEXITCODE" 600 'install'
         if ($r.Exit -ne '0') { throw 'the install did not end well; nothing else was run' }
     }
+    if ($RecordTestAccounts) {
+        if (-not $Snapshot) { throw '-RecordTestAccounts needs -Snapshot: the snapshot that holds only the test accounts' }
+        $r = Invoke-Step 'Record the test accounts (hashes of their email addresses)' "& '$guest' -Step accounts; exit `$LASTEXITCODE" 300 'accounts'
+        if ($r.Exit -ne '0') { throw 'the accounts could not be read; nothing was recorded' }
+        $rec = @{ accounts = @{}; snapshots = @() }
+        if (Test-Path -LiteralPath $TestAccountsPath) {
+            $old = [IO.File]::ReadAllText($TestAccountsPath) | ConvertFrom-Json
+            foreach ($p in @($old.accounts.PSObject.Properties)) { $rec.accounts[$p.Name] = @($p.Value) }
+            $rec.snapshots = @($old.snapshots)
+        }
+        foreach ($l in @($r.Lines)) {
+            if ("$l".Trim() -notmatch '^ACCOUNT (\S+) ([0-9a-f]{64})$') { continue }
+            $kind = $Matches[1]; $hash = $Matches[2]
+            $have = @($rec.accounts[$kind])
+            if ($have.Count -and $have -notcontains $hash) { throw "the $kind account signed in here is not the one already recorded; nothing was recorded" }
+            $rec.accounts[$kind] = @($have + $hash | Where-Object { $_ } | Select-Object -Unique)
+        }
+        if ($rec.snapshots -notcontains $Snapshot) { $rec.snapshots += $Snapshot }
+        [IO.File]::WriteAllText($TestAccountsPath, ($rec | ConvertTo-Json -Depth 4))
+        Say "Recorded: the snapshot '$Snapshot' and the accounts of $((@($rec.accounts.Keys)) -join ', ') in $TestAccountsPath"
+    }
+    $guestRecord = $null
+    if (Test-Path -LiteralPath $TestAccountsPath) {
+        $guestRecord = "$guestDir\test-accounts.json"
+        Copy-Item -ToSession $script:Session -Path $TestAccountsPath -Destination $guestRecord -Force
+    }
     if ($MarkThrowawayAccounts) {
         $r = Invoke-Step 'Mark the cloud accounts as made for testing' "& '$guest' -Step mark; exit `$LASTEXITCODE" 600 'mark'
         if ($r.Exit -ne '0') { throw 'the accounts could not be marked; nothing else was run' }
@@ -317,6 +359,8 @@ try {
         if (-not $SkipRetest) {
             $a = "-OutRoot '$guestRun' -TimeoutScale $TimeoutScale"
             if ($m -eq 'WholeCloud') { $a += ' -WholeCloud' }
+            if ($guestRecord) { $a += " -TestAccounts '$guestRecord'" }
+            if ($guestRecord -and $Snapshot) { $a += " -Snapshot '$($Snapshot -replace "'", "''")'" }
             if ($Only) { $a += " -Only $(($Only | ForEach-Object { "'$_'" }) -join ',')" }
             [void](Invoke-Step "Retest kit ($what)" "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$guestKit\retest.ps1' $a; exit `$LASTEXITCODE" 14400 "retest-$m")
         }
