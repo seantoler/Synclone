@@ -1022,7 +1022,7 @@ function Initialize-Run {
         if ($d.state -ne 'connected') { throw "'$($d.name)' is disconnected; connect it again first" }
         if ($d.paused) { throw "'$($d.name)' is paused; resume it first" }
         [void]$script:AllDrives.Add(@{
-                Id = $d.id; Name = "$($d.name)"; Type = "$($d.type)"; Remote = "$($d.remote)"; CloudFolder = "$($d.cloud_folder)".Trim('/')
+                Id = [int64]$d.id; Name = "$($d.name)"; Type = "$($d.type)"; Remote = "$($d.remote)"; CloudFolder = "$($d.cloud_folder)".Trim('/')
                 Folder = "$($d.folder)"; RunLocal = (Join-Path "$($d.folder)" $script:RunName); Broken = $null; Store = @{}
             })
     }
@@ -2250,7 +2250,7 @@ function Invoke-Cleanup {
             # without it. The kit emptied it on purpose and answers as a
             # person would, with "I emptied it".
             # (Answered in Invoke-FinalStatus, which waits for it.)
-            if ($purged) { $script:KitEmptied[$d.Id] = $d.Name }
+            if ($purged) { $script:KitEmptied[[int64]$d.Id] = $d.Name }
         } catch { $left += "$($_.Exception.Message)" }
         # Looked at whatever happened above (in the 8 Dec run a step before
         # this failed, the folder stayed on both sides and the report did
