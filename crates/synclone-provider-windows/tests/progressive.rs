@@ -292,8 +292,26 @@ async fn content_that_does_not_match_the_cloud_is_never_handed_over_whole() {
     if d != 0 {
         assert_eq!(std::fs::read(&p).unwrap(), body(7));
     }
-    // Read again, it is the cloud's new content, whole.
-    assert_eq!(std::fs::read(&p).unwrap(), body(7), "read again");
+    // Read again: refused ("not in sync with the cloud") until the engine
+    // has looked at the cloud's file again, then the new content, whole.
+    // Every read that succeeds is the cloud's new content.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match std::fs::read(&p) {
+            Ok(got) => {
+                assert!(got == body(7), "read again: not the cloud's content");
+                break;
+            }
+            Err(e) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "still refused a minute after the cloud changed: {e}"
+                );
+                println!("read again: refused for now ({e})");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
