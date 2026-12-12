@@ -1,6 +1,6 @@
 # Progress
 
-_Last updated: 2026-12-11 (batch 1: #32, #35, #36, #37 merged; #38 and #34 open; the alpha.2 round next)._
+_Last updated: 2026-12-11 (batch 1 all in main at f656783; the alpha.2 round run; check 12 fails on Explorer's progress; not released)._
 
 ## Current work: post-release batch 1, then the alpha.2 round (asked 10 and 11 Dec)
 
@@ -10,7 +10,10 @@ Pull requests are merged only at the owner's word. No tag, publish or release.
 - **Merged: #37 `drime-stall`** (rebased on main after #36, merged at the owner's word once its CI passed): whole files read off the service's async workers, so it answers during a 4 GB upload (D-065); an upload never goes ahead with the size and time of a file still being written (found in the first of five Drime runs: 4 GB sent twice); a folder the cloud will not list, such as OneDrive's Personal Vault, asked again only when it changes, and an empty one not shown (D-066). Five Drime runs of check 12 on build f573e08: all passed (11 Dec).
 - **#38 `installer-test-flake`:** the CI installer test removed the uninstaller's folder with a question a console-less shell cannot show (PowerShell 7: "Object reference not set"); fixed without loosening.
 - **#34 `progress`** (rebased on main; not to be merged until the owner says): per-file progress (D-062), kit check 12. Added on the rebase: check 12 timed by the stopwatch again (the dropped merge commit had done that); the trash emptying asks #36's guard; check 12 fails unless Explorer's remaining size is read at least three times, falling, during the copy (`kit_check12_explorer.rs`); D6 makes `what?.txt` and `star*.txt` where the cloud refuses `nul.txt` and `aux.txt` (OneDrive; tried in the test OneDrive: stored as look-alike characters, listed back with `?` and `*`).
-- **Next:** once #34 is in main, the full round on main's head: all three clouds, both modes, check 12 on each, the upgrade over alpha.1; then release notes for 0.1.0-alpha.2 drafted in the repository for the owner's review.
+- **Merged: #34 and #38** (11 Dec, at the owner's word). Main's head: f656783.
+- **The alpha.2 round on main's head** (run `20261211-150149`; installer built on this PC from f6567832a1f1 exactly, as signed builds are made only for tags; from the new snapshot "Agent - alpha.1 installed, three clouds, one-folder drives (11 Dec)", the signed alpha.1 installed over the 10 Dec snapshot). Upgrade over alpha.1 and the installer check with uninstall: 6 of 6. Desktop checks, both modes: all passed (Google 6, Drime 8, OneDrive 6 including D6 now, machine 2). Kit, whole clouds: 75 passed, 2 failed (12 on Google Drive and OneDrive); one folder: 78 passed, 2 failed (12 on OneDrive, 6a on Drime). Check 11 passed on all three. No service asked for a slower pace or refused. Trash emptied only through the guard (D-064).
+- **Check 12 fails on Explorer's progress, a real finding.** A diagnostic run that logged the copy dialog every 0.4 s (`20261211-171133`): the dialog says 0% complete for the whole download (about 115 s on Google Drive, 12 s on OneDrive) while the service's percentage rises 0 to 100; it moves only in the last seconds, copying the file once it is here (3, 77, 89, 99, 100 %). The remaining size likewise stays at 8.00 GB (2.00 GB) until then. Cause: the sync root is registered with full hydration (`HydrationType::Full`, provider.rs), so Windows holds the copy's first read until the whole file is down; the progress Synclone reports (`CfReportProviderProgress`) does not move the copy dialog. Drime and Google one-folder passed only because three readings fell in those last seconds. D-062's line that Explorer's progress shows the download is corrected there. Not fixed; the owner decides (progressive hydration is the likely change).
+- **Next:** the owner's decision on Explorer's progress before alpha.2; then release notes (drafted in `.github/release-notes.md`) and the tag, at the owner's word.
 
 ### Batch 1's first round (10 and 11 Dec)
 
@@ -28,6 +31,7 @@ Pull requests are merged only at the owner's word. No tag, publish or release.
 - **Drime, 6a, one-folder mode, once:** no download and nothing compared after the rename, but the file's Modified time became Drime's time for the move (1 s after it). It passed in whole-cloud mode the same round. Not fixed.
 - **Drime, check 12, once in five 4 GB runs:** the service did not answer for 5 s. Cause proven and fixed in #37 (D-065).
 - **OneDrive's Personal Vault** listing error recurred in rclone's log. Fixed in #37 (D-066).
+- **Known issue, for after alpha.2: OneDrive names with full-width characters.** Synclone uses rclone's default name encoding for OneDrive, which stores `?`, `*`, `:` and other characters Windows and OneDrive refuse as full-width look-alikes (`？`, `＊`, `：`) and turns them back on listing. A real OneDrive file whose name holds `？` therefore reaches Synclone as `?` and is listed as not synced ("Windows does not allow the character '?'"), although Windows could hold its real name. Seen while giving kit check D6 two items on OneDrive (11 Dec: `what?.txt` made through rclone was stored as `what？.txt`). Not changed for alpha.2; the likely fix is to list OneDrive without that decoding, or to map the look-alikes back on this side, with a test either way.
 - Not run: the two-account uninstall in the machine (needs a second local account, HUMAN_TODO 15); the removable-drive check stays manual.
 
 ## Earlier: two pieces asked for on 10 Dec, each its own pull request
