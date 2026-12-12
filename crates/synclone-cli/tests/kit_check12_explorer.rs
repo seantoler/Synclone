@@ -4,6 +4,10 @@
 //! each smaller than the one before. One reading, or a figure that never
 //! changes, fails the check (the owner's demand after the 11 Dec Drime
 //! runs, whose report showed "1 (8.00 GB)" and nothing about movement).
+//! And the readings must fall while the download is under way: at least
+//! three before Synclone's own progress reaches 100 %, the first fall
+//! before it reaches 50 % (the owner's demand after the 11 Dec round, whose
+//! readings all came in the seconds after the download).
 //!
 //! Loads the two functions out of scripts/retest/retest.ps1 by parsing it
 //! (the script itself runs a whole round when started) and runs them in
@@ -35,7 +39,21 @@ foreach ($n in 'ConvertFrom-ItemsRemaining', 'Assert-ExplorerMoved') {{
     if (-not $f) {{ throw \"no function $n in retest.ps1\" }}
     . ([scriptblock]::Create($f.Extent.Text))
 }}
-function Get-Readings([string[]]$t) {{ @($t | ForEach-Object {{ ConvertFrom-ItemsRemaining $_ }}) }}
+# '1 (3.74 GB) @ 40': read with Synclone at 40 %; '@ ended': after its
+# download ended; '@ -': its percentage not shown yet.
+function Get-Readings([string[]]$t) {{
+    $ended = $false
+    @($t | ForEach-Object {{
+        $text, $at = $_ -split ' @ '
+        $r = ConvertFrom-ItemsRemaining $text
+        if ($at -eq 'ended') {{ $ended = $true }}
+        $svc = if ($at -match '^[0-9]+$') {{ [int]$at }} elseif ($at -eq 'ended') {{ 100 }} else {{ $null }}
+        if ($svc -eq 100) {{ $ended = $true }}
+        $r | Add-Member Service $svc
+        $r | Add-Member During (-not $ended)
+        $r
+    }})
+}}
 try {{ {} }} catch {{ 'THREW: ' + $_.Exception.Message }}",
         kit().display().to_string().replace('\'', "''"),
         body
@@ -88,10 +106,9 @@ fn the_items_remaining_line_is_read_as_a_count_and_a_size() {
 }
 
 #[test]
-fn readings_falling_to_the_end_pass() {
-    // Run 2 of the five Drime runs, 11 Dec.
+fn readings_falling_during_the_download_pass() {
     let (out, threw) = ps(
-        "Assert-ExplorerMoved (Get-Readings '1 (8.00 GB)', '1 (3.74 GB)', '1 (2.10 GB)', '1 (120 MB)') @(); 'passed'",
+        "Assert-ExplorerMoved (Get-Readings '1 (8.00 GB) @ -', '1 (7.41 GB) @ 7', '1 (5.02 GB) @ 37', '1 (2.10 GB) @ 74', '1 (120 MB) @ 98') @(); 'passed'",
     );
     assert_eq!(threw, None);
     assert_eq!(out, vec!["passed".to_string()]);
@@ -99,22 +116,56 @@ fn readings_falling_to_the_end_pass() {
 
 #[test]
 fn one_reading_fails() {
-    let (_, threw) = ps("Assert-ExplorerMoved (Get-Readings '1 (8.00 GB)') @('1 (8.00 GB)')");
+    let (_, threw) = ps("Assert-ExplorerMoved (Get-Readings '1 (8.00 GB) @ 0') @('1 (8.00 GB)')");
     let m = threw.expect("one reading must fail");
     assert!(m.contains("only 1 time"), "{m}");
 }
 
 #[test]
 fn two_readings_fail() {
-    let (_, threw) = ps("Assert-ExplorerMoved (Get-Readings '1 (8.00 GB)', '1 (2.19 GB)') @()");
+    let (_, threw) = ps("Assert-ExplorerMoved (Get-Readings '1 (8.00 GB) @ 0', '1 (2.19 GB) @ 20') @()");
     let m = threw.expect("two readings must fail");
     assert!(m.contains("only 2 time"), "{m}");
+}
+
+/// The 11 Dec round (Drime, whole cloud): every fall came after Synclone's
+/// download had ended. Before progressive hydration this passed.
+#[test]
+fn falls_after_the_download_ended_fail() {
+    let (_, threw) =
+        ps("Assert-ExplorerMoved (Get-Readings '1 (8.00 GB) @ 0', '1 (3.27 GB) @ ended', '1 (853 MB) @ ended') @()");
+    let m = threw.expect("falls after the download must fail");
+    assert!(m.contains("only 1 time(s) while the download was under way"), "{m}");
+}
+
+/// Falls during the download, but only in its last seconds.
+#[test]
+fn falls_only_at_the_end_of_the_download_fail() {
+    let (_, threw) = ps(
+        "Assert-ExplorerMoved (Get-Readings '1 (8.00 GB) @ 0', '1 (8.00 GB) @ 60', '1 (900 MB) @ 96', '1 (300 MB) @ 99', '1 (10 MB) @ ended') @()",
+    );
+    let m = threw.expect("falls only at the end must fail");
+    assert!(m.contains("did not fall"), "{m}");
+    let (_, threw) = ps(
+        "Assert-ExplorerMoved (Get-Readings '1 (8.00 GB) @ 0', '1 (900 MB) @ 96', '1 (300 MB) @ 99', '1 (10 MB) @ ended') @()",
+    );
+    let m = threw.expect("a first fall at 96 % must fail");
+    assert!(m.contains("first moved only late") && m.contains("Synclone 96%"), "{m}");
+}
+
+/// A first fall whose Synclone percentage was not read cannot show it
+/// came early.
+#[test]
+fn a_first_fall_with_no_percentage_fails() {
+    let (_, threw) = ps("Assert-ExplorerMoved (Get-Readings '1 (8.00 GB) @ -', '1 (6.00 GB) @ -', '1 (3.00 GB) @ 60', '1 (1.00 GB) @ 90') @()");
+    let m = threw.expect("no percentage must fail");
+    assert!(m.contains("first moved only late") && m.contains("not shown"), "{m}");
 }
 
 #[test]
 fn a_size_that_goes_up_fails() {
     let (_, threw) =
-        ps("Assert-ExplorerMoved (Get-Readings '1 (8.00 GB)', '1 (3.00 GB)', '1 (4.00 GB)', '1 (1.00 GB)') @()");
+        ps("Assert-ExplorerMoved (Get-Readings '1 (8.00 GB) @ 0', '1 (3.00 GB) @ 30', '1 (4.00 GB) @ 40', '1 (1.00 GB) @ 80') @()");
     let m = threw.expect("a rise must fail");
     assert!(m.contains("did not fall"), "{m}");
 }
