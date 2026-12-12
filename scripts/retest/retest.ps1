@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Synclone's retest kit: does the file work of a retest round in the test
   drives, checks the results itself and writes one report (DECISIONS.md
@@ -81,6 +81,10 @@ param(
     # files the manual checks start from, each showing the icon its step needs.
     [switch]$PrepareManual,
     [switch]$RemoveManual,
+    # Remove the run folders an earlier run left behind (it was stopped
+    # before its cleanup: the machine restarted under it), as that run's
+    # own cleanup would have, through the same guards. No checks are run.
+    [switch]$CleanUpEarlierRuns,
     # How long the Drime check waits after its rename before it looks.
     [int]$DrimeWaitMinutes = 4,
     # Where the report folder is made.
@@ -135,6 +139,8 @@ if (Test-Path -LiteralPath $versionFile) { $script:KitVersion = (Get-Content -Li
 $script:ThrowawayMark = 'synclone-throwaway-account.txt'
 $script:Stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
 $script:RunName = if ($PrepareManual -or $RemoveManual) { '_retest-manual' } else { "_retest-$($script:Stamp)" }
+# The name of a run's folder: what -CleanUpEarlierRuns may remove, and only that.
+$script:RunNamePattern = '^_retest-\d{8}-\d{6}$'
 $script:Started = Get-Now
 $script:Results = New-Object System.Collections.ArrayList
 $script:StatusLog = New-Object System.Collections.ArrayList
@@ -2305,6 +2311,43 @@ function Invoke-FinalStatus {
     }
 }
 
+# -CleanUpEarlierRuns: the run folders at the top of each test drive's
+# cloud folder that an earlier run left (named as the kit names a run's
+# folder, and only those), each removed by Invoke-Cleanup as if it were
+# this run's, then the service's own trash emptied of it through the guard
+# (Clear-LargeFromServiceTrash, D-064). Returns how many could not be removed.
+function Invoke-CleanupEarlier {
+    $left = 0
+    $drives = @($script:AllDrives)
+    $script:TrashBefore = @(@(Invoke-Rpc 'trash.list') | ForEach-Object { [int64]$_.id })
+    foreach ($d in $drives) {
+        $base = "$($d.Remote):"
+        if ($d.CloudFolder) { $base += "$($d.CloudFolder)/" }
+        $r = Invoke-Rclone @('lsf', '--dirs-only', '--max-depth', '1', $base) 120
+        if ($r.Code -ne 0) { Say "$($d.Name): could not list the cloud folder: $(Get-LastLine $r.Err)"; $left++; continue }
+        $names = @($r.Out -split "`r?`n" | ForEach-Object { $_.Trim().TrimEnd('/') } | Where-Object { $_ -match $script:RunNamePattern })
+        if (-not $names.Count) { Say "$($d.Name): no run folder left by an earlier run"; continue }
+        foreach ($n in $names) {
+            Say "$($d.Name): $n was left by an earlier run; removing it"
+            $script:RunName = $n
+            $d.RunLocal = Join-Path $d.Folder $n
+            $script:AllDrives = New-Object System.Collections.ArrayList
+            [void]$script:AllDrives.Add($d)
+            $script:LargeWritten = New-Object System.Collections.ArrayList
+            [void]$script:LargeWritten.Add($d)
+            $before = $script:Results.Count
+            Invoke-Cleanup
+            Clear-LargeFromServiceTrash
+            $left += @($script:Results | Select-Object -Skip $before | Where-Object { $_.Status -ne 'PASS' }).Count
+        }
+    }
+    $script:AllDrives = New-Object System.Collections.ArrayList
+    foreach ($d in $drives) { [void]$script:AllDrives.Add($d) }
+    if ($script:KitEmptied.Count) { Invoke-FinalStatus }
+    foreach ($n in $script:Notes) { Say "  - $n" }
+    return $left
+}
+
 # ---------------------------------------------------------------------
 # -PrepareManual / -RemoveManual: the files the manual checks start from
 # (docs/RETEST_MANUAL.md), each in the state its step needs.
@@ -2439,6 +2482,18 @@ function Write-Report {
 # ---------------------------------------------------------------------
 
 $exit = 2
+if ($CleanUpEarlierRuns) {
+    try {
+        Initialize-Run
+        $exit = [int]((Invoke-CleanupEarlier) -gt 0)
+    } catch {
+        Write-Host "Stopped: $(Get-ErrorText $_)"
+        $exit = 1
+    } finally {
+        if ($script:OutDir -and (Test-Path -LiteralPath $script:OutDir)) { Remove-Item -LiteralPath $script:OutDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    exit $exit
+}
 if ($PrepareManual -or $RemoveManual) {
     # Not a retest run: no checks, no report.
     try {
