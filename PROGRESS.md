@@ -1,8 +1,23 @@
 # Progress
 
-_Last updated: 2026-12-11 (batch 1 all in main at f656783; the alpha.2 round run; check 12 fails on Explorer's progress; not released)._
+_Last updated: 2026-12-11 (alpha.2 approved as it is, release notes in main at c9b057a, tag and publish with the owner; progressive hydration on branch `progressive-hydration`, not merged; its round waits for the published alpha.2)._
 
-## Current work: post-release batch 1, then the alpha.2 round (asked 10 and 11 Dec)
+## Current work: progressive hydration, branch `progressive-hydration` (asked 11 Dec)
+
+The owner released alpha.2 as it is, with Explorer's 0% as a known behaviour. #39 (release notes) merged as c9b057a; the steps to tag and publish are HUMAN_TODO 16 (in PR #40, not merged). Then, on a new branch from main, not merged without the owner's word: progressive hydration (D-067).
+
+- [x] Failing Windows-level tests first (`crates/synclone-provider-windows/tests/progressive.rs`). Under the old registration: the copy engine's first bytes came at the end, with 0 of 97 progress calls in the first four fifths of the download. Content that did not match the cloud was handed over whole.
+- [x] Registered with `HydrationType::Progressive`. The copy engine's first bytes now come at 434 ms of 4299 ms, with 77 of 97 progress calls in the first four fifths, before Synclone's own progress reaches 100.
+- [x] Found: a program opening a file the ordinary way waits in the *open* until all of it is here, under either registration (3795 ms open, 92 ms read; most likely the antivirus scan on open). Only copying moves; D-067 says so, and the release notes must not promise more.
+- [x] Safety (D-067):
+  - the last ≤ 1 MiB is held until the size and the content check pass (the cloud's hash as it streams, quickxor checked against rclone; otherwise the SHA-256 last synced, or one more look at the cloud's file);
+  - one download per file, with Windows' further requests waiting on it;
+  - a download cancelled, failed or cut by a crash leaves a cloud-only file (dropped at once, or at the next start).
+- [x] Existing users: the registration is changed in place by the start that runs anyway. Tested: no event, no file changed, nothing transferred, the policy reads Progressive. D-067 also records what the Arborclone rename needs (a frozen sync root id).
+- [x] Kit check 12, tightened: at least three falling readings of Explorer's dialog while Synclone's download is under way, the first fall before Synclone reaches 50%; each reading carries Synclone's percentage. Failed runs still report every reading. The service's trash is emptied (through the guard) for every drive whose large file was written, passed or failed. `kit_check12_explorer.rs`: 9 tests.
+- [ ] The round on this branch's build, upgrading over alpha.2: waits for the published alpha.2 (HUMAN_TODO 16), then a snapshot with it installed.
+
+## Earlier: post-release batch 1, then the alpha.2 round (asked 10 and 11 Dec)
 
 Pull requests are merged only at the owner's word. No tag, publish or release.
 
