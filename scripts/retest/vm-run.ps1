@@ -202,13 +202,14 @@ function Invoke-OnDesktop {
         @{ out = $out; done = $done; task = "SyncloneAgent-$id"; files = @($job, $wrap, $done) }
     }
     $until = (Get-Date).AddSeconds($TimeoutSec); $seen = 0; $code = $null; $all = New-Object System.Collections.ArrayList
+    $booted = $null
     while ($true) {
         try {
             $p = Invoke-Command -Session $Session -ArgumentList $r.out, $r.done, $seen -ScriptBlock {
                 param($o, $d, $seen)
                 $code = if (Test-Path $d) { Get-Content $d -Raw } else { $null }
                 $lines = @(); if (Test-Path $o) { try { $lines = @(Get-Content $o -ErrorAction Stop | Select-Object -Skip $seen) } catch { } }
-                @{ code = $code; lines = $lines }
+                @{ code = $code; lines = $lines; boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o') }
             }
         } catch {
             # The session can drop while the machine is busy (an installer
@@ -221,6 +222,11 @@ function Invoke-OnDesktop {
         foreach ($l in @($p.lines)) { [void]$all.Add("$l"); if (-not $Quiet) { Say "    $l" } }
         $seen += @($p.lines).Count
         if ($null -ne $p.code) { $code = "$($p.code)".Trim(); break }
+        # The machine restarted under the step (Windows Update did, in the
+        # round of 12 Dec): the step and the desktop session are gone, and
+        # waiting for its end would wait for hours.
+        if ($null -eq $booted) { $booted = $p.boot }
+        elseif ($p.boot -ne $booted) { $code = 'RESTARTED'; break }
         if ((Get-Date) -gt $until) { $code = 'TIMEOUT'; break }
         Start-Sleep -Seconds 5
     }
@@ -238,9 +244,16 @@ function Invoke-Step([string]$Title, [string]$Script, [int]$TimeoutSec, [string]
     Say "== $Title"
     $t = Get-Date
     $r = Invoke-OnDesktop -Session $script:Session -Script $Script -TimeoutSec ([int]($TimeoutSec * $TimeoutScale)) -Name $Name
-    $how = if ($r.Exit -eq '0') { 'done' } elseif ($r.Exit -eq 'TIMEOUT') { "DID NOT END in $([int]($TimeoutSec * $TimeoutScale)) s" } else { "ended with code $($r.Exit)" }
+    $how = if ($r.Exit -eq '0') { 'done' } elseif ($r.Exit -eq 'TIMEOUT') { "DID NOT END in $([int]($TimeoutSec * $TimeoutScale)) s" } elseif ($r.Exit -eq 'RESTARTED') { 'STOPPED: the machine restarted during the step' } else { "ended with code $($r.Exit)" }
     Say "== ${Title}: $how ($([int]((Get-Date) - $t).TotalMinutes) min)"
     [void]$script:Steps.Add(@{ Title = $Title; Exit = $r.Exit; How = $how })
+    if ($r.Exit -eq 'RESTARTED') {
+        $why = Invoke-Command -Session $script:Session -ScriptBlock {
+            $e = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1074 } -MaxEvents 1 -ErrorAction SilentlyContinue
+            if ($e) { "$($e.TimeCreated): " + ($e.Message -replace '\s+', ' ') } else { 'no restart reason logged' }
+        }
+        throw "the machine restarted during '$Title' ($why); nothing after it ran"
+    }
     return $r
 }
 
@@ -301,6 +314,28 @@ try {
     }
     if ($jumps) { Say "The machine's clock was off by more than a minute $jumps time(s) after the restore; it has kept time for $([int]((Get-Date) - $steadySince).TotalSeconds) s now." }
     else { Say "The machine's clock kept time for 150 s." }
+
+    # Windows Update restarted the machine in the middle of the round of
+    # 12 Dec, 1.5 hours in (MoUsoCoreWorker, "Service pack (Planned)"),
+    # taking the desktop session, Synclone and the kit with it. For the
+    # round: updates paused for a day, no automatic restart while tester
+    # is signed in, and active hours around now. The session is tester's
+    # with administrator rights; the snapshot restored next undoes it.
+    $wu = Invoke-Command -Session $script:Session -ScriptBlock {
+        $ux = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+        $au = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+        foreach ($k in @($ux, $au)) { if (-not (Test-Path $k)) { [void](New-Item -Path $k -Force) } }
+        $from = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); $to = [DateTime]::UtcNow.AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ')
+        foreach ($n in 'PauseUpdatesStartTime', 'PauseFeatureUpdatesStartTime', 'PauseQualityUpdatesStartTime') { Set-ItemProperty -Path $ux -Name $n -Value $from -Type String }
+        foreach ($n in 'PauseUpdatesExpiryTime', 'PauseFeatureUpdatesEndTime', 'PauseQualityUpdatesEndTime') { Set-ItemProperty -Path $ux -Name $n -Value $to -Type String }
+        $h = (Get-Date).Hour
+        Set-ItemProperty -Path $ux -Name ActiveHoursStart -Value (($h + 23) % 24) -Type DWord
+        Set-ItemProperty -Path $ux -Name ActiveHoursEnd -Value (($h + 17) % 24) -Type DWord
+        Set-ItemProperty -Path $au -Name NoAutoRebootWithLoggedOnUsers -Value 1 -Type DWord
+        $pending = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+        @{ to = $to; pending = $pending }
+    }
+    Say "Windows Update held for the round: paused until $($wu.to), no automatic restart while tester is signed in$(if ($wu.pending) { '; NOTE: a restart for updates was already pending in the snapshot' })."
 
     # The kit: this folder, as the release workflow packs it.
     $commit = ''
@@ -368,6 +403,14 @@ try {
             [void](Invoke-Step 'Installer check' "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$guestKit\installer-check.ps1' $a; exit `$LASTEXITCODE" 1800 'installer-check')
         }
         if (-not $SkipRetest) {
+            # Run folders an earlier, interrupted round left in the clouds
+            # (with their large files): removed first, through the kit's guards.
+            $a = '-CleanUpEarlierRuns'
+            if ($m -eq 'WholeCloud') { $a += ' -WholeCloud' }
+            if ($guestRecord) { $a += " -TestAccounts '$guestRecord'" }
+            if ($guestRecord -and $Snapshot) { $a += " -Snapshot '$($Snapshot -replace "'", "''")'" }
+            if ($Drives) { $a += " -Drives $(($Drives | ForEach-Object { "'$($_ -replace "'", "''")'" }) -join ',')" }
+            [void](Invoke-Step "Clean up what earlier runs left ($what)" "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$guestKit\retest.ps1' $a; exit `$LASTEXITCODE" 3600 "cleanup-$m")
             $a = "-OutRoot '$guestRun' -TimeoutScale $TimeoutScale"
             if ($m -eq 'WholeCloud') { $a += ' -WholeCloud' }
             if ($guestRecord) { $a += " -TestAccounts '$guestRecord'" }

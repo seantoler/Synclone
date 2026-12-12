@@ -26,6 +26,21 @@ use crate::filter::Filter;
 use crate::paths::{self, Blob, Place};
 use crate::win;
 
+/// How Windows hands a cloud-only file's content to the program reading
+/// it (the sync root's hydration policy, D-067).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hydration {
+    /// Windows holds every read until the whole file is here: what
+    /// 0.1.0-alpha.2 and earlier registered (tests stand for it with this).
+    Full,
+    /// Reads are answered as soon as their bytes are here.
+    Progressive,
+}
+
+/// A request Windows made for a file's bytes: the range it asked for, and
+/// the flag set when Windows cancels it.
+pub(crate) type Request = (std::ops::Range<u64>, Arc<AtomicBool>);
+
 /// Settings for [`WindowsProvider::start`].
 #[derive(Debug, Clone)]
 pub struct WindowsProviderConfig {
@@ -40,6 +55,8 @@ pub struct WindowsProviderConfig {
     /// How long a folder listing may wait for the cloud when the user opens
     /// a folder that was never indexed.
     pub list_wait: Duration,
+    /// The hydration policy registered (D-067).
+    pub hydration: Hydration,
 }
 
 impl WindowsProviderConfig {
@@ -53,6 +70,7 @@ impl WindowsProviderConfig {
             display_name: APP_NAME.into(),
             icon,
             list_wait: Duration::from_secs(20),
+            hydration: Hydration::Progressive,
         }
     }
 }
@@ -97,8 +115,20 @@ pub(crate) struct Inner {
     pub staged: Mutex<HashMap<String, PathBuf>>,
     /// Drives being removed: their callbacks are answered without events.
     pub unregistering: Mutex<HashSet<DriveId>>,
-    /// Hydrations in progress by file ID, set when Windows cancels one.
-    pub cancels: Mutex<HashMap<i64, Arc<AtomicBool>>>,
+    /// Requests for content in progress by file ID, with the bytes each
+    /// asked for; a flag is set when Windows cancels that request.
+    pub cancels: Mutex<HashMap<i64, Vec<Request>>>,
+    /// The one download of each file under way (path key), which further
+    /// requests for its bytes wait on (D-067).
+    pub streams: Mutex<HashMap<String, Arc<crate::filter::Stream>>>,
+    /// Files whose download failed after handing over some of its bytes
+    /// (path key): no download of them starts until those bytes are
+    /// dropped, so no program reads the start of one version and the rest
+    /// of another (D-067).
+    pub held: Mutex<HashSet<String>>,
+    /// Set by [`WindowsProvider::stop_as_if_crashed`] (tests): nothing is
+    /// cleaned up after it, as after a crash.
+    pub crashed: AtomicBool,
     pub pins: Mutex<HashMap<String, PinMark>>,
     pub list_wait: Duration,
     /// Background downloads refused lately (path key → when), so Recent
@@ -487,7 +517,10 @@ impl WindowsProvider {
                 .with_display_name(&cfg.display_name)
                 .with_icon(&cfg.icon)
                 .with_version(VERSION)
-                .with_hydration_type(HydrationType::Full)
+                .with_hydration_type(match cfg.hydration {
+                    Hydration::Full => HydrationType::Full,
+                    Hydration::Progressive => HydrationType::Progressive,
+                })
                 // No automatic freeing by Windows (Storage Sense): downloads
                 // stay until the user frees them (PLAN.md §1.1, D-038).
                 .with_hydration_policy(flagset::FlagSet::<HydrationPolicy>::default())
@@ -532,6 +565,9 @@ impl WindowsProvider {
             staged: Default::default(),
             unregistering: Default::default(),
             cancels: Default::default(),
+            streams: Default::default(),
+            held: Default::default(),
+            crashed: Default::default(),
             pins: Default::default(),
             list_wait: cfg.list_wait,
             refused: Default::default(),
@@ -542,6 +578,17 @@ impl WindowsProvider {
             .connect(&root, Filter { inner: inner.clone() })
             .context("connecting to the Synclone folder")?;
         inner.exclude_strays();
+        // Downloads a crash or power cut ended partway (D-067).
+        for p in partial_list(&inner) {
+            match drop_partial_once(&inner, &p) {
+                Ok(true) => partial_record(&inner, &p, false),
+                Ok(false) => drop_partial(inner.clone(), p),
+                Err(e) => {
+                    tracing::warn!("{}: {e:#}", p.display());
+                    drop_partial(inner.clone(), p)
+                }
+            }
+        }
         Ok(Self {
             inner,
             rx: Mutex::new(Some(rx)),
@@ -562,6 +609,15 @@ impl WindowsProvider {
         Ok(())
     }
 
+    /// Stop as a crash or power cut would: downloads under way end where
+    /// they are and nothing is cleaned up afterwards (tests of what the
+    /// next start does).
+    #[doc(hidden)]
+    pub fn stop_as_if_crashed(&self) {
+        self.inner.crashed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.disconnect();
+    }
+
     /// Stop serving the folder without unregistering it (as when the
     /// service quits).
     pub fn disconnect(&self) {
@@ -575,6 +631,14 @@ impl WindowsProvider {
         Ok(info
             .hydration_policy()
             .contains(HydrationPolicy::AutoDehydrationAllowed))
+    }
+
+    /// The hydration policy sync root `account` is registered with now.
+    pub fn hydration_of(account: &str) -> Result<Hydration> {
+        Ok(match root_id(account)?.info()?.hydration_type() {
+            HydrationType::Full | HydrationType::AlwaysFull => Hydration::Full,
+            _ => Hydration::Progressive,
+        })
     }
 
     /// Whether sync root `account` is registered for this user.
@@ -1284,6 +1348,120 @@ impl Provider for WindowsProvider {
         };
         crate::recycle_bin::take(&e, to)
     }
+}
+
+/// The setting listing files over 1 MiB being downloaded at Windows'
+/// request; smaller files are handed over in one piece, so they are never
+/// part here. Read at start: what a crash left partway is dropped.
+const PARTIAL_KEY: &str = "windows.downloads_under_way";
+
+pub(crate) fn partial_list(inner: &Inner) -> Vec<PathBuf> {
+    inner
+        .db
+        .setting(PARTIAL_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<Vec<PathBuf>>(&v).ok())
+        .unwrap_or_default()
+}
+
+/// Add `path` to the list (`true`) or take it off.
+pub(crate) fn partial_record(inner: &Inner, path: &Path, under_way: bool) {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _g = LOCK.lock().unwrap();
+    let mut v = partial_list(inner);
+    v.retain(|p| p != path);
+    if under_way {
+        v.push(path.to_path_buf());
+    }
+    let r = serde_json::to_string(&v)
+        .map_err(anyhow::Error::from)
+        .and_then(|s| inner.db.set_setting(PARTIAL_KEY, &s).map_err(anyhow::Error::from));
+    if let Err(e) = r {
+        tracing::warn!("recording the download of {}: {e:#}", path.display());
+    }
+}
+
+/// After a download Windows asked for failed or was cancelled partway:
+/// make `path` cloud-only again, dropping what was handed over (D-067).
+/// The caller has put the file in `held`, so no download of it starts
+/// meanwhile; this takes it off once the bytes are gone. Tried at once and
+/// then every half second for ten minutes, in case Windows refuses while
+/// the program that was reading still has the file open.
+pub(crate) fn drop_partial(inner: SharedInner, path: PathBuf) {
+    if inner.crashed.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let key = paths::key(&path);
+        let until = std::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            match drop_partial_once(&inner, &path) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(e) => tracing::debug!("not yet dropping the part of {} downloaded: {e:#}", path.display()),
+            }
+            if std::time::Instant::now() > until {
+                // Still listed: tried again at the next start.
+                tracing::warn!(
+                    "part of {} stays downloaded: Windows refused to drop it for ten minutes",
+                    path.display()
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        partial_record(&inner, &path, false);
+        inner.held.lock().unwrap().remove(&key);
+    });
+}
+
+/// One try of [`drop_partial`]: `Ok(true)` when no part of the file is
+/// left on this PC (dropped now, or there was none).
+pub(crate) fn drop_partial_once(inner: &Inner, path: &Path) -> Result<bool> {
+    let _ = inner;
+    let Some(a) = win::attributes(path) else {
+        return Ok(true);
+    };
+    // Whole: nothing partial. (Whether it is a placeholder at all is asked
+    // below: with Synclone disconnected Windows does not show the reparse
+    // attribute.)
+    if !a.dehydrated() {
+        return Ok(true);
+    }
+    // WRITE_DAC is enough to dehydrate and is not refused for sharing, so
+    // this works while the program that was reading still has it open.
+    let mut ph = placeholder_for_dehydrating(path)?;
+    let Some(info) = ph.info()? else {
+        return Ok(true);
+    };
+    let on_disk = info.on_disk_data_size();
+    if on_disk == 0 {
+        return Ok(true);
+    }
+    ph.update(UpdateOptions::default().dehydrate(), None)
+        .with_context(|| format!("dropping the part of {} downloaded", path.display()))?;
+    tracing::info!(
+        "{}: the download ended partway; the {on_disk} bytes downloaded were dropped, it is online-only again",
+        path.display()
+    );
+    drop(ph);
+    win::notify_shell(path);
+    Ok(true)
+}
+
+fn placeholder_for_dehydrating(path: &Path) -> Result<Placeholder> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL};
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    let f = std::fs::OpenOptions::new()
+        .access_mode(WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_NO_RECALL.0)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    Ok(Placeholder::from(f))
 }
 
 /// A Win32 handle for placeholder calls (D-021). `CfConvertToPlaceholder`

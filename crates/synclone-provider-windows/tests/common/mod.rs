@@ -53,6 +53,13 @@ pub async fn harness() -> H {
 }
 
 pub async fn harness_with(setup_cloud: impl FnOnce(&Path)) -> H {
+    harness_cfg(setup_cloud, |_| {}).await
+}
+
+/// [`harness_with`], with the provider's settings changed by `tweak`
+/// before it registers (for example the hydration policy an older version
+/// registered).
+pub async fn harness_cfg(setup_cloud: impl FnOnce(&Path), tweak: impl FnOnce(&mut WindowsProviderConfig)) -> H {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
         .with_test_writer()
@@ -101,6 +108,7 @@ pub async fn harness_with(setup_cloud: impl FnOnce(&Path)) -> H {
     let account = cfg.account.clone();
     cfg.display_name = format!("Synclone test {tag}");
     cfg.list_wait = Duration::from_secs(15);
+    tweak(&mut cfg);
     // One registration at a time across the parallel tests.
     static REGISTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let prov = {
