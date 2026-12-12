@@ -30,12 +30,14 @@ pub mod testing;
 #[cfg(windows)]
 pub mod uninstall;
 #[cfg(windows)]
+mod verify;
+#[cfg(windows)]
 mod win;
 
 #[cfg(windows)]
 pub use explorer::open_folders as open_explorer_folders;
 #[cfg(windows)]
-pub use provider::{in_sync, WindowsProvider, WindowsProviderConfig};
+pub use provider::{in_sync, Hydration, WindowsProvider, WindowsProviderConfig};
 #[cfg(windows)]
 pub use win::{attributes, is_dehydrated, is_pinned, Attr};
 

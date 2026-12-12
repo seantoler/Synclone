@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -23,68 +23,260 @@ use synclone_core::*;
 use crate::paths::{self, Place};
 use crate::provider::{PinMark, SharedInner};
 use crate::requester::{reads_for_display, refusal, Requester};
+use crate::verify::Hasher;
 use crate::win;
 
 /// Bytes per transfer to Windows (a multiple of 4 KiB, as CfExecute needs).
 const CHUNK: usize = 1 << 20;
+
+/// The one download of a file under way. With progressive hydration
+/// Windows asks for a file's bytes a range at a time as a program reads
+/// (the copy engine: 1 MiB per read), each request on its own thread. One
+/// request downloads the whole file, from the start, checked at the end;
+/// the others wait until it has handed over their bytes. Two downloads of
+/// one file never write over each other, so the file is never part one
+/// version, part another (D-067).
+pub(crate) struct Stream {
+    size: u64,
+    /// (bytes handed to Windows, how it ended: `None` while under way).
+    state: Mutex<(u64, Option<bool>)>,
+    cv: Condvar,
+}
+
+impl Stream {
+    fn new(size: u64) -> Self {
+        Self {
+            size,
+            state: Mutex::new((0, None)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn advance(&self, done: u64) {
+        self.state.lock().unwrap().0 = done;
+        self.cv.notify_all();
+    }
+
+    fn end(&self, ok: bool) {
+        self.state.lock().unwrap().1 = Some(ok);
+        self.cv.notify_all();
+    }
+
+    fn handed(&self) -> u64 {
+        self.state.lock().unwrap().0
+    }
+
+    fn ended(&self) -> bool {
+        self.state.lock().unwrap().1.is_some()
+    }
+
+    /// Wait until bytes up to `end` are handed over by the download.
+    fn follow(&self, end: u64, cancel: &AtomicBool) -> Result<()> {
+        let mut g = self.state.lock().unwrap();
+        loop {
+            match g.1 {
+                Some(true) => return Ok(()),
+                Some(false) => bail!("the download of the whole file failed"),
+                None if g.0 >= end => return Ok(()),
+                None => {}
+            }
+            if cancel.load(Ordering::Relaxed) {
+                bail!("cancelled");
+            }
+            g = self.cv.wait_timeout(g, Duration::from_millis(250)).unwrap().0;
+        }
+    }
+}
+
+/// What a download is checked against before its last bytes are handed to
+/// Windows (D-067). With progressive hydration a program reads the first
+/// bytes while the rest is on its way; it can never read the whole file
+/// until this has passed.
+#[derive(Default)]
+struct Check {
+    /// The cloud's hash as Synclone recorded it: (hasher, expected, kind).
+    hash: Option<(Hasher, String, String)>,
+    /// A last look at the cloud's file, where no hash can be made.
+    look: Option<Box<dyn FnOnce() -> Result<()>>>,
+}
+
+impl Check {
+    fn feed(&mut self, b: &[u8]) {
+        if let Some((h, _, _)) = &mut self.hash {
+            h.update(b);
+        }
+    }
+
+    fn verify(&mut self) -> Result<()> {
+        if let Some((h, want, kind)) = self.hash.take() {
+            let got = h.hex();
+            if !got.eq_ignore_ascii_case(&want) {
+                bail!("the content changed in the cloud while downloading ({kind} {got}, {want} expected)");
+            }
+        }
+        if let Some(look) = self.look.take() {
+            look()?;
+        }
+        Ok(())
+    }
+}
 
 pub(crate) struct Filter {
     pub inner: SharedInner,
 }
 
 impl Filter {
-    /// Serve `size` bytes into the placeholder from `src`.
+    /// Serve the stream's `size` bytes into the placeholder from `next`, handing each
+    /// 1 MiB to Windows as it comes (programs read it at once: progressive
+    /// hydration, D-067) except the last: that waits until all `size` bytes
+    /// are here and `check` has passed, so no program ever reads the whole
+    /// of a file that is short, long or not the cloud's content.
     fn transfer(
         &self,
         ticket: &ticket::FetchData,
-        size: u64,
         cancel: &AtomicBool,
         recorded: Option<&synclone_core::engine::progress::TransferHandle>,
+        stream: &Stream,
         mut next: impl FnMut() -> Result<Option<Vec<u8>>>,
+        mut check: Check,
     ) -> Result<()> {
+        let size = stream.size;
         let mut buf: Vec<u8> = Vec::with_capacity(CHUNK * 2);
         let mut done: u64 = 0;
+        let mut got: u64 = 0;
         let mut eof = false;
+        let hand = |buf: &mut Vec<u8>, n: usize, done: &mut u64| -> Result<()> {
+            ticket
+                .write_at(&buf[..n], *done)
+                .map_err(|e| anyhow!("handing data to Windows: {e}"))?;
+            *done += n as u64;
+            buf.drain(..n);
+            // Explorer's progress bar; also keeps the request alive.
+            if ticket.report_progress(size, *done).is_ok() {
+                self.inner.progress_reports.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(t) = recorded {
+                t.update(*done, size);
+            }
+            stream.advance(*done);
+            Ok(())
+        };
         while !eof {
             match next()? {
-                Some(b) => buf.extend_from_slice(&b),
+                Some(b) => {
+                    got += b.len() as u64;
+                    if got > size {
+                        bail!("the cloud sent more than the expected {size} bytes");
+                    }
+                    check.feed(&b);
+                    buf.extend_from_slice(&b);
+                }
                 None => eof = true,
             }
             if cancel.load(Ordering::Relaxed) {
                 bail!("cancelled");
             }
-            while buf.len() >= CHUNK || (eof && !buf.is_empty()) {
-                let n = if buf.len() >= CHUNK { CHUNK } else { buf.len() };
-                if done + n as u64 > size {
-                    bail!("the cloud sent more than the expected {size} bytes");
-                }
-                ticket
-                    .write_at(&buf[..n], done)
-                    .map_err(|e| anyhow!("handing data to Windows: {e}"))?;
-                done += n as u64;
-                buf.drain(..n);
-                // Explorer's progress bar; also keeps the request alive.
-                if ticket.report_progress(size, done).is_ok() {
-                    self.inner.progress_reports.fetch_add(1, Ordering::Relaxed);
-                }
-                if let Some(t) = recorded {
-                    t.update(done, size);
-                }
+            // Strictly more than a chunk: something always stays back.
+            while buf.len() > CHUNK {
+                hand(&mut buf, CHUNK, &mut done)?;
             }
         }
-        if done != size {
-            bail!("got {done} of {size} bytes");
+        if got != size {
+            bail!("got {got} of {size} bytes");
+        }
+        check.verify()?;
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        let n = buf.len();
+        if n > 0 {
+            hand(&mut buf, n, &mut done)?;
         }
         Ok(())
     }
 
-    fn serve_staged(&self, ticket: &ticket::FetchData, staged: &Path, size: u64, cancel: &AtomicBool) -> Result<()> {
+    /// What `rel`'s content must match: the cloud's hash as recorded, made
+    /// from the bytes as they pass (Google: sha1 or md5; OneDrive:
+    /// quickxor). Where the drive has none (Drime, OneDrive for Business):
+    /// the SHA-256 of the content last synced, if the cloud has not changed
+    /// since; failing that, one more look at the cloud's file, whose size
+    /// and time must still be those recorded.
+    fn check_for(&self, d: &Drive, rel: &RelPath, size: u64) -> Check {
+        let item = self.inner.db.item(d.id, rel).ok().flatten();
+        let remote = item.as_ref().and_then(|i| i.remote.clone());
+        if let Some((kind, want)) = d.hash_type.clone().zip(remote.as_ref().and_then(|r| r.hash.clone())) {
+            if let Some(h) = Hasher::new(&kind) {
+                return Check {
+                    hash: Some((h, want, kind)),
+                    look: None,
+                };
+            }
+        }
+        if let Some(sum) = item
+            .as_ref()
+            .filter(|i| i.synced.is_some() && i.synced == i.remote)
+            .and_then(|i| i.synced_sum.clone())
+        {
+            return Check {
+                hash: Some((Hasher::new("sha256").expect("sha256"), sum, "SHA-256".into())),
+                look: None,
+            };
+        }
+        let Some(recorded) = remote else {
+            return Check::default();
+        };
+        let (inner, d, rel) = (self.inner.clone(), d.clone(), rel.clone());
+        Check {
+            hash: None,
+            look: Some(Box::new(move || {
+                use synclone_rclone::RcloneApi as _;
+                let now = inner
+                    .rt
+                    .block_on(
+                        inner
+                            .rc
+                            .stat(&d.fs(), &d.remote_path(&rel), &synclone_rclone::ListOpts::default()),
+                    )
+                    .map_err(|e| anyhow!("looking at {rel} in the cloud again: {e}"))?
+                    .ok_or_else(|| anyhow!("{rel} is not found in the cloud any more"))?;
+                let now = synclone_core::compare::remote_meta(&now, None);
+                let times_differ = d.keeps_mod_times
+                    && matches!((now.mtime_ns, recorded.mtime_ns),
+                        (Some(a), Some(b)) if (a - b).abs() > d.time_tolerance_ns);
+                if now.size != size as i64 || times_differ {
+                    bail!(
+                        "{rel} changed in the cloud while downloading ({} bytes, time {:?} now; {size} bytes, time {:?} recorded)",
+                        now.size,
+                        now.mtime_ns,
+                        recorded.mtime_ns
+                    );
+                }
+                Ok(())
+            })),
+        }
+    }
+
+    fn serve_staged(
+        &self,
+        ticket: &ticket::FetchData,
+        staged: &Path,
+        cancel: &AtomicBool,
+        stream: &Stream,
+    ) -> Result<()> {
         let mut f = std::fs::File::open(staged)?;
         let mut chunk = vec![0u8; CHUNK];
-        self.transfer(ticket, size, cancel, None, move || {
-            let n = f.read(&mut chunk)?;
-            Ok((n > 0).then(|| chunk[..n].to_vec()))
-        })
+        // Synclone's own download: checked by the engine before staging.
+        self.transfer(
+            ticket,
+            cancel,
+            None,
+            stream,
+            move || {
+                let n = f.read(&mut chunk)?;
+                Ok((n > 0).then(|| chunk[..n].to_vec()))
+            },
+            Check::default(),
+        )
     }
 
     fn serve_remote(
@@ -92,10 +284,11 @@ impl Filter {
         ticket: &ticket::FetchData,
         d: &Drive,
         rel: &RelPath,
-        size: u64,
         cancel: &AtomicBool,
         by: Option<String>,
+        stream: &Stream,
     ) -> Result<()> {
+        let size = stream.size;
         let inner = &self.inner;
         let path = d.remote_path(rel);
         // Never read above the drive's folder (D-034).
@@ -115,6 +308,7 @@ impl Filter {
                 reader.total
             );
         }
+        let check = self.check_for(d, rel, size);
         let rt = inner.rt.clone();
         // Recorded for the tray and Recent activity (D-062); Synclone's own
         // downloads (staged) are recorded where the engine makes them.
@@ -128,11 +322,27 @@ impl Filter {
                 by.clone(),
             )
         });
-        let r = self.transfer(ticket, size, cancel, recorded.as_ref(), move || {
-            rt.block_on(reader.chunk())
-                .map(|c| c.map(|b| b.to_vec()))
-                .map_err(|e| anyhow!("{e}"))
-        });
+        let r = self.transfer(
+            ticket,
+            cancel,
+            recorded.as_ref(),
+            stream,
+            move || {
+                rt.block_on(reader.chunk())
+                    .map(|c| c.map(|b| b.to_vec()))
+                    .map_err(|e| anyhow!("{e}"))
+            },
+            check,
+        );
+        if r.as_ref()
+            .is_err_and(|e| format!("{e:#}").contains("changed in the cloud"))
+        {
+            // Rule 1 looks at the cloud again and updates the placeholder.
+            inner.emit(ProviderEvent::LocalModified {
+                drive: d.id,
+                path: rel.clone(),
+            });
+        }
         if let (Ok(()), Some(t)) = (&r, recorded) {
             t.finished();
         }
@@ -266,29 +476,114 @@ impl SyncFilter for Filter {
             if !explicit && who.as_ref().is_some_and(reads_for_display) {
                 by = Some(format!("{by_text}, for the file selected in a File Explorer window"));
             }
+        }
+        // A failed download's bytes are still being dropped: nothing of
+        // this file is served until they are (D-067).
+        if self.inner.held.lock().unwrap().contains(&key) {
+            tracing::debug!(
+                "not serving {}: the part of it an earlier download left is being dropped",
+                path.display()
+            );
+            return Err(CloudErrorKind::Unsuccessful);
+        }
+        let range = info.required_file_range();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.inner
+            .cancels
+            .lock()
+            .unwrap()
+            .entry(req.file_id())
+            .or_default()
+            .push((range.clone(), cancel.clone()));
+        let (stream, lead) = {
+            let mut m = self.inner.streams.lock().unwrap();
+            match m.get(&key).filter(|s| s.size == size && !s.ended()) {
+                Some(s) => (s.clone(), false),
+                None => {
+                    let s = Arc::new(Stream::new(size));
+                    m.insert(key.clone(), s.clone());
+                    (s, true)
+                }
+            }
+        };
+        if staged.is_none() {
             // How it was asked, for telling one kind of request from
             // another in the log (F3 of the 5 Dec retest): Windows' priority
             // for the read (0 to 15), whether a program asked for the whole
             // file by name (CfHydratePlaceholder), and the bytes wanted.
-            let range = info.required_file_range();
-            tracing::info!(
-                "downloading {} ({size} bytes): requested by {by_text} (priority {}, {}bytes {}..{})",
+            let line = format!(
+                "{} {} ({size} bytes): requested by {} (priority {}, {}bytes {}..{})",
+                if lead {
+                    "downloading"
+                } else {
+                    "waiting for the download of"
+                },
                 path.display(),
+                by.as_deref().unwrap_or("an unknown program"),
                 req.priority_hint(),
                 if explicit { "explicit, " } else { "" },
                 range.start,
                 range.end
             );
+            if lead {
+                tracing::info!("{line}");
+            } else {
+                tracing::debug!("{line}");
+            }
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.inner.cancels.lock().unwrap().insert(req.file_id(), cancel.clone());
         let located = self.inner.locate(&path);
-        let r = match (&staged, &located) {
-            (Some(s), _) => self.serve_staged(&ticket, s, size, &cancel),
-            (None, Some((d, rel))) => self.serve_remote(&ticket, d, rel, size, &cancel, by.clone()),
-            (None, None) => Err(anyhow!("{} is not in a connected cloud drive", path.display())),
+        let r = if !lead {
+            stream.follow(range.end, &cancel)
+        } else {
+            // Over one piece: listed until it ends, so a crash meanwhile
+            // cannot leave part of it here (dropped at the next start).
+            let listed = size > CHUNK as u64;
+            if listed {
+                crate::provider::partial_record(&self.inner, &path, true);
+            }
+            let r = match (&staged, &located) {
+                (Some(s), _) => self.serve_staged(&ticket, s, &cancel, &stream),
+                (None, Some((d, rel))) => self.serve_remote(&ticket, d, rel, &cancel, by.clone(), &stream),
+                (None, None) => Err(anyhow!("{} is not in a connected cloud drive", path.display())),
+            };
+            let partway = r.is_err() && stream.handed() > 0;
+            if partway {
+                // Before anyone can start another download of it.
+                self.inner.held.lock().unwrap().insert(key.clone());
+            }
+            stream.end(r.is_ok());
+            {
+                let mut m = self.inner.streams.lock().unwrap();
+                if m.get(&key).is_some_and(|s| Arc::ptr_eq(s, &stream)) {
+                    m.remove(&key);
+                }
+            }
+            if partway {
+                // What was handed over stays on disk under progressive
+                // hydration: drop it, so the file is cloud-only again and
+                // never part one version, part another (D-067).
+                crate::provider::drop_partial(self.inner.clone(), path.clone());
+            } else if listed {
+                crate::provider::partial_record(&self.inner, &path, false);
+            }
+            r
         };
-        self.inner.cancels.lock().unwrap().remove(&req.file_id());
+        {
+            let mut c = self.inner.cancels.lock().unwrap();
+            if let Some(v) = c.get_mut(&req.file_id()) {
+                v.retain(|(_, f)| !Arc::ptr_eq(f, &cancel));
+                if v.is_empty() {
+                    c.remove(&req.file_id());
+                }
+            }
+        }
+        if !lead {
+            // The download this request waited on reports for it.
+            return r.map_err(|e| {
+                tracing::debug!("a request for part of {} ended: {e:#}", path.display());
+                kind(&e)
+            });
+        }
         match r {
             Ok(()) => {
                 if let (None, Some((d, rel))) = (staged, located) {
@@ -303,9 +598,16 @@ impl SyncFilter for Filter {
         }
     }
 
-    fn cancel_fetch_data(&self, req: Request, _info: info::CancelFetchData) {
-        if let Some(f) = self.inner.cancels.lock().unwrap().get(&req.file_id()) {
-            f.store(true, Ordering::Relaxed);
+    /// Only the request whose bytes were cancelled stops; the download
+    /// stops with it when that request was the one making it.
+    fn cancel_fetch_data(&self, req: Request, info: info::CancelFetchData) {
+        let r = info.file_range();
+        if let Some(v) = self.inner.cancels.lock().unwrap().get(&req.file_id()) {
+            for (want, f) in v {
+                if want.start < r.end && r.start < want.end {
+                    f.store(true, Ordering::Relaxed);
+                }
+            }
         }
     }
 
