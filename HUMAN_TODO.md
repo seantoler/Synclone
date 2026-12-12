@@ -238,3 +238,20 @@ The item "Sign in to OneDrive again" and its button are tested against the stand
 2. **The two-account uninstall in the test machine** is still not run: it needs a second local account in the machine, and its password is yours to choose. To have it run: create a standard local account in the machine (any name), sign in to it once, sign out, take a snapshot, and tell the agent the account's name and where its credential file is (exported like tester's, with `Export-Clixml`, on this PC).
 3. **The removable-drive check** (the Synclone folder on a USB drive) stays manual: the machine has no removable drive the agent can plug in.
 4. **Decide on the Drime stall** (PROGRESS, "Open after batch 1"): once in four 4 GB runs on Drime, Synclone's service did not take a connection for 5 s. A likely cause is found but not proven; say whether it comes before the next release.
+
+## 16. Tag and publish 0.1.0-alpha.2 (approved 11 Dec)
+
+The commit to tag is **c9b057a04921c9cd9f5344c3a900ad4a10917f2b** (the merge of #39). It differs from f656783, the commit the alpha.2 round tested, only in `.github/release-notes.md`, `PROGRESS.md` and two lines of `DECISIONS.md` (the correction to D-062): no code and no scripts. Tag that commit by its ID, not "main's head", in case something else has been merged since.
+
+1. In a terminal in the repository: `git fetch origin`, then `git tag v0.1.0-alpha.2 c9b057a04921c9cd9f5344c3a900ad4a10917f2b`, then `git push origin v0.1.0-alpha.2`.
+2. GitHub, **Actions**, **Windows release**: a run for the tag starts. Wait for it to finish (15 to 25 minutes). It signs `Synclone.exe`, `rclone.exe`, the uninstaller and the installer, checks they are all signed and timestamped by one signer, and creates a **draft** pre-release titled "Synclone 0.1.0-alpha.2 (early alpha, Windows)" with the notes from `.github/release-notes.md`.
+3. **Releases**, open the draft. Check: the notes are the approved ones; the files are `Synclone-0.1.0-alpha.2-windows-x64-setup.exe` and `Synclone-0.1.0-alpha.2-windows-x64-setup.exe.sha256`; **"Set as a pre-release"** is ticked. Then **Publish release**.
+4. **Check the installer on the release page**, in PowerShell, in an empty folder:
+   ```powershell
+   gh release download v0.1.0-alpha.2 -R seantoler/Synclone
+   Get-Content .\Synclone-0.1.0-alpha.2-windows-x64-setup.exe.sha256
+   (Get-FileHash .\Synclone-0.1.0-alpha.2-windows-x64-setup.exe -Algorithm SHA256).Hash.ToLower()
+   Get-AuthenticodeSignature .\Synclone-0.1.0-alpha.2-windows-x64-setup.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
+   ```
+   The two hashes must be the same; Status `Valid`, your name as signer, and a timestamp. (Without `gh`: download both files from the release page in the browser and run the last three lines.)
+5. Tell the agent it is published: it then makes the snapshot "Agent - alpha.2 installed ..." from this release, for the next round (progressive hydration upgrades over alpha.2).
